@@ -345,6 +345,55 @@ export class DriverError extends DomainError {
   }
 }
 
+export type DisputeErrorCode =
+  | 'DISPUTE_NOT_FOUND'
+  | 'DISPUTE_ALREADY_EXISTS'
+  | 'DISPUTE_ORDER_NOT_ELIGIBLE'
+  | 'DISPUTE_WINDOW_CLOSED'
+  | 'DISPUTE_ALREADY_RESOLVED'
+  | 'DISPUTE_RESOLUTION_NOTE_REQUIRED';
+
+const DISPUTE_STATUS_CODES: Readonly<Record<DisputeErrorCode, number>> = {
+  DISPUTE_NOT_FOUND: 404,
+  // One open dispute per order (the `order_disputes.order_id` UNIQUE
+  // constraint). A second report while one is already on file is a 409.
+  DISPUTE_ALREADY_EXISTS: 409,
+  // Order is not in a state a customer can dispute (only a delivered order
+  // can be reported on) — well-formed request, business-rule refusal → 422.
+  DISPUTE_ORDER_NOT_ELIGIBLE: 422,
+  // The post-delivery reporting window has closed (see DISPUTE_WINDOW_HOURS).
+  DISPUTE_WINDOW_CLOSED: 422,
+  // The dispute has already been resolved/withdrawn and cannot be resolved
+  // again — mirrors the order machine refusing a second DISPUTE_RESOLVED.
+  DISPUTE_ALREADY_RESOLVED: 409,
+  // A "no action" resolution must carry a note explaining the decision.
+  DISPUTE_RESOLUTION_NOTE_REQUIRED: 422,
+};
+
+/**
+ * Raised by the order-dispute / support surface. Consumers open a dispute
+ * on a delivered order (missing item, wrong item, quality, late); vendors
+ * resolve it (issue a refund through the existing refund flow, or record a
+ * no-action decision). Each code carries its own HTTP status: 404 for a
+ * missing dispute/order, 409 for the one-open-dispute and already-resolved
+ * races, 422 for the well-formed-but-refused business rules.
+ */
+export class DisputeError extends DomainError {
+  public readonly code: DisputeErrorCode;
+  public readonly statusCode: number;
+
+  constructor(
+    code: DisputeErrorCode,
+    message: string,
+    details: ErrorDetails = {},
+    cause?: unknown,
+  ) {
+    super(message, details, cause);
+    this.code = code;
+    this.statusCode = DISPUTE_STATUS_CODES[code];
+  }
+}
+
 export type PasswordErrorCode =
   | 'PASSWORD_HASH_FAILED'
   | 'PASSWORD_HASH_MALFORMED'
