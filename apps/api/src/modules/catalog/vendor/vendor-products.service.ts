@@ -35,7 +35,11 @@ import {
 import { NotFoundError, ValidationError } from '@dankdash/types';
 import { Injectable } from '@nestjs/common';
 import { BEVERAGE_LIMITS } from '../admin/dto/index.js';
-import { isProductImageKeyOwnedBy } from './vendor-product-image-keys.js';
+import {
+  assertProductCategoryExists,
+  assertProductImageKeysOwned,
+  toNewProductColumns,
+} from './vendor-product-write.js';
 import type {
   CreateVendorProductRequest,
   PatchVendorProductRequest,
@@ -55,32 +59,26 @@ export class VendorProductsService {
     return rows.map((row) => projectProduct(row));
   }
 
+  /**
+   * Single vendor-owned product with every field. The unified portal Menu
+   * editor calls this on open to hydrate the full product form (the menu list
+   * carries only a compact product summary). Returns 404 for a product this
+   * dispensary does not own — including a global catalog product — so the
+   * editor can fall back to a read-only product header without leaking whether
+   * the row exists elsewhere.
+   */
+  async get(ctx: VendorContext, id: string): Promise<ProductResponse> {
+    const row = await this.products.findByIdForDispensary(id, ctx.dispensaryId);
+    if (row === null) throw new NotFoundError('Product', id);
+    return projectProduct(row);
+  }
+
   async create(ctx: VendorContext, body: CreateVendorProductRequest): Promise<ProductResponse> {
-    await this.assertCategoryExists(body.categoryId);
+    await assertProductCategoryExists(this.categories, body.categoryId);
     if (body.imageKeys !== undefined) {
-      this.assertImageKeysOwned(ctx.dispensaryId, body.imageKeys);
+      assertProductImageKeysOwned(ctx.dispensaryId, body.imageKeys);
     }
-    const row = await this.products.create({
-      categoryId: body.categoryId,
-      brand: body.brand,
-      name: body.name,
-      description: body.description ?? null,
-      productType: body.productType,
-      strainType: body.strainType ?? null,
-      thcMgPerUnit: body.thcMgPerUnit,
-      ...(body.cbdMgPerUnit !== undefined ? { cbdMgPerUnit: body.cbdMgPerUnit } : {}),
-      ...(body.weightGramsPerUnit !== undefined
-        ? { weightGramsPerUnit: body.weightGramsPerUnit }
-        : {}),
-      servingCount: body.servingCount ?? null,
-      thcMgPerServing: body.thcMgPerServing ?? null,
-      ...(body.imageKeys !== undefined ? { imageKeys: [...body.imageKeys] } : {}),
-      ...(body.effectsTags !== undefined ? { effectsTags: [...body.effectsTags] } : {}),
-      ...(body.flavorTags !== undefined ? { flavorTags: [...body.flavorTags] } : {}),
-      // The ownership marker — derived from the request's dispensary context,
-      // never from the body. This is what makes the product vendor-owned.
-      createdByDispensaryId: ctx.dispensaryId,
-    });
+    const row = await this.products.create(toNewProductColumns(ctx.dispensaryId, body));
     return projectProduct(row);
   }
 
@@ -97,11 +95,11 @@ export class VendorProductsService {
       throw new NotFoundError('Product', id);
     }
     if (body.categoryId !== undefined && body.categoryId !== existing.categoryId) {
-      await this.assertCategoryExists(body.categoryId);
+      await assertProductCategoryExists(this.categories, body.categoryId);
     }
     assertBeverageInvariants(existing, body);
     if (body.imageKeys !== undefined) {
-      this.assertImageKeysOwned(ctx.dispensaryId, body.imageKeys);
+      assertProductImageKeysOwned(ctx.dispensaryId, body.imageKeys);
     }
 
     const patchInput: Partial<Omit<NewProduct, 'id' | 'createdAt' | 'createdByDispensaryId'>> = {
@@ -131,25 +129,6 @@ export class VendorProductsService {
   async remove(ctx: VendorContext, id: string): Promise<void> {
     const deleted = await this.products.softDeleteForDispensary(id, ctx.dispensaryId);
     if (!deleted) throw new NotFoundError('Product', id);
-  }
-
-  private async assertCategoryExists(categoryId: string): Promise<void> {
-    const category = await this.categories.findById(categoryId);
-    if (category === null) {
-      throw new ValidationError('categoryId references a category that does not exist', {
-        categoryId,
-      });
-    }
-  }
-
-  private assertImageKeysOwned(dispensaryId: string, keys: readonly string[]): void {
-    const foreign = keys.filter((key) => !isProductImageKeyOwnedBy(dispensaryId, key));
-    if (foreign.length > 0) {
-      throw new ValidationError('imageKeys must reference objects uploaded under this dispensary', {
-        dispensaryId,
-        foreign,
-      });
-    }
   }
 }
 

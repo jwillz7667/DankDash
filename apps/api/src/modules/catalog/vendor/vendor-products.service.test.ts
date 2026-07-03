@@ -81,13 +81,14 @@ function makeCreateBody(
   };
 }
 
-class FakeProductsRepo
-  implements
-    Pick<
-      ProductsRepository,
-      'create' | 'listForDispensary' | 'findByIdForDispensary' | 'updateForDispensary' | 'softDeleteForDispensary'
-    >
-{
+class FakeProductsRepo implements Pick<
+  ProductsRepository,
+  | 'create'
+  | 'listForDispensary'
+  | 'findByIdForDispensary'
+  | 'updateForDispensary'
+  | 'softDeleteForDispensary'
+> {
   public rows: Product[] = [];
   public createCalls: (Omit<NewProduct, 'id'> & { id?: string })[] = [];
   public updateCalls: { id: string; dispensaryId: string; patch: Partial<NewProduct> }[] = [];
@@ -166,9 +167,10 @@ class FakeCategoriesRepo implements Pick<ProductCategoriesRepository, 'findById'
   }
 }
 
-function makeService(
-  categories = new Set([CATEGORY_ID]),
-): { svc: VendorProductsService; products: FakeProductsRepo } {
+function makeService(categories = new Set([CATEGORY_ID])): {
+  svc: VendorProductsService;
+  products: FakeProductsRepo;
+} {
   const products = new FakeProductsRepo();
   const svc = new VendorProductsService(
     products as unknown as ProductsRepository,
@@ -176,6 +178,32 @@ function makeService(
   );
   return { svc, products };
 }
+
+describe('VendorProductsService.get', () => {
+  it('returns the full product when owned by the dispensary', async () => {
+    const { svc, products } = makeService();
+    products.seed(makeProduct({ description: 'Small-batch indoor.' }));
+
+    const res = await svc.get(CTX, PRODUCT_ID);
+
+    expect(res.id).toBe(PRODUCT_ID);
+    expect(res.description).toBe('Small-batch indoor.');
+    expect(res.labResults).toEqual([]);
+  });
+
+  it('404s a product owned by another tenant (or a global catalog product)', async () => {
+    const { svc, products } = makeService();
+    products.seed(makeProduct({ createdByDispensaryId: OTHER_DISP }));
+
+    await expect(svc.get(CTX, PRODUCT_ID)).rejects.toBeInstanceOf(NotFoundError);
+  });
+
+  it('404s a product that does not exist', async () => {
+    const { svc } = makeService();
+
+    await expect(svc.get(CTX, PRODUCT_ID)).rejects.toBeInstanceOf(NotFoundError);
+  });
+});
 
 describe('VendorProductsService.create', () => {
   it('stamps created_by_dispensary_id from the context and returns the product', async () => {
@@ -196,9 +224,9 @@ describe('VendorProductsService.create', () => {
   it('rejects an imageKey outside the dispensary prefix', async () => {
     const { svc } = makeService();
     const foreign = `dispensaries/${OTHER_DISP}/products/x.jpg`;
-    await expect(
-      svc.create(CTX, makeCreateBody({ imageKeys: [foreign] })),
-    ).rejects.toBeInstanceOf(ValidationError);
+    await expect(svc.create(CTX, makeCreateBody({ imageKeys: [foreign] }))).rejects.toBeInstanceOf(
+      ValidationError,
+    );
   });
 
   it('accepts an imageKey under the dispensary prefix', async () => {
@@ -214,7 +242,10 @@ describe('VendorProductsService.list', () => {
     const { svc, products } = makeService();
     products.seed(makeProduct({ id: PRODUCT_ID, createdByDispensaryId: DISP }));
     products.seed(
-      makeProduct({ id: '01935f3d-0000-7000-8000-000000000002', createdByDispensaryId: OTHER_DISP }),
+      makeProduct({
+        id: '01935f3d-0000-7000-8000-000000000002',
+        createdByDispensaryId: OTHER_DISP,
+      }),
     );
 
     const list = await svc.list(CTX);
@@ -257,9 +288,9 @@ describe('VendorProductsService.patch', () => {
   it('rejects flipping a product to beverage with >10mg THC/serving', async () => {
     const { svc, products } = makeService();
     products.seed(makeProduct({ thcMgPerServing: '25.000', servingCount: 1 }));
-    await expect(
-      svc.patch(CTX, PRODUCT_ID, { productType: 'beverage' }),
-    ).rejects.toBeInstanceOf(ValidationError);
+    await expect(svc.patch(CTX, PRODUCT_ID, { productType: 'beverage' })).rejects.toBeInstanceOf(
+      ValidationError,
+    );
   });
 
   it('rejects an imageKey outside the dispensary prefix on patch', async () => {
