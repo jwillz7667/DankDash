@@ -22,15 +22,41 @@ public struct OrdersAPIClient: Sendable {
   /// idempotent on the order row, so a retry after a transient failure is
   /// safe.
   public var rateOrder: @Sendable (UUID, OrderRatingInput) async throws -> Order
+  /// `POST /v1/orders/:id/dispute`. Opens a dispute on a delivered order and
+  /// projects the created ``OrderDispute``. Throws
+  /// `OrdersAPIError.malformedPayload` if the response fails to project, or
+  /// the underlying `APIError` (e.g. a typed `DISPUTE_*` server error) so the
+  /// reducer can surface the message.
+  public var openDispute: @Sendable (UUID, OpenDisputeInput) async throws -> OrderDispute
+  /// `GET /v1/orders/:id/dispute`. Returns the order's dispute, or `nil` when
+  /// the server 404s (no dispute on file).
+  public var getDispute: @Sendable (UUID) async throws -> OrderDispute?
 
   public init(
     listOrders: @Sendable @escaping (ListOrdersQuery) async throws -> OrderListPage,
     getOrder: @Sendable @escaping (UUID) async throws -> OrderDetail,
-    rateOrder: @Sendable @escaping (UUID, OrderRatingInput) async throws -> Order
+    rateOrder: @Sendable @escaping (UUID, OrderRatingInput) async throws -> Order,
+    openDispute: @Sendable @escaping (UUID, OpenDisputeInput) async throws -> OrderDispute,
+    getDispute: @Sendable @escaping (UUID) async throws -> OrderDispute?
   ) {
     self.listOrders = listOrders
     self.getOrder = getOrder
     self.rateOrder = rateOrder
+    self.openDispute = openDispute
+    self.getDispute = getDispute
+  }
+}
+
+/// Feature-facing input for ``OrdersAPIClient/openDispute``. Mirrors the
+/// server's `OpenDisputeRequestSchema` (`category`, `description`). Lives on
+/// the client so reducer state stays Domain-only.
+public struct OpenDisputeInput: Sendable, Equatable {
+  public let category: DisputeCategory
+  public let description: String
+
+  public init(category: DisputeCategory, description: String) {
+    self.category = category
+    self.description = description
   }
 }
 
@@ -185,6 +211,36 @@ public extension OrdersAPIClient {
           throw OrdersAPIError.malformedPayload("Order")
         }
         return order
+      },
+      openDispute: { id, input in
+        let dto = try await apiClient.send(
+          OrdersEndpoints.openDispute(
+            id: id,
+            body: OpenDisputeRequestDTO(
+              category: input.category.rawValue,
+              description: input.description
+            )
+          )
+        )
+        guard let dispute = dto.dispute.toDomain() else {
+          throw OrdersAPIError.malformedPayload("OrderDispute")
+        }
+        return dispute
+      },
+      getDispute: { id in
+        do {
+          let dto = try await apiClient.send(OrdersEndpoints.getDispute(id: id))
+          guard let dispute = dto.dispute.toDomain() else {
+            throw OrdersAPIError.malformedPayload("OrderDispute")
+          }
+          return dispute
+        } catch let error as APIError {
+          // A 404 is the "no dispute on file" signal, not a failure.
+          if case .server(let status, _) = error, status == 404 {
+            return nil
+          }
+          throw error
+        }
       }
     )
   }
@@ -193,7 +249,9 @@ public extension OrdersAPIClient {
   static let unimplemented = OrdersAPIClient(
     listOrders: { _ in throw OrdersAPIError.unimplemented("listOrders") },
     getOrder: { _ in throw OrdersAPIError.unimplemented("getOrder") },
-    rateOrder: { _, _ in throw OrdersAPIError.unimplemented("rateOrder") }
+    rateOrder: { _, _ in throw OrdersAPIError.unimplemented("rateOrder") },
+    openDispute: { _, _ in throw OrdersAPIError.unimplemented("openDispute") },
+    getDispute: { _ in throw OrdersAPIError.unimplemented("getDispute") }
   )
 }
 

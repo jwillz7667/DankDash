@@ -120,7 +120,20 @@ export const orderMachine = setup({
     },
     returned_to_store: { type: 'final' },
     canceled: { type: 'final' },
-    disputed: { type: 'final' },
+    // `disputed` is terminal for listing/active/account-deletion purposes
+    // (it stays in TERMINAL_ORDER_STATES) but carries one documented exit
+    // edge, exactly mirroring `delivered` → `disputed`. When a vendor or
+    // admin resolves the dispute (refund issued or no action) the order
+    // returns to `delivered` via DISPUTE_RESOLVED; the resolution outcome
+    // itself is recorded on the `order_disputes` row, not the order status.
+    // The delivered timestamp is preserved on the way back (the transition
+    // sets `stampTimestamp: false`) so payout windows keyed on
+    // `delivered_at` are not corrupted by a post-delivery dispute.
+    disputed: {
+      on: {
+        DISPUTE_RESOLVED: 'delivered',
+      },
+    },
   },
 });
 
@@ -223,6 +236,7 @@ const ALL_EVENT_TYPES: readonly OrderEventType[] = [
   'DRIVER_ID_SCAN_RETRY',
   'DRIVER_RETURNED',
   'DISPUTE_OPENED',
+  'DISPUTE_RESOLVED',
 ];
 
 /**

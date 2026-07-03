@@ -70,6 +70,16 @@ export interface OrderStatusTransitionInput {
    */
   readonly patch?: Partial<Omit<NewOrder, 'id' | 'createdAt' | 'updatedAt' | 'status'>> | undefined;
   /**
+   * When `false`, suppress the automatic per-state timestamp write for
+   * `toStatus`. Defaults to stamping. The only current caller that opts out
+   * is the dispute-resolution transition (`disputed` → `delivered`): the
+   * order already has a `delivered_at` from its original delivery, and
+   * re-stamping it would move the order into a different payout window and
+   * corrupt `delivered_at`-keyed reconciliation. See the `disputed` state
+   * comment in `@dankdash/orders`.
+   */
+  readonly stampTimestamp?: boolean | undefined;
+  /**
    * Optional human-readable reason written to `order_status_history.reason`.
    * Used for cancellations and rejections; ignored otherwise.
    */
@@ -111,6 +121,12 @@ export interface TransitionDecision {
   readonly actorRole?: string | undefined;
   readonly payload?: Record<string, unknown> | undefined;
   readonly patch?: Partial<Omit<NewOrder, 'id' | 'createdAt' | 'updatedAt' | 'status'>> | undefined;
+  /**
+   * When `false`, suppress the automatic per-state timestamp write for
+   * `toStatus` (see {@link OrderStatusTransitionInput.stampTimestamp}).
+   * Defaults to stamping.
+   */
+  readonly stampTimestamp?: boolean | undefined;
   readonly reason?: string | undefined;
 }
 
@@ -665,7 +681,9 @@ export class OrdersRepository extends BaseRepository {
       const fromStatus = lockedRow.status;
       const now = new Date();
       const tsColumn = STATUS_TIMESTAMP_COLUMN[decision.toStatus];
-      const timestampPatch: Partial<NewOrder> = tsColumn === undefined ? {} : { [tsColumn]: now };
+      const shouldStamp = decision.stampTimestamp ?? true;
+      const timestampPatch: Partial<NewOrder> =
+        tsColumn === undefined || !shouldStamp ? {} : { [tsColumn]: now };
 
       const [updated] = await tx
         .update(orders)
@@ -748,6 +766,7 @@ export class OrdersRepository extends BaseRepository {
         actorRole: input.actorRole,
         payload: input.payload,
         patch: input.patch,
+        stampTimestamp: input.stampTimestamp,
         reason: input.reason,
       };
     });

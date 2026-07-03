@@ -67,7 +67,9 @@ final class OrdersAPIClientTests: XCTestCase {
         return OrderListPage(items: [], nextCursor: nil)
       },
       getOrder: { _ in throw OrdersAPIError.malformedPayload("Order") },
-      rateOrder: { _, _ in throw OrdersAPIError.malformedPayload("Order") }
+      rateOrder: { _, _ in throw OrdersAPIError.malformedPayload("Order") },
+      openDispute: { _, _ in throw OrdersAPIError.malformedPayload("OrderDispute") },
+      getDispute: { _ in nil }
     )
 
     let query = ListOrdersQuery(status: .active, limit: 25, cursor: "page-2")
@@ -87,7 +89,9 @@ final class OrdersAPIClientTests: XCTestCase {
       rateOrder: { id, input in
         await probe.set((id, input))
         return stub
-      }
+      },
+      openDispute: { _, _ in throw OrdersAPIError.malformedPayload("OrderDispute") },
+      getDispute: { _ in nil }
     )
 
     let orderId = UUID()

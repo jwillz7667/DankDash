@@ -59,4 +59,29 @@ public enum OrdersEndpoints {
       requiresAuth: true
     )
   }
+
+  /// `POST /v1/orders/:id/dispute`. Opens a dispute on a delivered order
+  /// within the server's reporting window. Returns the created dispute in a
+  /// `{ dispute }` envelope; the order transitions to `disputed` server-side.
+  public static func openDispute(
+    id: UUID,
+    body: OpenDisputeRequestDTO
+  ) -> Endpoint<DisputeEnvelopeDTO> {
+    Endpoint(
+      method: .POST,
+      path: "v1/orders/\(id.uuidString.lowercased())/dispute",
+      body: AnyEncodableBody(body),
+      requiresAuth: true
+    )
+  }
+
+  /// `GET /v1/orders/:id/dispute`. Reads the order's dispute; the server
+  /// 404s when none exists (the client maps that to `nil`).
+  public static func getDispute(id: UUID) -> Endpoint<DisputeEnvelopeDTO> {
+    Endpoint(
+      method: .GET,
+      path: "v1/orders/\(id.uuidString.lowercased())/dispute",
+      requiresAuth: true
+    )
+  }
 }

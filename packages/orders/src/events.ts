@@ -30,7 +30,8 @@ export type OrderEventType =
   | 'DRIVER_DELIVERED'
   | 'DRIVER_ID_SCAN_RETRY'
   | 'DRIVER_RETURNED'
-  | 'DISPUTE_OPENED';
+  | 'DISPUTE_OPENED'
+  | 'DISPUTE_RESOLVED';
 
 /**
  * Discriminated union of every event accepted by the order machine. The

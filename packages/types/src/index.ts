@@ -22,6 +22,8 @@ export {
   type PasswordErrorCode,
   DriverError,
   type DriverErrorCode,
+  DisputeError,
+  type DisputeErrorCode,
   FeatureDisabledError,
   type ErrorDetails,
   type ErrorEnvelope,

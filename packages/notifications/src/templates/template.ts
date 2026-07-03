@@ -100,6 +100,20 @@ export interface TemplatePayloads {
     readonly discrepancyCount: number;
     readonly kinds: ReadonlyArray<string>;
   };
+  // Order dispute / support loop.
+  'dispute.opened': {
+    readonly orderId: string;
+    readonly shortCode: string;
+    readonly dispensaryName: string;
+    /** Customer-selected category label (e.g. "Missing item"). */
+    readonly categoryLabel: string;
+  };
+  'dispute.resolved': {
+    readonly orderId: string;
+    readonly resolution: 'refund' | 'no_action';
+    /** Present only on the refund resolution. */
+    readonly refundAmountCents?: number;
+  };
   // Account / onboarding.
   'auth.welcome': {
     readonly firstName: string;

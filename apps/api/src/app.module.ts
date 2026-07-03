@@ -74,6 +74,7 @@ import { CatalogCacheModule } from './modules/catalog-cache/catalog-cache.module
 import { CheckoutModule } from './modules/checkout/checkout.module.js';
 import { ComplianceModule } from './modules/compliance/compliance.module.js';
 import { DispensariesModule } from './modules/dispensaries/dispensaries.module.js';
+import { DisputesModule } from './modules/disputes/disputes.module.js';
 import { DriversModule } from './modules/drivers/drivers.module.js';
 import { FavoritesModule } from './modules/favorites/favorites.module.js';
 import { HealthModule } from './modules/health/health.module.js';
@@ -134,6 +135,7 @@ import { StaffModule } from './modules/staff/staff.module.js';
     StaffModule,
     SettingsModule,
     OrdersModule,
+    DisputesModule,
     DriversModule,
     ComplianceModule,
     NotificationsModule,
