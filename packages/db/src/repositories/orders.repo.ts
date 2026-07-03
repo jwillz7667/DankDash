@@ -1,5 +1,5 @@
 import { ConflictError, NotFoundError, RepositoryError } from '@dankdash/types';
-import { and, asc, desc, eq, gte, inArray, lt, not, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, inArray, lt, lte, not, or, sql } from 'drizzle-orm';
 import { type OrderStatus } from '../schema/enums.js';
 import { users } from '../schema/identity.js';
 import {
@@ -568,6 +568,33 @@ export class OrdersRepository extends BaseRepository {
       .from(orders)
       .where(eq(orders.status, status))
       .orderBy(orders.placedAt)
+      .limit(limit);
+  }
+
+  /**
+   * Scheduled-release scan. Returns future-dated orders parked in
+   * `ready_for_pickup` whose `scheduled_for` has come due — i.e. whose
+   * release instant (`scheduled_for - lead`) is at or before `dueBefore`.
+   * The caller passes `dueBefore = now + SCHEDULED_DISPATCH_LEAD_MS`, so this
+   * predicate reduces to `scheduled_for <= dueBefore`.
+   *
+   * Soonest-scheduled first — the order closest to its window gets released
+   * (and dispatched) ahead of one further out. Index-supported by the partial
+   * `orders_scheduled_release_idx (scheduled_for) WHERE scheduled_for IS NOT
+   * NULL AND status = 'ready_for_pickup'`, which is exactly this predicate.
+   */
+  async listScheduledReadyDue(dueBefore: Date, limit = 200): Promise<readonly Order[]> {
+    return this.db
+      .select()
+      .from(orders)
+      .where(
+        and(
+          eq(orders.status, 'ready_for_pickup'),
+          sql`${orders.scheduledFor} IS NOT NULL`,
+          lte(orders.scheduledFor, dueBefore),
+        ),
+      )
+      .orderBy(asc(orders.scheduledFor))
       .limit(limit);
   }
 

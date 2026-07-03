@@ -57,6 +57,17 @@ export const orders = pgTable(
     complianceCheckPayload: jsonb('compliance_check_payload').notNull(),
     deliveryAddressSnapshot: jsonb('delivery_address_snapshot').notNull(),
 
+    // Future-dated ("schedule for later") delivery target. NULL = ASAP
+    // fulfillment, the default. When set, checkout has already validated
+    // that this instant falls inside the dispensary's open hours AND the MN
+    // legal sale window (Minn. Stat. § 342.27) at the scheduled time, and
+    // snapshotted that compliance evaluation onto `compliance_check_payload`.
+    // The order still flows through the normal state machine; only the
+    // auto-dispatch hop (ready_for_pickup → awaiting_driver) is deferred
+    // until `scheduled_for - SCHEDULED_DISPATCH_LEAD` — see the scheduled-
+    // release worker and OrderDispatchQueueListener.
+    scheduledFor: timestamp('scheduled_for', { withTimezone: true, mode: 'date' }),
+
     placedAt: timestamp('placed_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
     paymentFailedAt: timestamp('payment_failed_at', { withTimezone: true, mode: 'date' }),
     acceptedAt: timestamp('accepted_at', { withTimezone: true, mode: 'date' }),
@@ -118,6 +129,12 @@ export const orders = pgTable(
       .on(table.driverId)
       .where(sql`${table.driverId} IS NOT NULL`),
     index('orders_status_idx').on(table.status, table.placedAt),
+    // Scheduled-release worker scans orders parked in `ready_for_pickup`
+    // whose `scheduled_for` is due. Partial on the exact predicate keeps
+    // the index to only the (small) set of future-dated, prepared orders.
+    index('orders_scheduled_release_idx')
+      .on(table.scheduledFor)
+      .where(sql`${table.scheduledFor} IS NOT NULL AND ${table.status} = 'ready_for_pickup'`),
     index('orders_active_idx')
       .on(table.placedAt)
       .where(sql`${table.status} NOT IN ('delivered','canceled','rejected')`),

@@ -136,6 +136,13 @@
       "breakpoints": true
     },
     {
+      "idx": 22,
+      "version": "7",
+      "when": 1751480000000,
+      "tag": "0022_scheduled_orders",
+      "breakpoints": true
+    },
+    {
       "idx": 26,
       "version": "7",
       "when": 1751472000001,
