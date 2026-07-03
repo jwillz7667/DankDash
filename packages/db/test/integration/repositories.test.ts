@@ -1220,6 +1220,88 @@ describe('repository coverage', () => {
       await drivers.setStatus(driverId, 'offline');
     });
 
+    it('findStaleOpenShifts + expireStaleShift: auto-ends abandoned shifts, spares live + delivering drivers', async () => {
+      const pool = getPool();
+      const users = new UsersRepository(pool.db);
+      const drivers = new DriversRepository(pool.db);
+      const shifts = new DriverShiftsRepository(pool.db);
+
+      const now = new Date();
+      const staleStartedAt = new Date(now.getTime() - 90 * 60 * 1000);
+      const loc: GeoPoint = { type: 'Point', coordinates: [-93.265, 44.978] };
+
+      // Isolated user+driver factory so this test never clobbers the shared
+      // seeded drivers used by the sibling cases.
+      const makeDriver = async (tag: string): Promise<string> => {
+        const suffix = `${tag}-${Math.floor(Math.random() * 1_000_000)}`;
+        const user = await users.create({
+          email: `stale-${suffix}@example.test`,
+          phone: `+1612${String(Math.floor(Math.random() * 9_000_000) + 1_000_000)}`,
+          passwordHash: '$argon2id$v=19$m=65536,t=3,p=4$placeholder',
+          role: 'driver',
+          status: 'active',
+          firstName: 'Stale',
+          lastName: 'Tester',
+          dateOfBirth: '1990-01-01',
+        });
+        const driver = await drivers.create({
+          userId: user.id,
+          licenseNumberHash: Buffer.from(`license-${suffix}`),
+        });
+        return driver.id;
+      };
+
+      // Case A — abandoned: open shift started 90m ago, no location ping ever,
+      // status online, not mid-delivery → stale + eligible.
+      const abandonedDriverId = await makeDriver('abandoned');
+      const abandonedShift = await shifts.start(abandonedDriverId, loc, staleStartedAt);
+      await drivers.setStatus(abandonedDriverId, 'online');
+
+      // Case B — live: same old start, but a fresh location ping keeps it
+      // active → never stale.
+      const liveDriverId = await makeDriver('live');
+      const liveShift = await shifts.start(liveDriverId, loc, staleStartedAt);
+      await drivers.setStatus(liveDriverId, 'online');
+      await drivers.updateLocation(liveDriverId, loc, now);
+
+      // Case C — delivering: old start, no ping, but mid-delivery
+      // (`en_route_pickup`) → never auto-ended even though it looks stale.
+      const deliveringDriverId = await makeDriver('delivering');
+      const deliveringShift = await shifts.start(deliveringDriverId, loc, staleStartedAt);
+      await drivers.setStatus(deliveringDriverId, 'en_route_pickup');
+
+      const candidates = await shifts.findStaleOpenShifts(now);
+      const candidateShiftIds = candidates.map((c) => c.shiftId);
+      expect(candidateShiftIds).toContain(abandonedShift.id);
+      expect(candidateShiftIds).not.toContain(liveShift.id);
+      expect(candidateShiftIds).not.toContain(deliveringShift.id);
+
+      // The abandoned shift closes and its driver drops to offline.
+      const expired = await shifts.expireStaleShift(abandonedShift.id, now);
+      expect(expired).toEqual({ shiftId: abandonedShift.id, driverId: abandonedDriverId });
+      expect(await shifts.findActiveForDriver(abandonedDriverId)).toBeNull();
+      expect((await drivers.findById(abandonedDriverId))?.currentStatus).toBe('offline');
+
+      // Re-running the close is an idempotent no-op (shift already ended).
+      expect(await shifts.expireStaleShift(abandonedShift.id, now)).toBeNull();
+
+      // A live driver is spared even if the close is invoked directly — the
+      // under-lock recheck sees the fresh ping.
+      expect(await shifts.expireStaleShift(liveShift.id, now)).toBeNull();
+      expect((await shifts.findActiveForDriver(liveDriverId))?.id).toBe(liveShift.id);
+      expect((await drivers.findById(liveDriverId))?.currentStatus).toBe('online');
+
+      // A delivering driver is never auto-ended — the order would be orphaned.
+      expect(await shifts.expireStaleShift(deliveringShift.id, now)).toBeNull();
+      expect((await shifts.findActiveForDriver(deliveringDriverId))?.id).toBe(deliveringShift.id);
+      expect((await drivers.findById(deliveringDriverId))?.currentStatus).toBe('en_route_pickup');
+
+      // Clean up open shifts so the shared container's active-shift index
+      // stays uncontended for other suites.
+      await shifts.end(liveShift.id, loc, now);
+      await shifts.end(deliveringShift.id, loc, now);
+    });
+
     it('applyRatingByUserId folds ratings incrementally from an unrated start', async () => {
       const pool = getPool();
       const drivers = new DriversRepository(pool.db);

@@ -30,6 +30,8 @@ export {
   type AvailableDeliveryRow,
   type DispatchCandidateRow,
   type ExpiredOffer,
+  type ExpiredStaleShift,
+  type StaleOpenShift,
   DispatchOffersRepository,
   DriverLocationHistoryRepository,
   DriverShiftsRepository,
