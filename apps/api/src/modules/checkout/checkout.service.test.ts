@@ -509,6 +509,7 @@ class FakeOrdersRepo implements Pick<OrdersRepository, 'create' | 'shortCodeExis
       discountFundedBy: input.discountFundedBy ?? null,
       complianceCheckPayload: input.complianceCheckPayload,
       deliveryAddressSnapshot: input.deliveryAddressSnapshot,
+      scheduledFor: input.scheduledFor ?? null,
       placedAt: input.placedAt ?? created,
       paymentFailedAt: input.paymentFailedAt ?? null,
       acceptedAt: input.acceptedAt ?? null,
@@ -1080,6 +1081,62 @@ describe('CheckoutService.checkout — happy path', () => {
     const compliance = stored?.complianceCheckPayload as { passed: boolean; rules: unknown[] };
     expect(compliance.passed).toBe(true);
     expect(compliance.rules.length).toBeGreaterThan(0);
+  });
+});
+
+describe('CheckoutService.checkout — scheduled orders', () => {
+  let rig: Rig;
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(PINNED_NOW);
+    rig = makeRig();
+    seedHappyPath(rig);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  // 3h ahead of PINNED_NOW (Mon 14:00 CT) → 17:00 CT, inside SAMPLE_HOURS
+  // and within the [1h, 7d] scheduling window.
+  const VALID_SLOT = new Date(PINNED_NOW.getTime() + 3 * 60 * 60 * 1000).toISOString();
+
+  it('persists scheduledFor on the created order and echoes it on the response', async () => {
+    const res = await rig.service.checkout(USER_ID, CART_ID, {
+      deliveryAddressId: ADDRESS_ID,
+      driverTipCents: 0,
+      scheduledFor: VALID_SLOT,
+    });
+
+    const stored = rig.orders.rows.values().next().value;
+    expect(stored?.scheduledFor).toEqual(new Date(VALID_SLOT));
+    expect(res.order.scheduledFor).toBe(VALID_SLOT);
+  });
+
+  it('leaves scheduledFor null for an ASAP checkout (no scheduledFor supplied)', async () => {
+    const res = await rig.service.checkout(USER_ID, CART_ID, {
+      deliveryAddressId: ADDRESS_ID,
+      driverTipCents: 0,
+    });
+
+    const stored = rig.orders.rows.values().next().value;
+    expect(stored?.scheduledFor).toBeNull();
+    expect(res.order.scheduledFor).toBeNull();
+  });
+
+  it('rejects 422 ValidationError for a slot beyond the 7-day horizon before creating an order', async () => {
+    const tooFar = new Date(PINNED_NOW.getTime() + 8 * 24 * 60 * 60 * 1000).toISOString();
+
+    await expect(
+      rig.service.checkout(USER_ID, CART_ID, {
+        deliveryAddressId: ADDRESS_ID,
+        driverTipCents: 0,
+        scheduledFor: tooFar,
+      }),
+    ).rejects.toBeInstanceOf(ValidationError);
+
+    // Gate runs before any persistence — no order, no inventory delta.
+    expect(rig.orders.rows.size).toBe(0);
+    expect(rig.listings.decrementCalls).toHaveLength(0);
   });
 });
 

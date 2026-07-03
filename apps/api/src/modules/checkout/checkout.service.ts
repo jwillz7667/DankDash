@@ -141,6 +141,7 @@ import { Decimal } from 'decimal.js';
 import { ORDER_PLACED_EVENT, OrderPlacedEvent } from '../orders/order-placed.events.js';
 import { AEROPAY_CLIENT, type AeropayClientLike } from '../payments/tokens.js';
 import { promoErrorForReason, promoRowToDefinition } from '../promotions/promo.mapper.js';
+import { resolveScheduledFor } from './scheduled-window.js';
 import type {
   CheckoutCapabilitiesResponse,
   CheckoutRequest,
@@ -241,6 +242,12 @@ export class CheckoutService {
         throw new CartExpiredError(cartId, cart.expiresAt);
       }
 
+      // Resolve the optional "schedule for later" target up front (fail fast
+      // on an out-of-bounds slot before doing pricing/compliance work). `null`
+      // = ASAP. When set, the compliance evaluation below runs against this
+      // instant so the sale window is enforced at the scheduled time.
+      const scheduledFor = resolveScheduledFor(body.scheduledFor, now);
+
       // Step 3 + 4: reload entities. Address scope-check is the same 404
       // shape as cross-user / missing / soft-deleted.
       const address = await scoped.userAddresses.findById(body.deliveryAddressId);
@@ -290,13 +297,17 @@ export class CheckoutService {
         });
       }
 
-      // Step 8: compliance — server-authoritative.
+      // Step 8: compliance — server-authoritative. For a scheduled order the
+      // sale-time rules (hours, license) evaluate at `scheduledFor`, so a slot
+      // booked outside legal sale hours fails here exactly like an ASAP order
+      // placed while closed.
       const evaluation = evaluateCart(
         this.buildEvaluationContext({
           user,
           dispensary,
           address,
           lines: hydrated.map((h) => h.cartLine),
+          scheduledFor,
         }),
       );
       if (!evaluation.passed) {
@@ -366,6 +377,7 @@ export class CheckoutService {
         totalCents: pricing.totals.totalCents,
         complianceCheckPayload: serializeEvaluation(evaluation),
         deliveryAddressSnapshot: serializeAddress(address, body.deliveryInstructions),
+        scheduledFor,
         placedAt: now,
         createdAt: now,
         updatedAt: now,
@@ -642,6 +654,7 @@ export class CheckoutService {
     };
     readonly address: UserAddress;
     readonly lines: readonly CartLine[];
+    readonly scheduledFor: Date | null;
   }): EvaluationContext {
     return {
       user: {
@@ -673,6 +686,9 @@ export class CheckoutService {
         longitude: input.address.location.coordinates[0],
       },
       cart: input.lines,
+      // `null` → engine leaves `scheduledFor` undefined and every rule sees
+      // `now` (ASAP). A Date routes the sale-time rules to that instant.
+      ...(input.scheduledFor === null ? {} : { scheduledFor: input.scheduledFor }),
     };
   }
 
@@ -991,6 +1007,7 @@ function projectOrder(order: Order, items: readonly OrderItem[]): OrderResponse 
     discountCents: order.discountCents,
     totalCents: order.totalCents,
     items: items.map(projectOrderItem),
+    scheduledFor: order.scheduledFor === null ? null : order.scheduledFor.toISOString(),
     placedAt: order.placedAt.toISOString(),
     statusChangedAt: order.statusChangedAt.toISOString(),
     createdAt: order.createdAt.toISOString(),
