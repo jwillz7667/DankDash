@@ -57,6 +57,7 @@ import { DRIZZLE_DB } from '../../infrastructure/drizzle.module.js';
 import { REDIS_CLIENT } from '../../infrastructure/redis.module.js';
 import { AuthModule } from '../auth/auth.module.js';
 import { AuthNotificationsListener } from './auth-notifications.listener.js';
+import { DisputeNotificationsListener } from './dispute-notifications.listener.js';
 import {
   RedisNotificationDedupeStore,
   type NotificationDedupeStore,
@@ -300,6 +301,17 @@ const vendorOrderListenerProvider: FactoryProvider<VendorOrderNotificationsListe
     new VendorOrderNotificationsListener({ dispatcher, dispensaries, staff }),
 };
 
+const disputeListenerProvider: FactoryProvider<DisputeNotificationsListener> = {
+  provide: DisputeNotificationsListener,
+  inject: [NotificationDispatcher, DispensariesRepository, DispensaryStaffRepository],
+  useFactory: (
+    dispatcher: NotificationDispatcher,
+    dispensaries: DispensariesRepository,
+    staff: DispensaryStaffRepository,
+  ): DisputeNotificationsListener =>
+    new DisputeNotificationsListener({ dispatcher, dispensaries, staff }),
+};
+
 const providers: Provider[] = [
   pushTokensRepoProvider,
   notificationsRepoProvider,
@@ -320,6 +332,7 @@ const providers: Provider[] = [
   authListenerProvider,
   refundListenerProvider,
   vendorOrderListenerProvider,
+  disputeListenerProvider,
 ];
 
 @Module({

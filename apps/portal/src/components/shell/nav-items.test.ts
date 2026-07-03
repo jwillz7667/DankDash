@@ -15,6 +15,7 @@ describe('visibleFor', () => {
     expect(keys).toContain('products');
     expect(keys).not.toContain('staff');
     expect(keys).not.toContain('promotions');
+    expect(keys).not.toContain('disputes');
     expect(keys).not.toContain('payouts');
     expect(keys).not.toContain('settings');
   });
@@ -28,6 +29,7 @@ describe('visibleFor', () => {
       'products',
       'staff',
       'promotions',
+      'disputes',
       'payouts',
       'analytics',
       'settings',

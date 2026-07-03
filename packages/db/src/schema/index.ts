@@ -9,6 +9,7 @@ export * from './promotions.js';
 export * from './cart.js';
 export * from './orders.js';
 export * from './payments.js';
+export * from './disputes.js';
 export * from './dispatch.js';
 export * from './compliance.js';
 export * from './notifications.js';

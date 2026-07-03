@@ -9,6 +9,7 @@ import {
   dispatchOfferTemplate,
 } from './dispatch.js';
 import { dispensaryNewNearbyTemplate } from './dispensary.js';
+import { disputeOpenedTemplate, disputeResolvedTemplate } from './dispute.js';
 import {
   orderAcceptedTemplate,
   orderArrivedTemplate,
@@ -59,6 +60,8 @@ export const TEMPLATES: TemplateRegistry = {
   'vendor.new_order': vendorNewOrderTemplate,
   'vendor.payout.completed': vendorPayoutCompletedTemplate,
   'vendor.metrc.reconciliation_discrepancy': vendorMetrcReconciliationDiscrepancyTemplate,
+  'dispute.opened': disputeOpenedTemplate,
+  'dispute.resolved': disputeResolvedTemplate,
   'auth.welcome': authWelcomeTemplate,
   'auth.id_verification_required': authIdVerificationRequiredTemplate,
   'auth.password_reset': authPasswordResetTemplate,

@@ -58,6 +58,9 @@ export type NotificationTemplateKey =
   | 'vendor.new_order'
   | 'vendor.payout.completed'
   | 'vendor.metrc.reconciliation_discrepancy'
+  // Order dispute / support loop.
+  | 'dispute.opened'
+  | 'dispute.resolved'
   // Account / onboarding.
   | 'auth.welcome'
   | 'auth.id_verification_required'

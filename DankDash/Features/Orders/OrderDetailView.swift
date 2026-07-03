@@ -39,6 +39,19 @@ struct OrderDetailView: View {
       RatingSheetView(store: store.scope(state: \.tracking, action: \.tracking))
         .presentationDetents([.medium, .large])
     }
+    .sheet(
+      isPresented: Binding(
+        get: { store.tracking.reportIssuePresented },
+        set: { isPresented in
+          if !isPresented {
+            store.send(.tracking(.dismissReportIssueSheet))
+          }
+        }
+      )
+    ) {
+      ReportIssueSheetView(store: store.scope(state: \.tracking, action: \.tracking))
+        .presentationDetents([.medium, .large])
+    }
   }
 
   // MARK: - Terminal layout
@@ -64,6 +77,10 @@ struct OrderDetailView: View {
 
           itemsSection(order: order)
           totalsSection(order: order)
+
+          if order.status == .disputed {
+            disputeBanner
+          }
         } else if store.tracking.isLoading {
           loadingPlaceholder
         }
@@ -80,6 +97,15 @@ struct OrderDetailView: View {
             action: { store.send(.reorderTapped) }
           )
           .padding(.top, DankSpacing.md)
+        }
+
+        if store.tracking.canReportIssue {
+          DankButton(
+            "Report an issue",
+            style: .secondary,
+            size: .large,
+            action: { store.send(.tracking(.reportIssueTapped)) }
+          )
         }
       }
       .padding(.horizontal, DankSpacing.md)
@@ -244,6 +270,35 @@ struct OrderDetailView: View {
     .clipShape(RoundedRectangle(cornerRadius: DankRadius.md, style: .continuous))
     .accessibilityElement(children: .combine)
     .accessibilityLabel("Error: \(message)")
+  }
+
+  /// Shown on the receipt once an order is `disputed`. Uses the fetched
+  /// dispute detail when available (status + resolution note), falling back
+  /// to a generic "we're reviewing it" message before the detail loads.
+  private var disputeBanner: some View {
+    let dispute = store.tracking.dispute
+    return VStack(alignment: .leading, spacing: DankSpacing.xs) {
+      HStack(spacing: DankSpacing.xs) {
+        Image(systemName: "exclamationmark.bubble.fill")
+          .foregroundStyle(DankColor.Semantic.warning)
+          .accessibilityHidden(true)
+        Text(dispute?.status.displayLabel ?? "Issue reported")
+          .font(DankFont.headline)
+          .foregroundStyle(DankColor.Text.primary)
+        Spacer(minLength: 0)
+      }
+      Text(
+        dispute?.resolutionNote
+          ?? "We received your report and are reviewing it. We'll let you know as soon as it's resolved."
+      )
+      .font(DankFont.bodySmall)
+      .foregroundStyle(DankColor.Text.secondary)
+    }
+    .padding(DankSpacing.md)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(DankColor.Semantic.warning.opacity(0.08))
+    .clipShape(RoundedRectangle(cornerRadius: DankRadius.md, style: .continuous))
+    .accessibilityElement(children: .combine)
   }
 
   private var loadingPlaceholder: some View {

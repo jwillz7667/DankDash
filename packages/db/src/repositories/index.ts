@@ -84,4 +84,9 @@ export {
   type PartitionInfo,
   PartitionsRepository,
 } from './partitions.repo.js';
+export {
+  type DisputeResolutionPatch,
+  type DisputeWithOrderRow,
+  OrderDisputesRepository,
+} from './disputes.repo.js';
 export { WebhookEventsProcessedRepository } from './webhook-events.repo.js';

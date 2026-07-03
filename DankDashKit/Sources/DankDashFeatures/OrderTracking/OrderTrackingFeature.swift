@@ -111,6 +111,26 @@ public struct OrderTrackingFeature: Sendable {
     /// that banner — a failed submit must report where the user is looking.
     public var ratingError: String?
 
+    /// The dispute on this order, if any. Set after the user opens one, or
+    /// fetched on appear when the order is already `.disputed`.
+    public var dispute: OrderDispute?
+
+    /// True while the "Report an issue" sheet is presented.
+    public var reportIssuePresented: Bool
+
+    /// Category selected in the report sheet (defaults to `missing_item`).
+    public var disputeCategory: DisputeCategory
+
+    /// Free-text problem description backing the report sheet.
+    public var disputeDescription: String
+
+    /// True while the open-dispute request is in flight — drives the sheet
+    /// spinner and disables re-submission.
+    public var isSubmittingDispute: Bool
+
+    /// Report-sheet failure message, shown inline in the sheet.
+    public var disputeError: String?
+
     public init(
       orderId: UUID,
       order: Order? = nil,
@@ -130,7 +150,13 @@ public struct OrderTrackingFeature: Sendable {
       ratingComment: String = "",
       isSubmittingRating: Bool = false,
       ratingSubmitted: Bool = false,
-      ratingError: String? = nil
+      ratingError: String? = nil,
+      dispute: OrderDispute? = nil,
+      reportIssuePresented: Bool = false,
+      disputeCategory: DisputeCategory = .missingItem,
+      disputeDescription: String = "",
+      isSubmittingDispute: Bool = false,
+      disputeError: String? = nil
     ) {
       self.orderId = orderId
       self.order = order
@@ -151,12 +177,32 @@ public struct OrderTrackingFeature: Sendable {
       self.isSubmittingRating = isSubmittingRating
       self.ratingSubmitted = ratingSubmitted
       self.ratingError = ratingError
+      self.dispute = dispute
+      self.reportIssuePresented = reportIssuePresented
+      self.disputeCategory = disputeCategory
+      self.disputeDescription = disputeDescription
+      self.isSubmittingDispute = isSubmittingDispute
+      self.disputeError = disputeError
     }
 
     /// True when the sheet has enough to submit: at least one star and no
     /// in-flight request. Mirrors the design component's `canSubmit`.
     public var canSubmitRating: Bool {
       rating > 0 && !isSubmittingRating
+    }
+
+    /// The order can be reported on when it's delivered and has no dispute
+    /// yet — mirrors the server's eligibility (delivered order, one dispute
+    /// per order). The 48h window is enforced authoritatively server-side.
+    public var canReportIssue: Bool {
+      order?.status == .delivered && dispute == nil
+    }
+
+    /// The report sheet can submit once there's a non-empty description and
+    /// no request already in flight.
+    public var canSubmitDispute: Bool {
+      !disputeDescription.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        && !isSubmittingDispute
     }
 
     /// True once we know where the order is going (the drop-off
@@ -195,6 +241,14 @@ public struct OrderTrackingFeature: Sendable {
     case submitRatingTapped
     case ratingSubmitted(Result<Order, EquatableError>)
 
+    case reportIssueTapped
+    case dismissReportIssueSheet
+    case disputeCategoryChanged(DisputeCategory)
+    case disputeDescriptionChanged(String)
+    case submitDisputeTapped
+    case disputeSubmitted(Result<OrderDispute, EquatableError>)
+    case disputeLoaded(OrderDispute?)
+
     case delegate(Delegate)
 
     @CasePathable
@@ -220,6 +274,8 @@ public struct OrderTrackingFeature: Sendable {
     case ratingTimer
     case ratingSubmit
     case driverRefetch
+    case disputeSubmit
+    case disputeFetch
   }
 
   public var body: some ReducerOf<Self> {
@@ -253,7 +309,9 @@ public struct OrderTrackingFeature: Sendable {
           .cancel(id: CancelID.polling),
           .cancel(id: CancelID.ratingTimer),
           .cancel(id: CancelID.ratingSubmit),
-          .cancel(id: CancelID.driverRefetch)
+          .cancel(id: CancelID.driverRefetch),
+          .cancel(id: CancelID.disputeSubmit),
+          .cancel(id: CancelID.disputeFetch)
         )
 
       case .cachedDetailLoaded(let cached):
@@ -303,6 +361,12 @@ public struct OrderTrackingFeature: Sendable {
         ]
         if let timer = ratingTimerEffectIfNeeded(state: state) {
           effects.append(timer)
+        }
+        // If the order is already disputed but we don't have the dispute
+        // detail yet (e.g. opened in a prior session, or on another device),
+        // pull it so the receipt can show its status.
+        if state.order?.status == .disputed, state.dispute == nil {
+          effects.append(disputeFetchEffect(orderId: orderId))
         }
         return .merge(effects)
 
@@ -392,6 +456,68 @@ public struct OrderTrackingFeature: Sendable {
         // `isSubmittingRating` clears.
         state.isSubmittingRating = false
         state.ratingError = err.message
+        return .none
+
+      case .reportIssueTapped:
+        guard state.canReportIssue else { return .none }
+        state.disputeError = nil
+        state.reportIssuePresented = true
+        return .none
+
+      case .dismissReportIssueSheet:
+        state.reportIssuePresented = false
+        state.disputeError = nil
+        return .cancel(id: CancelID.disputeSubmit)
+
+      case .disputeCategoryChanged(let category):
+        state.disputeCategory = category
+        return .none
+
+      case .disputeDescriptionChanged(let text):
+        state.disputeDescription = text
+        return .none
+
+      case .submitDisputeTapped:
+        guard state.canSubmitDispute, state.order != nil else { return .none }
+        state.isSubmittingDispute = true
+        state.disputeError = nil
+        let orderId = state.orderId
+        let input = OpenDisputeInput(
+          category: state.disputeCategory,
+          description: state.disputeDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+        return .run { [ordersAPIClient] send in
+          do {
+            let dispute = try await ordersAPIClient.openDispute(orderId, input)
+            await send(.disputeSubmitted(.success(dispute)))
+          } catch {
+            await send(.disputeSubmitted(.failure(EquatableError(error))))
+          }
+        }.cancellable(id: CancelID.disputeSubmit, cancelInFlight: true)
+
+      case .disputeSubmitted(.success(let dispute)):
+        state.isSubmittingDispute = false
+        state.dispute = dispute
+        state.reportIssuePresented = false
+        state.disputeDescription = ""
+        state.disputeError = nil
+        // Optimistically reflect the server-side transition to `disputed`
+        // so the receipt updates immediately; the realtime stream / a
+        // re-fetch confirms it.
+        if let order = state.order {
+          state.order = order.withStatus(.disputed, at: now)
+        }
+        return .none
+
+      case .disputeSubmitted(.failure(let err)):
+        // Keep the sheet open with the failure inline so the user can retry;
+        // the submit button re-enables once `isSubmittingDispute` clears.
+        state.isSubmittingDispute = false
+        state.disputeError = err.message
+        return .none
+
+      case .disputeLoaded(let dispute):
+        state.dispute = dispute
         return .none
 
       case .delegate:
@@ -513,6 +639,17 @@ public struct OrderTrackingFeature: Sendable {
         await send(.detailLoaded(.success(detail)))
       }
     }.cancellable(id: CancelID.driverRefetch, cancelInFlight: true)
+  }
+
+  /// Best-effort dispute fetch for an order that's already `disputed`. A
+  /// failure (including the 404 the client maps to `nil`) leaves the receipt
+  /// showing the plain "Disputed" status without a banner.
+  private func disputeFetchEffect(orderId: UUID) -> Effect<Action> {
+    .run { [ordersAPIClient] send in
+      if let dispute = try? await ordersAPIClient.getDispute(orderId) {
+        await send(.disputeLoaded(dispute))
+      }
+    }.cancellable(id: CancelID.disputeFetch, cancelInFlight: true)
   }
 
   /// Returns a 5-minute `clock.sleep` effect when the current order is

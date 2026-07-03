@@ -110,6 +110,19 @@ describe('TEMPLATES registry', () => {
           discrepancyCount: 3,
           kinds: ['quantity_mismatch', 'unrecorded_sale'],
         }),
+      'dispute.opened': () =>
+        renderTemplate('dispute.opened', {
+          orderId: ORDER_ID,
+          shortCode: 'ABC123',
+          dispensaryName: 'Green Roots',
+          categoryLabel: 'Missing item',
+        }),
+      'dispute.resolved': () =>
+        renderTemplate('dispute.resolved', {
+          orderId: ORDER_ID,
+          resolution: 'refund',
+          refundAmountCents: 1_999,
+        }),
       'auth.welcome': () => renderTemplate('auth.welcome', { firstName: 'Sam' }),
       'auth.id_verification_required': () =>
         renderTemplate('auth.id_verification_required', { reason: 'document expired' }),
@@ -430,6 +443,50 @@ describe('vendor templates', () => {
     const email = rendered[0];
     if (email?.channel !== 'email') throw new TypeError('expected email');
     expect(email.text).toContain('Discrepancy kinds: unknown');
+  });
+});
+
+describe('dispute templates', () => {
+  it('dispute.opened renders email + in_app for the vendor with the category', () => {
+    const rendered = renderTemplate('dispute.opened', {
+      orderId: ORDER_ID,
+      shortCode: 'ABC123',
+      dispensaryName: 'Green Roots',
+      categoryLabel: 'Missing item',
+    });
+    expect(rendered.map((r) => r.channel)).toEqual(['email', 'in_app']);
+    const email = rendered[0];
+    if (email?.channel !== 'email') throw new TypeError('expected email');
+    expect(email.subject).toContain('ABC123');
+    expect(email.text).toContain('Missing item');
+    const inApp = rendered[1];
+    if (inApp?.channel !== 'in_app') throw new TypeError('expected in_app');
+    expect(inApp.data.templateKey).toBe('dispute.opened');
+    expect(inApp.data.shortCode).toBe('ABC123');
+  });
+
+  it('dispute.resolved (refund) renders push + in_app and states the refund amount', () => {
+    const rendered = renderTemplate('dispute.resolved', {
+      orderId: ORDER_ID,
+      resolution: 'refund',
+      refundAmountCents: 1_999,
+    });
+    expect(rendered.map((r) => r.channel)).toEqual(['push', 'in_app']);
+    const push = rendered[0];
+    if (push?.channel !== 'push') throw new TypeError('expected push');
+    expect(push.body).toContain('$19.99');
+    expect(push.data.resolution).toBe('refund');
+  });
+
+  it('dispute.resolved (no_action) omits any refund language', () => {
+    const rendered = renderTemplate('dispute.resolved', {
+      orderId: ORDER_ID,
+      resolution: 'no_action',
+    });
+    const push = rendered[0];
+    if (push?.channel !== 'push') throw new TypeError('expected push');
+    expect(push.body).not.toContain('refund');
+    expect(push.body).toContain('No further action');
   });
 });
 
