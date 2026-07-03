@@ -60,6 +60,8 @@ function makeOrder(overrides: Partial<Order> = {}): Order {
     deliveryFeeCents: 800,
     driverTipCents: 200,
     discountCents: 0,
+    promoCodeId: null,
+    discountFundedBy: null,
     totalCents: 6600,
     complianceCheckPayload: {},
     deliveryAddressSnapshot: {},
@@ -142,7 +144,10 @@ describe('runScheduledReleaseJob', () => {
   it('queries the due set with now + dispatch lead', async () => {
     const fakes = makeFakes({ due: [] });
 
-    await runScheduledReleaseJob({ now: NOW, deps: { orders: fakes.orders, logger: makeLogger() } });
+    await runScheduledReleaseJob({
+      now: NOW,
+      deps: { orders: fakes.orders, logger: makeLogger() },
+    });
 
     expect(fakes.listScheduledReadyDue).toHaveBeenCalledWith(
       new Date(NOW.getTime() + SCHEDULED_DISPATCH_LEAD_MS),
@@ -199,17 +204,18 @@ describe('runScheduledReleaseJob', () => {
     const applyTransition = vi
       .fn()
       .mockRejectedValueOnce(new RepositoryError('orders.applyTransition: connection reset'))
-      .mockImplementation((orderId: string, resolver: TransitionResolver): Promise<Order> =>
-        Promise.resolve().then(() => {
-          const decision = resolver({
-            id: orderId,
-            status: 'ready_for_pickup',
-            userId: 'user-1',
-            dispensaryId: 'disp-1',
-            driverId: null,
-          });
-          return makeOrder({ id: orderId, status: decision.toStatus });
-        }),
+      .mockImplementation(
+        (orderId: string, resolver: TransitionResolver): Promise<Order> =>
+          Promise.resolve().then(() => {
+            const decision = resolver({
+              id: orderId,
+              status: 'ready_for_pickup',
+              userId: 'user-1',
+              dispensaryId: 'disp-1',
+              driverId: null,
+            });
+            return makeOrder({ id: orderId, status: decision.toStatus });
+          }),
       );
     const fakes = makeFakes({
       due: [makeOrder({ id: 'order-1' }), makeOrder({ id: 'order-2' })],
