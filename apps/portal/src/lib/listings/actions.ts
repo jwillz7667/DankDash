@@ -18,11 +18,13 @@
  */
 import { buildServerApiClient } from '../api/server-client.js';
 import {
+  createMenuItem,
   deleteVendorListing,
   listVendorListings,
   patchVendorListing,
   requestListingImageUpload,
   triggerVendorListingsSync,
+  type CreateMenuItemInput,
   type ListingImageUploadTicket,
   type PatchVendorListingInput,
   type SyncVendorListingsResult,
@@ -65,4 +67,10 @@ export async function requestListingImageUploadAction(
   contentType: UploadableListingImageType,
 ): Promise<ListingImageUploadTicket> {
   return requestListingImageUpload(await authedClient(), contentType);
+}
+
+export async function createMenuItemAction(
+  input: CreateMenuItemInput,
+): Promise<VendorListingWithProduct> {
+  return createMenuItem(await authedClient(), input);
 }
