@@ -125,6 +125,23 @@ export interface EvaluationContext {
    * once at the top of `evaluateCart`.
    */
   readonly now?: Date;
+  /**
+   * Future-dated ("schedule for later") fulfillment target. When present,
+   * the time-of-sale rules — sale hours (Minn. Stat. § 342.27, subd. (d))
+   * and dispensary license validity — are evaluated at this instant rather
+   * than at `now`, because for a scheduled order the regulated act (the
+   * transfer/delivery) occurs at the scheduled time, not at checkout. The
+   * MN sale window must therefore hold at the SCHEDULED instant, not at the
+   * moment the order is placed (a 3 AM order for 10 AM delivery is legal).
+   *
+   * Identity rules (age, KYC), place (geofence), and cart-quantity limits
+   * stay pinned to `now` — those must hold at the moment of the transaction
+   * regardless of when it is fulfilled, and evaluating age at `now` is the
+   * stricter, fail-safe choice (the mandatory ID scan at handoff re-gates
+   * age at delivery). Omitted (the default) = ASAP: `scheduledFor` collapses
+   * to `now` and every rule sees the same wall clock.
+   */
+  readonly scheduledFor?: Date;
 }
 
 // ---------------------------------------------------------------------------
