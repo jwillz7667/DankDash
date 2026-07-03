@@ -30,6 +30,10 @@ public struct Order: Identifiable, Hashable, Sendable, Codable {
   public let totalCents: Int
   public let items: [OrderItem]
   public let placedAt: Date
+  /// Requested future delivery instant for a scheduled order, or `nil`
+  /// for an ASAP order. RFC 3339 on the wire; the server is authoritative
+  /// for whether a schedule is honored — the client renders it read-only.
+  public let scheduledFor: Date?
   public let statusChangedAt: Date
   public let createdAt: Date
   public let updatedAt: Date
@@ -50,6 +54,7 @@ public struct Order: Identifiable, Hashable, Sendable, Codable {
     totalCents: Int,
     items: [OrderItem],
     placedAt: Date,
+    scheduledFor: Date? = nil,
     statusChangedAt: Date,
     createdAt: Date,
     updatedAt: Date
@@ -69,6 +74,7 @@ public struct Order: Identifiable, Hashable, Sendable, Codable {
     self.totalCents = totalCents
     self.items = items
     self.placedAt = placedAt
+    self.scheduledFor = scheduledFor
     self.statusChangedAt = statusChangedAt
     self.createdAt = createdAt
     self.updatedAt = updatedAt
@@ -89,6 +95,9 @@ public struct OrderListItem: Identifiable, Hashable, Sendable, Codable {
   public let status: OrderStatus
   public let totalCents: Int
   public let placedAt: Date
+  /// Requested future delivery instant for a scheduled order, or `nil` for
+  /// an ASAP order (see ``Order/scheduledFor``).
+  public let scheduledFor: Date?
   public let statusChangedAt: Date
 
   public init(
@@ -98,6 +107,7 @@ public struct OrderListItem: Identifiable, Hashable, Sendable, Codable {
     status: OrderStatus,
     totalCents: Int,
     placedAt: Date,
+    scheduledFor: Date? = nil,
     statusChangedAt: Date
   ) {
     self.id = id
@@ -106,6 +116,7 @@ public struct OrderListItem: Identifiable, Hashable, Sendable, Codable {
     self.status = status
     self.totalCents = totalCents
     self.placedAt = placedAt
+    self.scheduledFor = scheduledFor
     self.statusChangedAt = statusChangedAt
   }
 }

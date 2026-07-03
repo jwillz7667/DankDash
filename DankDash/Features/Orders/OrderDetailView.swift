@@ -113,6 +113,11 @@ struct OrderDetailView: View {
       Text("Placed \(formatPlacedAt(order.placedAt))")
         .font(DankFont.caption)
         .foregroundStyle(DankColor.Text.muted)
+      if let scheduledFor = order.scheduledFor {
+        Label("Scheduled for \(formatScheduledFor(scheduledFor))", systemImage: "calendar.badge.clock")
+          .font(DankFont.caption.weight(.semibold))
+          .foregroundStyle(DankColor.Text.secondary)
+      }
     }
     .accessibilityElement(children: .combine)
   }
@@ -267,6 +272,18 @@ struct OrderDetailView: View {
     let f = DateFormatter()
     f.dateStyle = .medium
     f.timeStyle = .short
+    return f.string(from: date)
+  }
+
+  /// Scheduled delivery reads in Central time — every MN dispensary is in
+  /// America/Chicago, and the requested window is business-hour local, so
+  /// rendering in the device's own zone would misstate the slot for a
+  /// traveling customer. Renders e.g. "Thu, Jul 2 at 3:00 PM".
+  private func formatScheduledFor(_ date: Date) -> String {
+    let f = DateFormatter()
+    f.locale = Locale(identifier: "en_US")
+    f.timeZone = TimeZone(identifier: "America/Chicago")
+    f.dateFormat = "EEE, MMM d 'at' h:mm a"
     return f.string(from: date)
   }
 }

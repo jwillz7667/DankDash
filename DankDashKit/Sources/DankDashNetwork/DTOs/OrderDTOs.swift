@@ -95,6 +95,10 @@ public struct OrderResponseDTO: Decodable, Sendable, Equatable {
   public let totalCents: Int
   public let items: [OrderItemResponseDTO]
   public let placedAt: String
+  /// Requested future delivery instant for a scheduled order; `nil`/absent
+  /// for ASAP. Optional so a missing key decodes cleanly (synthesized
+  /// `Decodable` uses `decodeIfPresent`) rather than failing the whole order.
+  public let scheduledFor: String?
   public let statusChangedAt: String
   public let createdAt: String
   public let updatedAt: String
@@ -115,6 +119,7 @@ public struct OrderResponseDTO: Decodable, Sendable, Equatable {
     totalCents: Int,
     items: [OrderItemResponseDTO],
     placedAt: String,
+    scheduledFor: String? = nil,
     statusChangedAt: String,
     createdAt: String,
     updatedAt: String
@@ -134,6 +139,7 @@ public struct OrderResponseDTO: Decodable, Sendable, Equatable {
     self.totalCents = totalCents
     self.items = items
     self.placedAt = placedAt
+    self.scheduledFor = scheduledFor
     self.statusChangedAt = statusChangedAt
     self.createdAt = createdAt
     self.updatedAt = updatedAt
@@ -154,6 +160,10 @@ public extension OrderResponseDTO {
     guard let parsedStatusChangedAt = CatalogWire.parseISO8601(statusChangedAt) else { return nil }
     guard let parsedCreated = CatalogWire.parseISO8601(createdAt) else { return nil }
     guard let parsedUpdated = CatalogWire.parseISO8601(updatedAt) else { return nil }
+    // Optional: an absent/null schedule is ASAP, and an unparseable value
+    // degrades to ASAP rather than refusing the whole order — the schedule
+    // is display-only and the server remains authoritative.
+    let parsedScheduledFor = scheduledFor.flatMap(CatalogWire.parseISO8601)
     var parsedItems: [OrderItem] = []
     parsedItems.reserveCapacity(items.count)
     for item in items {
@@ -176,6 +186,7 @@ public extension OrderResponseDTO {
       totalCents: totalCents,
       items: parsedItems,
       placedAt: parsedPlacedAt,
+      scheduledFor: parsedScheduledFor,
       statusChangedAt: parsedStatusChangedAt,
       createdAt: parsedCreated,
       updatedAt: parsedUpdated
@@ -429,6 +440,9 @@ public struct OrderListItemDTO: Decodable, Sendable, Equatable {
   public let status: String
   public let totalCents: Int
   public let placedAt: String
+  /// Requested future delivery instant; `nil`/absent for ASAP. Optional so
+  /// a missing key decodes cleanly via synthesized `decodeIfPresent`.
+  public let scheduledFor: String?
   public let statusChangedAt: String
 
   public init(
@@ -438,6 +452,7 @@ public struct OrderListItemDTO: Decodable, Sendable, Equatable {
     status: String,
     totalCents: Int,
     placedAt: String,
+    scheduledFor: String? = nil,
     statusChangedAt: String
   ) {
     self.id = id
@@ -446,6 +461,7 @@ public struct OrderListItemDTO: Decodable, Sendable, Equatable {
     self.status = status
     self.totalCents = totalCents
     self.placedAt = placedAt
+    self.scheduledFor = scheduledFor
     self.statusChangedAt = statusChangedAt
   }
 }
@@ -457,6 +473,7 @@ public extension OrderListItemDTO {
     guard let parsedStatus = OrderStatus(rawValue: status) else { return nil }
     guard let parsedPlacedAt = CatalogWire.parseISO8601(placedAt) else { return nil }
     guard let parsedStatusChangedAt = CatalogWire.parseISO8601(statusChangedAt) else { return nil }
+    let parsedScheduledFor = scheduledFor.flatMap(CatalogWire.parseISO8601)
     return OrderListItem(
       id: parsedID,
       shortCode: shortCode,
@@ -464,6 +481,7 @@ public extension OrderListItemDTO {
       status: parsedStatus,
       totalCents: totalCents,
       placedAt: parsedPlacedAt,
+      scheduledFor: parsedScheduledFor,
       statusChangedAt: parsedStatusChangedAt
     )
   }
