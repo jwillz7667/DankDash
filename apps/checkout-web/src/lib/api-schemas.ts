@@ -81,6 +81,7 @@ export const checkoutOrderSchema = z.object({
   driverTipCents: z.number().int().nonnegative(),
   discountCents: z.number().int().nonnegative(),
   totalCents: z.number().int().nonnegative(),
+  scheduledFor: z.string().nullable(),
 });
 export type CheckoutOrder = z.infer<typeof checkoutOrderSchema>;
 

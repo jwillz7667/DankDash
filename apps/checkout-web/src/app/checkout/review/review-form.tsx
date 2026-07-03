@@ -9,6 +9,7 @@ import {
   tipDollarsToCents,
   TIP_PRESETS_CENTS,
 } from '@/lib/format';
+import { computeScheduleSlots } from '@/lib/schedule-slots';
 
 function SubmitButton({ totalCents }: { totalCents: number }): ReactNode {
   const { pending } = useFormStatus();
@@ -39,6 +40,10 @@ export function ReviewForm({
 }): ReactNode {
   const [tipCents, setTipCents] = useState<number>(TIP_PRESETS_CENTS[1] ?? 500);
   const [customDollars, setCustomDollars] = useState<string>('');
+  // Computed once at mount against the client clock; the server re-validates.
+  const [slots] = useState(() => computeScheduleSlots(new Date()));
+  const [isScheduled, setIsScheduled] = useState<boolean>(false);
+  const [slotIso, setSlotIso] = useState<string>(slots[0]?.iso ?? '');
 
   function selectPreset(cents: number): void {
     setTipCents(cents);
@@ -54,9 +59,61 @@ export function ReviewForm({
   }
 
   const isCustom = customDollars.length > 0;
+  const hasSlots = slots.length > 0;
+  const scheduledForValue = isScheduled && slotIso.length > 0 ? slotIso : '';
 
   return (
     <form action={action} className="card">
+      <h2>Delivery time</h2>
+      <div className="timing" role="radiogroup" aria-label="Delivery time">
+        <label>
+          <input
+            type="radio"
+            name="deliveryTiming"
+            value="asap"
+            checked={!isScheduled}
+            onChange={() => {
+              setIsScheduled(false);
+            }}
+          />
+          Deliver ASAP
+        </label>
+        <label>
+          <input
+            type="radio"
+            name="deliveryTiming"
+            value="scheduled"
+            checked={isScheduled}
+            disabled={!hasSlots}
+            onChange={() => {
+              setIsScheduled(true);
+            }}
+          />
+          Schedule for later
+        </label>
+      </div>
+
+      {isScheduled && hasSlots ? (
+        <>
+          <label htmlFor="scheduled-slot">Delivery time slot</label>
+          <select
+            id="scheduled-slot"
+            value={slotIso}
+            onChange={(e) => {
+              setSlotIso(e.target.value);
+            }}
+          >
+            {slots.map((slot) => (
+              <option key={slot.iso} value={slot.iso}>
+                {slot.label}
+              </option>
+            ))}
+          </select>
+        </>
+      ) : null}
+
+      <input type="hidden" name="scheduledFor" value={scheduledForValue} />
+
       <h2>Driver tip</h2>
       <div className="tips" role="group" aria-label="Driver tip">
         {TIP_PRESETS_CENTS.map((cents) => (

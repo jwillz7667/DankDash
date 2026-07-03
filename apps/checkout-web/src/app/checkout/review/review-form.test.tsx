@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react';
+import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { ReviewForm } from './review-form.js';
@@ -61,5 +61,32 @@ describe('ReviewForm', () => {
     render(<ReviewForm subtotalCents={1000} promoCode={null} discountCents={0} action={vi.fn()} />);
     const textarea = screen.getByLabelText(/Delivery instructions/i);
     expect(textarea).toHaveAttribute('name', 'deliveryInstructions');
+  });
+
+  it('defaults to ASAP with an empty scheduledFor hidden field', () => {
+    const { container } = render(
+      <ReviewForm subtotalCents={2000} promoCode={null} discountCents={0} action={noop} />,
+    );
+
+    expect(screen.getByRole('radio', { name: /Deliver ASAP/i })).toBeChecked();
+    const hidden = container.querySelector<HTMLInputElement>('input[name="scheduledFor"]');
+    expect(hidden?.value).toBe('');
+  });
+
+  it('sets scheduledFor to the chosen slot when scheduling for later', async () => {
+    const user = userEvent.setup();
+    const { container } = render(
+      <ReviewForm subtotalCents={2000} promoCode={null} discountCents={0} action={noop} />,
+    );
+
+    await user.click(screen.getByRole('radio', { name: /Schedule for later/i }));
+    const select = screen.getByRole('combobox', { name: /Delivery time slot/i });
+    const options = within(select).getAllByRole('option');
+    const target = options[options.length - 1] as HTMLOptionElement;
+    await user.selectOptions(select, target.value);
+
+    const hidden = container.querySelector<HTMLInputElement>('input[name="scheduledFor"]');
+    expect(hidden?.value).toBe(target.value);
+    expect(hidden?.value.length).toBeGreaterThan(0);
   });
 });

@@ -167,6 +167,8 @@ export interface PlaceCheckoutInput {
   readonly deliveryAddressId: string;
   readonly driverTipCents: number;
   readonly deliveryInstructions?: string;
+  /** ISO-8601 instant (with offset) for a scheduled delivery. Omit = ASAP. */
+  readonly scheduledFor?: string;
 }
 
 /** Place the order. The API re-runs compliance inside the same transaction. */
@@ -182,6 +184,9 @@ export async function placeCheckout(
   };
   if (input.deliveryInstructions !== undefined && input.deliveryInstructions.length > 0) {
     body['deliveryInstructions'] = input.deliveryInstructions;
+  }
+  if (input.scheduledFor !== undefined && input.scheduledFor.length > 0) {
+    body['scheduledFor'] = input.scheduledFor;
   }
   const json = await request(
     options,
