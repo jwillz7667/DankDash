@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { resolveWindowFromSearchParams } from './date-range-picker.js';
+import { resolveWindowFromSearchParams } from './window.js';
 
 describe('resolveWindowFromSearchParams', () => {
   it('falls back to a 7-day window when no params are present', () => {

@@ -1,6 +1,5 @@
 import { AlertTriangle, BarChart3, DollarSign, ShoppingCart } from 'lucide-react';
 import { type ReactNode } from 'react';
-import { resolveWindowFromSearchParams } from '../../../../components/analytics/date-range-picker.js';
 import { HourlyHeatmap } from '../../../../components/analytics/hourly-heatmap.js';
 import { RevenueChart } from '../../../../components/analytics/revenue-chart.js';
 import { TopProductsList } from '../../../../components/analytics/top-products-list.js';
@@ -18,6 +17,7 @@ import {
   formatMoney,
   formatWindowLabel,
 } from '../../../../lib/analytics/format.js';
+import { resolveWindowFromSearchParams } from '../../../../lib/analytics/window.js';
 import { buildServerApiClient } from '../../../../lib/api/server-client.js';
 import {
   getVendorSalesAnalytics,

@@ -17,6 +17,7 @@
  */
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useMemo, type ReactNode } from 'react';
+import { presetWindow } from '../../lib/analytics/window.js';
 import { cn } from '../../lib/cn.js';
 
 export interface DateRangePickerProps {
@@ -42,18 +43,6 @@ const PRESETS: ReadonlyArray<Preset> = [
 ];
 
 const DEFAULT_PRESET_KEY = '7d';
-
-/**
- * Compute the half-open `[from, to)` UTC window for a preset. `to` is
- * tomorrow's UTC midnight so the bucket for "today so far" lands in the
- * window — vendors expect to see partial-day numbers without having to
- * pick a custom range.
- */
-function presetWindow(days: number, now: Date): { from: string; to: string } {
-  const toMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1, 0, 0, 0, 0);
-  const fromMs = toMs - days * 24 * 60 * 60 * 1000;
-  return { from: new Date(fromMs).toISOString(), to: new Date(toMs).toISOString() };
-}
 
 export function DateRangePicker({ nowFactory }: DateRangePickerProps): ReactNode {
   const router = useRouter();
@@ -110,28 +99,4 @@ export function DateRangePicker({ nowFactory }: DateRangePickerProps): ReactNode
       })}
     </div>
   );
-}
-
-/**
- * Server-component helper — resolves the window from the page's
- * `searchParams`. Falls back to the default preset (last 7 days)
- * when the URL is bare, so the first visit doesn't redirect or
- * 400 the API.
- */
-export function resolveWindowFromSearchParams(
-  searchParams: { readonly from?: string | string[]; readonly to?: string | string[] },
-  now: Date = new Date(),
-): { from: string; to: string } {
-  const fromParam = typeof searchParams.from === 'string' ? searchParams.from : undefined;
-  const toParam = typeof searchParams.to === 'string' ? searchParams.to : undefined;
-  if (fromParam !== undefined && toParam !== undefined && isIsoZ(fromParam) && isIsoZ(toParam)) {
-    return { from: fromParam, to: toParam };
-  }
-  return presetWindow(7, now);
-}
-
-function isIsoZ(value: string): boolean {
-  // Accept any ISO-8601 with a Z or numeric offset. We only parse the
-  // surface; the API re-validates and 400s on garbage.
-  return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/.test(value);
 }
