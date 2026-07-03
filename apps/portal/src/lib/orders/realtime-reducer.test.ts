@@ -18,6 +18,7 @@ function order(
     acceptedAt: null,
     preppingAt: null,
     preparedAt: null,
+    scheduledFor: null,
     ...overrides,
   };
 }

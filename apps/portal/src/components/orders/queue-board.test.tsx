@@ -39,6 +39,7 @@ function order(
     acceptedAt: null,
     preppingAt: null,
     preparedAt: null,
+    scheduledFor: null,
     ...overrides,
   };
 }
@@ -136,6 +137,7 @@ function orderDetail(overrides: Partial<VendorOrderDetail> = {}): VendorOrderDet
       ratedAt: null,
     },
     ratings: { customer: null, review: null, dispensary: null, driver: null },
+    scheduledFor: null,
     ...overrides,
   };
 }

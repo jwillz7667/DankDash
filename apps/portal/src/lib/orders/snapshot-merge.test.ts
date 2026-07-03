@@ -17,6 +17,7 @@ function order(overrides: Partial<VendorQueueOrderSummary> = {}): VendorQueueOrd
     acceptedAt: null,
     preppingAt: null,
     preparedAt: null,
+    scheduledFor: null,
     ...overrides,
   };
 }

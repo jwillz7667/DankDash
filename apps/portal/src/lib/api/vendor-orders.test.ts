@@ -144,6 +144,7 @@ describe('getVendorOrder', () => {
         ratedAt: null,
       },
       ratings: { customer: null, review: null, dispensary: null, driver: null },
+      scheduledFor: null,
     };
     const { client, captured } = newClient(() => buildResponse(200, detail));
 

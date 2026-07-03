@@ -1,7 +1,7 @@
 'use client';
 
 import { useDraggable } from '@dnd-kit/core';
-import { Clock, GripVertical, Navigation, Package, User } from 'lucide-react';
+import { CalendarClock, Clock, GripVertical, Navigation, Package, User } from 'lucide-react';
 import Link from 'next/link';
 import { type CSSProperties, type ReactNode } from 'react';
 import { type OrderStatus, type VendorQueueOrderSummary } from '../../lib/api/vendor-orders.js';
@@ -10,9 +10,11 @@ import {
   ageTone,
   formatMoney,
   formatRelativeTime,
+  formatScheduledFor,
   formatShortCode,
   type AgeTone,
 } from '../../lib/orders/format.js';
+import { Badge } from '../ui/badge.js';
 
 export interface QueueCardProps {
   readonly order: VendorQueueOrderSummary;
@@ -184,6 +186,17 @@ function CardContent({
           {formatMoney(order.totalCents)}
         </span>
       </header>
+      {order.scheduledFor !== null && (
+        <div className="mt-2">
+          <Badge
+            tone="info"
+            icon={<CalendarClock aria-hidden="true" className="h-3 w-3" />}
+            data-testid="queue-card-scheduled"
+          >
+            Scheduled {formatScheduledFor(order.scheduledFor)}
+          </Badge>
+        </div>
+      )}
       <dl className="mt-3 flex items-center gap-3 text-xs text-muted">
         <div className="flex items-center gap-1">
           <Package aria-hidden="true" className="h-3.5 w-3.5" />

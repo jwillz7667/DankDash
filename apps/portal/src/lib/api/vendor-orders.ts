@@ -87,6 +87,12 @@ export interface VendorQueueOrderSummary {
   readonly acceptedAt: string | null;
   readonly preppingAt: string | null;
   readonly preparedAt: string | null;
+  /**
+   * Requested delivery instant (ISO-8601). `null` for ASAP orders — the
+   * common case. A non-null value flags a future-dated ("scheduled")
+   * delivery the dispensary should stage rather than work immediately.
+   */
+  readonly scheduledFor: string | null;
 }
 
 export interface VendorOrderTimestamps {
@@ -154,6 +160,11 @@ export interface VendorOrderDetail {
   readonly timestamps: VendorOrderTimestamps;
   readonly ratings: VendorOrderRatings;
   readonly delivery?: VendorOrderDeliveryGeo;
+  /**
+   * Requested delivery instant (ISO-8601). `null` for ASAP orders — see
+   * {@link VendorQueueOrderSummary.scheduledFor}.
+   */
+  readonly scheduledFor: string | null;
 }
 
 export interface ListVendorQueueParams {

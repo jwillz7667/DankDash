@@ -95,10 +95,21 @@ export function columnKeyForStatus(status: OrderStatus): QueueColumnKey | undefi
 export type BucketedQueue = Readonly<Record<QueueColumnKey, readonly VendorQueueOrderSummary[]>>;
 
 /**
- * Group a flat order list by column. Stable within a column —
- * preserves the API-side ordering (oldest `statusChangedAt` first,
- * which puts the most-aged work at the top so the dispensary always
- * sees the bottleneck first).
+ * ASAP orders (`scheduledFor == null`) rank ahead of future-dated
+ * ("scheduled") orders — the dispensary works the immediate queue first
+ * and stages scheduled deliveries. A `null` scheduledFor is the common
+ * case, so it sorts first.
+ */
+function scheduledRank(order: VendorQueueOrderSummary): 0 | 1 {
+  return order.scheduledFor === null ? 0 : 1;
+}
+
+/**
+ * Group a flat order list by column. Within a column, ASAP orders sort
+ * ahead of scheduled ones; the API-side ordering (oldest
+ * `statusChangedAt` first, so the most-aged work floats to the top) is
+ * otherwise preserved — the sort is stable, so equal-rank orders keep
+ * their incoming relative order.
  *
  * Pure: no side effects, deterministic for a given input. Memoizing
  * is the caller's job — React's `useMemo` is the natural fit on the
@@ -115,6 +126,9 @@ export function bucketByColumn(orders: readonly VendorQueueOrderSummary[]): Buck
     const key = columnKeyForStatus(order.status);
     if (key === undefined) continue;
     buckets[key].push(order);
+  }
+  for (const column of Object.values(buckets)) {
+    column.sort((a, b) => scheduledRank(a) - scheduledRank(b));
   }
   return buckets;
 }
