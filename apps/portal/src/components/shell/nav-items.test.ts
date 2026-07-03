@@ -14,6 +14,7 @@ describe('visibleFor', () => {
     // products (the server still enforces all compliance limits).
     expect(keys).toContain('products');
     expect(keys).not.toContain('staff');
+    expect(keys).not.toContain('disputes');
     expect(keys).not.toContain('payouts');
     expect(keys).not.toContain('settings');
   });
@@ -26,6 +27,7 @@ describe('visibleFor', () => {
       'menu',
       'products',
       'staff',
+      'disputes',
       'payouts',
       'analytics',
       'settings',
