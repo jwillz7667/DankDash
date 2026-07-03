@@ -1,6 +1,5 @@
 import { AlertTriangle } from 'lucide-react';
 import { type ReactNode } from 'react';
-import { resolveWindowFromSearchParams } from '../../../../components/analytics/date-range-picker.js';
 import { DeadInventoryTable } from '../../../../components/analytics/dead-inventory-table.js';
 import { ReorderRateCard } from '../../../../components/analytics/reorder-rate-card.js';
 import { TopProductsList } from '../../../../components/analytics/top-products-list.js';
@@ -12,6 +11,7 @@ import {
   CardTitle,
 } from '../../../../components/ui/card.js';
 import { formatWindowLabel } from '../../../../lib/analytics/format.js';
+import { resolveWindowFromSearchParams } from '../../../../lib/analytics/window.js';
 import { buildServerApiClient } from '../../../../lib/api/server-client.js';
 import {
   getVendorProductsAnalytics,
