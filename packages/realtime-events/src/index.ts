@@ -7,6 +7,7 @@ export {
   driverLocationPayloadSchema,
   offerNewPayloadSchema,
   offerExpiredPayloadSchema,
+  driverShiftEndedPayloadSchema,
   customerEtaUpdatedPayloadSchema,
   type RealtimeEvent,
   type RealtimeEventType,
@@ -16,6 +17,7 @@ export {
   type DriverLocationPayload,
   type OfferNewPayload,
   type OfferExpiredPayload,
+  type DriverShiftEndedPayload,
   type CustomerEtaUpdatedPayload,
 } from './schemas.js';
 
