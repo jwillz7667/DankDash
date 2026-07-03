@@ -56,6 +56,11 @@ export const NOTIFICATION_CATEGORY_BY_TEMPLATE: Readonly<
   'vendor.new_order': 'vendor',
   'vendor.payout.completed': 'vendor',
   'vendor.metrc.reconciliation_discrepancy': 'vendor',
+  // A customer's dispute must reach the store regardless of any staff-side
+  // preference (non-suppressible vendor category); the resolution reaches the
+  // customer as an account-category (support/money) notification.
+  'dispute.opened': 'vendor',
+  'dispute.resolved': 'account',
   'auth.welcome': 'account',
   'auth.id_verification_required': 'account',
   'auth.password_reset': 'account',
