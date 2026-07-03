@@ -33,10 +33,13 @@ import { Roles } from '../../auth/decorators/roles.decorator.js';
 import { RolesGuard } from '../../auth/guards/roles.guard.js';
 import { CurrentDispensary } from '../../listings/vendor/current-dispensary.decorator.js';
 import { VendorContextGuard } from '../../listings/vendor/vendor-context.guard.js';
-import { CreateVendorProductDto, PatchVendorProductDto } from './dto/vendor-product.dto.js';
+import {
+  CreateVendorProductDto,
+  PatchVendorProductDto,
+  type VendorProductResponse,
+} from './dto/vendor-product.dto.js';
 import { VendorProductsService } from './vendor-products.service.js';
 import type { VendorContext } from '../../listings/vendor/vendor-context.types.js';
-import type { ProductResponse } from '../dto/index.js';
 
 @Controller('vendor/products')
 @UseGuards(VendorContextGuard, RolesGuard)
@@ -49,7 +52,7 @@ export class VendorProductsController {
   @RateLimit({ name: 'vendor-products-list', tracker: 'user', limit: 120, windowMs: 60_000 })
   async list(
     @CurrentDispensary() ctx: VendorContext,
-  ): Promise<{ products: readonly ProductResponse[] }> {
+  ): Promise<{ products: readonly VendorProductResponse[] }> {
     return { products: await this.products.list(ctx) };
   }
 
@@ -59,7 +62,7 @@ export class VendorProductsController {
   get(
     @CurrentDispensary() ctx: VendorContext,
     @Param('id', ParseUUIDPipe) id: string,
-  ): Promise<ProductResponse> {
+  ): Promise<VendorProductResponse> {
     return this.products.get(ctx, id);
   }
 
@@ -69,7 +72,7 @@ export class VendorProductsController {
   create(
     @CurrentDispensary() ctx: VendorContext,
     @Body() body: CreateVendorProductDto,
-  ): Promise<ProductResponse> {
+  ): Promise<VendorProductResponse> {
     return this.products.create(ctx, body);
   }
 
@@ -80,7 +83,7 @@ export class VendorProductsController {
     @CurrentDispensary() ctx: VendorContext,
     @Param('id', ParseUUIDPipe) id: string,
     @Body() body: PatchVendorProductDto,
-  ): Promise<ProductResponse> {
+  ): Promise<VendorProductResponse> {
     return this.products.patch(ctx, id, body);
   }
 
