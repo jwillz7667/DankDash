@@ -69,6 +69,13 @@ export interface TransitionRequest {
    * Veriff scan ref + passed flag on ID_SCAN_PASSED/FAILED).
    */
   readonly patch?: OrderStatusTransitionInput['patch'];
+  /**
+   * When `false`, the repo skips the automatic per-state timestamp write for
+   * the destination status. The only caller that sets this is the
+   * dispute-resolution path (`disputed` → `delivered`), which must preserve
+   * the original `delivered_at`. See `OrderStatusTransitionInput.stampTimestamp`.
+   */
+  readonly stampTimestamp?: boolean;
 }
 
 /**
@@ -135,7 +142,21 @@ const AUTH_BY_EVENT: Readonly<Record<OrderEventType, AuthFn>> = {
   DRIVER_ID_SCAN_RETRY: assignedDriver,
   DRIVER_RETURNED: assignedDriver,
   DISPUTE_OPENED: customerOrAdmin,
+  // The customer opens a dispute; the dispensary (or an admin, for support
+  // tooling) resolves it — same authz surface as the other vendor actions.
+  DISPUTE_RESOLVED: vendorOwnsOrder,
 };
+
+/**
+ * The two terminal states that still carry a documented exit edge:
+ * `delivered` → `disputed` (DISPUTE_OPENED) and `disputed` → `delivered`
+ * (DISPUTE_RESOLVED). Every other terminal state rejects all events. Kept as
+ * a set so the guard below reads as intent rather than a chain of `!==`.
+ */
+const TERMINAL_STATES_WITH_EXIT: ReadonlySet<OrderState> = new Set<OrderState>([
+  'delivered',
+  'disputed',
+]);
 
 export interface ScopedOrderRepos {
   readonly orders: OrdersRepository;
@@ -242,13 +263,13 @@ export class OrderTransitionService {
         }
 
         const fromStatus = locked.status;
-        // Defence-in-depth: a terminal state must never accept any event
-        // (with `delivered` → `disputed` as the documented exception in
-        // the machine itself). The state-machine `nextOrderState` already
-        // enforces this, but checking it up here keeps the error code
-        // explicit (`ORDER_TERMINAL_STATE`) without depending on the
-        // machine to classify it.
-        if (isTerminalOrderState(fromStatus) && fromStatus !== 'delivered') {
+        // Defence-in-depth: a terminal state must never accept any event,
+        // except the two documented exit edges (`delivered` → `disputed`
+        // and `disputed` → `delivered`) declared in the machine itself. The
+        // state-machine `nextOrderState` already enforces this, but checking
+        // it up here keeps the error code explicit (`ORDER_TERMINAL_STATE`)
+        // without depending on the machine to classify it.
+        if (isTerminalOrderState(fromStatus) && !TERMINAL_STATES_WITH_EXIT.has(fromStatus)) {
           throw OrderError.terminalState(fromStatus, req.event);
         }
 
@@ -263,6 +284,7 @@ export class OrderTransitionService {
           payload: req.payload,
           reason: req.reason,
           patch: req.patch,
+          stampTimestamp: req.stampTimestamp,
         };
       });
     } catch (err) {

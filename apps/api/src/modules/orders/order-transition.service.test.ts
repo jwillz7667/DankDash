@@ -542,12 +542,14 @@ describe('OrderTransitionService.transition', () => {
       expect(emitted).toHaveLength(0);
     });
 
-    it('a terminal state (canceled, rejected, returned_to_store, disputed, payment_failed) rejects any event with ORDER_TERMINAL_STATE', async () => {
+    it('a terminal state (canceled, rejected, returned_to_store, payment_failed) rejects any event with ORDER_TERMINAL_STATE', async () => {
+      // `disputed` is deliberately excluded: like `delivered`, it is a
+      // terminal state that carries one documented exit edge
+      // (DISPUTE_RESOLVED), so it is asserted in its own test below.
       const TERMINAL_NO_OUTBOUND: readonly Order['status'][] = [
         'canceled',
         'rejected',
         'returned_to_store',
-        'disputed',
         'payment_failed',
       ];
       for (const status of TERMINAL_NO_OUTBOUND) {
@@ -580,6 +582,29 @@ describe('OrderTransitionService.transition', () => {
           orderId: ORDER_ID,
           event: 'VENDOR_ACCEPT',
           actor: { userId: USER_ID, role: 'vendor', dispensaryId: DISPENSARY_ID },
+        }),
+      ).rejects.toMatchObject({ code: 'ORDER_INVALID_TRANSITION', statusCode: 422 });
+    });
+
+    it('disputed is the documented exception — DISPUTE_RESOLVED is allowed; other events are not', async () => {
+      const { service } = makeService([makeOrder({ status: 'disputed' })]);
+
+      // Allowed: vendor resolves the dispute, order returns to delivered.
+      const r = await service.transition({
+        orderId: ORDER_ID,
+        event: 'DISPUTE_RESOLVED',
+        actor: { userId: USER_ID, role: 'vendor', dispensaryId: DISPENSARY_ID },
+        stampTimestamp: false,
+      });
+      expect(r.toStatus).toBe('delivered');
+
+      // Not allowed (machine rejects any other event out of disputed).
+      const { service: s2 } = makeService([makeOrder({ status: 'disputed' })]);
+      await expect(
+        s2.transition({
+          orderId: ORDER_ID,
+          event: 'CUSTOMER_CANCEL',
+          actor: { userId: USER_ID, role: 'customer' },
         }),
       ).rejects.toMatchObject({ code: 'ORDER_INVALID_TRANSITION', statusCode: 422 });
     });
