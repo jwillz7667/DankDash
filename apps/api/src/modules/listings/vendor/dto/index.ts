@@ -7,6 +7,12 @@ export {
   type PatchListingRequest,
 } from './create-listing.dto.js';
 export {
+  CreateMenuItemListingSchema,
+  CreateMenuItemRequestDto,
+  CreateMenuItemRequestSchema,
+  type CreateMenuItemRequest,
+} from './create-menu-item.dto.js';
+export {
   ListingListResponseSchema,
   ListingResponseSchema,
   ListingWithProductResponseSchema,

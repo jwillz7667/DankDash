@@ -38,14 +38,17 @@ import {
   type ScopedRepos,
   type ScopedReposFactory,
 } from './vendor-listings.service.js';
-import type { PatchListingRequest } from './dto/index.js';
+import type { CreateMenuItemRequest, PatchListingRequest } from './dto/index.js';
 import type { VendorContext } from './vendor-context.types.js';
 import type {
   Database,
   DispensaryListing,
   DispensaryListingsRepository,
   NewDispensaryListing,
+  NewProduct,
   Product,
+  ProductCategoriesRepository,
+  ProductCategory,
   ProductsRepository,
 } from '@dankdash/db';
 
@@ -56,6 +59,8 @@ const STAFF_ID = '01935f3d-0000-7000-8000-000000000050';
 const PRODUCT_ID = '01935f3d-0000-7000-8000-000000000020';
 const LISTING_ID = '01935f3d-0000-7000-8000-000000000030';
 const OTHER_LISTING_ID = '01935f3d-0000-7000-8000-000000000031';
+const CATEGORY_ID = '01935f3d-0000-7000-8000-000000000040';
+const NEW_PRODUCT_ID = '01935f3d-0000-7000-8000-0000000000bb';
 
 const CTX: VendorContext = {
   dispensaryId: DISPENSARY_ID,
@@ -244,14 +249,64 @@ class FakeListingsRepo implements Pick<
   }
 }
 
-class FakeProductsRepo implements Pick<ProductsRepository, 'findById'> {
+class FakeProductsRepo implements Pick<ProductsRepository, 'findById' | 'create'> {
   public rows = new Map<string, Product>();
+  public createCalls: (Omit<NewProduct, 'id'> & { id?: string })[] = [];
 
   seed(p: Product): void {
     this.rows.set(p.id, p);
   }
 
   findById(id: string): Promise<Product | null> {
+    return Promise.resolve(this.rows.get(id) ?? null);
+  }
+
+  create(input: Omit<NewProduct, 'id'> & { readonly id?: string }): Promise<Product> {
+    this.createCalls.push(input);
+    const now = new Date('2026-05-18T19:00:00.000Z');
+    const row: Product = {
+      id: input.id ?? NEW_PRODUCT_ID,
+      categoryId: input.categoryId,
+      brand: input.brand,
+      name: input.name,
+      description: input.description ?? null,
+      productType: input.productType,
+      strainType: input.strainType ?? null,
+      thcMgPerUnit: input.thcMgPerUnit,
+      cbdMgPerUnit: input.cbdMgPerUnit ?? '0',
+      weightGramsPerUnit: input.weightGramsPerUnit ?? '0',
+      servingCount: input.servingCount ?? null,
+      thcMgPerServing: input.thcMgPerServing ?? null,
+      imageKeys: input.imageKeys ?? [],
+      searchVector: null,
+      createdByDispensaryId: input.createdByDispensaryId ?? null,
+      effectsTags: input.effectsTags ?? [],
+      flavorTags: input.flavorTags ?? [],
+      isActive: true,
+      createdAt: now,
+      updatedAt: now,
+      deletedAt: null,
+    };
+    this.rows.set(row.id, row);
+    return Promise.resolve(row);
+  }
+}
+
+class FakeCategoriesRepo implements Pick<ProductCategoriesRepository, 'findById'> {
+  public rows = new Map<string, ProductCategory>();
+
+  seed(id: string): void {
+    this.rows.set(id, {
+      id,
+      slug: 'flower',
+      displayName: 'Flower',
+      parentId: null,
+      displayOrder: 0,
+      iconKey: null,
+    });
+  }
+
+  findById(id: string): Promise<ProductCategory | null> {
     return Promise.resolve(this.rows.get(id) ?? null);
   }
 }
@@ -267,11 +322,16 @@ interface Rig {
   readonly service: VendorListingsService;
   readonly listings: FakeListingsRepo;
   readonly products: FakeProductsRepo;
+  readonly categories: FakeCategoriesRepo;
 }
 
 function makeRig(): Rig {
   const listings = new FakeListingsRepo();
   const products = new FakeProductsRepo();
+  const categories = new FakeCategoriesRepo();
+  // Seed the default category so happy-path createWithProduct tests pass the
+  // FK pre-flight; the "missing category" test uses a different id.
+  categories.seed(CATEGORY_ID);
   const tx = {
     execute: (): Promise<unknown> => Promise.resolve(undefined),
   };
@@ -283,8 +343,13 @@ function makeRig(): Rig {
     products: products as unknown as ProductsRepository,
   });
   const cache = new CatalogCacheService(new MemoryCatalogCacheStore());
-  const service = new VendorListingsService(fakeDb, reposFor, cache);
-  return { service, listings, products };
+  const service = new VendorListingsService(
+    fakeDb,
+    reposFor,
+    cache,
+    categories as unknown as ProductCategoriesRepository,
+  );
+  return { service, listings, products, categories };
 }
 
 describe('VendorListingsService.list', () => {
@@ -541,6 +606,105 @@ describe('VendorListingsService.create', () => {
     });
 
     expect(res.sku).toBe('NS-PE-3.5G');
+  });
+});
+
+describe('VendorListingsService.createWithProduct', () => {
+  function makeBody(
+    productOverrides: Partial<CreateMenuItemRequest['product']> = {},
+    listingOverrides: Partial<CreateMenuItemRequest['listing']> = {},
+  ): CreateMenuItemRequest {
+    return {
+      product: {
+        categoryId: CATEGORY_ID,
+        brand: 'North Star',
+        name: 'Pineapple Express 3.5g',
+        productType: 'flower',
+        thcMgPerUnit: '875.000',
+        ...productOverrides,
+      },
+      listing: {
+        sku: 'NS-PE-3.5G',
+        priceCents: 4500,
+        ...listingOverrides,
+      },
+    };
+  }
+
+  it('creates the product and its listing atomically and returns the joined row', async () => {
+    const rig = makeRig();
+
+    const res = await rig.service.createWithProduct(CTX, makeBody());
+
+    expect(rig.products.createCalls).toHaveLength(1);
+    expect(rig.listings.createCalls).toHaveLength(1);
+    // Product ownership is derived from ctx, never the body.
+    expect(rig.products.createCalls[0]?.createdByDispensaryId).toBe(DISPENSARY_ID);
+    // The listing binds to the freshly-created product.
+    expect(rig.listings.createCalls[0]?.productId).toBe(NEW_PRODUCT_ID);
+    expect(rig.listings.createCalls[0]?.dispensaryId).toBe(DISPENSARY_ID);
+    // Joined projection so the portal can splice the row in without a re-fetch.
+    expect(res.productId).toBe(NEW_PRODUCT_ID);
+    expect(res.sku).toBe('NS-PE-3.5G');
+    expect(res.priceCents).toBe(4500);
+    expect(res.product).toMatchObject({
+      id: NEW_PRODUCT_ID,
+      brand: 'North Star',
+      name: 'Pineapple Express 3.5g',
+      productType: 'flower',
+    });
+  });
+
+  it('forwards optional listing fields and defaults nullable ones', async () => {
+    const rig = makeRig();
+
+    await rig.service.createWithProduct(
+      CTX,
+      makeBody({}, { compareAtPriceCents: 5500, quantityAvailable: 12 }),
+    );
+
+    const input = rig.listings.createCalls[0];
+    assert(input !== undefined, 'expected listing create call');
+    expect(input.compareAtPriceCents).toBe(5500);
+    expect(input.quantityAvailable).toBe(12);
+    expect(input.metrcPackageTag).toBeNull();
+  });
+
+  it('throws ValidationError when the category does not exist', async () => {
+    const rig = makeRig();
+
+    await expect(
+      rig.service.createWithProduct(
+        CTX,
+        makeBody({ categoryId: '01935f3d-0000-7000-8000-0000000000cc' }),
+      ),
+    ).rejects.toBeInstanceOf(ValidationError);
+    expect(rig.products.createCalls).toEqual([]);
+    expect(rig.listings.createCalls).toEqual([]);
+  });
+
+  it('throws ConflictError LISTING_SKU_TAKEN and creates no product on a duplicate SKU', async () => {
+    const rig = makeRig();
+    rig.listings.seed(makeListing({ sku: 'NS-PE-3.5G' }));
+
+    await expect(rig.service.createWithProduct(CTX, makeBody())).rejects.toMatchObject({
+      code: 'LISTING_SKU_TAKEN',
+    });
+    // The orphan-guard: the product must NOT be created when the listing can't be.
+    expect(rig.products.createCalls).toEqual([]);
+  });
+
+  it('rejects a foreign product imageKey before opening the transaction', async () => {
+    const rig = makeRig();
+
+    await expect(
+      rig.service.createWithProduct(
+        CTX,
+        makeBody({ imageKeys: [`dispensaries/${OTHER_DISPENSARY_ID}/products/stolen.jpg`] }),
+      ),
+    ).rejects.toBeInstanceOf(ValidationError);
+    expect(rig.products.createCalls).toEqual([]);
+    expect(rig.listings.createCalls).toEqual([]);
   });
 });
 
