@@ -41,3 +41,32 @@ export function formatMinutes(minutes: number): string {
 export function formatOrderShort(orderId: string): string {
   return `#${orderId.slice(0, 8).toUpperCase()}`;
 }
+
+/**
+ * Human-readable label for a scheduled ("schedule for later") delivery
+ * window, rendered in America/Chicago — every licensed MN dispensary shares
+ * that zone (mirrors `MN_DEFAULT_TIMEZONE` in @dankdash/compliance). Input is
+ * an ISO-8601 instant (the order's `scheduled_for`). Example output:
+ * `Thu, Jul 2 at 3:00 PM`.
+ */
+const SCHEDULED_WINDOW_FORMATTER = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/Chicago',
+  weekday: 'short',
+  month: 'short',
+  day: 'numeric',
+  hour: 'numeric',
+  minute: '2-digit',
+});
+
+export function formatScheduledWindow(scheduledForIso: string): string {
+  const parts = SCHEDULED_WINDOW_FORMATTER.formatToParts(new Date(scheduledForIso));
+  const get = (type: Intl.DateTimeFormatPartTypes): string =>
+    parts.find((p) => p.type === type)?.value ?? '';
+  const weekday = get('weekday');
+  const month = get('month');
+  const day = get('day');
+  const hour = get('hour');
+  const minute = get('minute');
+  const dayPeriod = get('dayPeriod');
+  return `${weekday}, ${month} ${day} at ${hour}:${minute} ${dayPeriod}`;
+}
