@@ -46,6 +46,7 @@ const FORWARD_TRANSITIONS: ReadonlyArray<{
   { from: 'id_scan_failed', event: 'DRIVER_ID_SCAN_RETRY', to: 'id_scan_pending' },
   { from: 'id_scan_failed', event: 'DRIVER_RETURNED', to: 'returned_to_store' },
   { from: 'delivered', event: 'DISPUTE_OPENED', to: 'disputed' },
+  { from: 'disputed', event: 'DISPUTE_RESOLVED', to: 'delivered' },
 ];
 
 const ALL_EVENT_TYPES: readonly OrderEventType[] = [
@@ -71,6 +72,7 @@ const ALL_EVENT_TYPES: readonly OrderEventType[] = [
   'DRIVER_ID_SCAN_RETRY',
   'DRIVER_RETURNED',
   'DISPUTE_OPENED',
+  'DISPUTE_RESOLVED',
 ];
 
 describe('orderMachine — terminal-state classification', () => {
@@ -138,9 +140,10 @@ describe('nextOrderState — invalid transitions', () => {
 
   it('terminal states reject every event with ORDER_TERMINAL_STATE', () => {
     for (const state of TERMINAL_ORDER_STATES) {
-      // `delivered` is the one "terminal-but-still-transitions" exception
-      // (DISPUTE_OPENED), so skip it here and assert it in its own test.
-      if (state === 'delivered') continue;
+      // `delivered` (DISPUTE_OPENED) and `disputed` (DISPUTE_RESOLVED) are
+      // the two "terminal-but-still-transitions" exceptions — skip them
+      // here and assert each in its own dedicated test below.
+      if (state === 'delivered' || state === 'disputed') continue;
       for (const event of ALL_EVENT_TYPES) {
         let thrown: unknown;
         try {
@@ -161,6 +164,14 @@ describe('nextOrderState — invalid transitions', () => {
     for (const event of ALL_EVENT_TYPES) {
       if (event === 'DISPUTE_OPENED') continue;
       expect(() => nextOrderState('delivered', event)).toThrow(OrderError);
+    }
+  });
+
+  it('disputed accepts only DISPUTE_RESOLVED and rejects everything else', () => {
+    expect(nextOrderState('disputed', 'DISPUTE_RESOLVED')).toBe('delivered');
+    for (const event of ALL_EVENT_TYPES) {
+      if (event === 'DISPUTE_RESOLVED') continue;
+      expect(() => nextOrderState('disputed', event)).toThrow(OrderError);
     }
   });
 
@@ -237,10 +248,12 @@ describe('legalEventsFrom', () => {
     }
   });
 
-  it('returns empty for terminal states (except delivered which allows DISPUTE_OPENED)', () => {
+  it('returns empty for terminal states (except delivered/disputed which each allow one exit)', () => {
     for (const state of TERMINAL_ORDER_STATES) {
       if (state === 'delivered') {
         expect(legalEventsFrom(state)).toEqual(['DISPUTE_OPENED']);
+      } else if (state === 'disputed') {
+        expect(legalEventsFrom(state)).toEqual(['DISPUTE_RESOLVED']);
       } else {
         expect(legalEventsFrom(state)).toEqual([]);
       }
