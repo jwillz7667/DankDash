@@ -22,6 +22,11 @@ export {
   MetrcTransactionsRepository,
 } from './compliance.repo.js';
 export {
+  FavoritesRepository,
+  type FavoritesPage,
+  type FavoritesPageInput,
+} from './favorites.repo.js';
+export {
   type AvailableDeliveryRow,
   type DispatchCandidateRow,
   type ExpiredOffer,
@@ -69,6 +74,11 @@ export {
   PayoutsRepository,
   RefundsRepository,
 } from './payments.repo.js';
+export {
+  type PromoCodePatch,
+  PromoCodesRepository,
+  PromoRedemptionsRepository,
+} from './promotions.repo.js';
 export {
   type DriverLocationHistoryArchiveRow,
   type PartitionInfo,

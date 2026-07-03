@@ -21,6 +21,7 @@ import {
   DriverLocationHistoryRepository,
   DriverShiftsRepository,
   DriversRepository,
+  FavoritesRepository,
   LedgerEntriesRepository,
   MetrcTransactionsRepository,
   NotificationPreferencesRepository,
@@ -1003,6 +1004,56 @@ describe('repository coverage', () => {
       expect(completed?.status).toBe('completed');
       expect(completed?.completedAt?.toISOString()).toBe('2026-05-07T12:00:00.000Z');
     });
+
+    it('listStuckProcessing returns only processing rows initiated before the cutoff', async () => {
+      const pool = getPool();
+      const payouts = new PayoutsRepository(pool.db);
+
+      const stuck = await payouts.create({
+        recipientType: 'dispensary',
+        recipientId: MPLS,
+        periodStart: '2026-06-01',
+        periodEnd: '2026-06-02',
+        grossCents: 10_000,
+        netCents: 10_000,
+        scheduledFor: '2026-06-02',
+        status: 'processing',
+        aeropayPayoutRef: 'po_stuck_1',
+        initiatedAt: new Date('2026-06-02T00:00:00Z'),
+      });
+      // Processing but initiated after the cutoff — excluded.
+      const fresh = await payouts.create({
+        recipientType: 'dispensary',
+        recipientId: MPLS,
+        periodStart: '2026-06-03',
+        periodEnd: '2026-06-04',
+        grossCents: 10_000,
+        netCents: 10_000,
+        scheduledFor: '2026-06-04',
+        status: 'processing',
+        aeropayPayoutRef: 'po_fresh_1',
+        initiatedAt: new Date('2026-06-05T00:00:00Z'),
+      });
+      // Completed — never returned regardless of age.
+      const done = await payouts.create({
+        recipientType: 'dispensary',
+        recipientId: MPLS,
+        periodStart: '2026-06-05',
+        periodEnd: '2026-06-06',
+        grossCents: 10_000,
+        netCents: 10_000,
+        scheduledFor: '2026-06-06',
+        status: 'completed',
+        aeropayPayoutRef: 'po_done_1',
+        initiatedAt: new Date('2026-06-01T00:00:00Z'),
+      });
+
+      const rows = await payouts.listStuckProcessing(new Date('2026-06-03T00:00:00Z'));
+      const ids = rows.map((r) => r.id);
+      expect(ids).toContain(stuck.id);
+      expect(ids).not.toContain(fresh.id);
+      expect(ids).not.toContain(done.id);
+    });
   });
 
   describe('RefundsRepository', () => {
@@ -1790,6 +1841,79 @@ describe('repository coverage', () => {
 
       expect(await repo.findByEventId(oldEventId)).toBeNull();
       expect(await repo.findByEventId(futureEventId)).not.toBeNull();
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // Favorites
+  // -------------------------------------------------------------------------
+
+  describe('FavoritesRepository', () => {
+    const PRODUCT = stableUuid('product', 'p-flower-bg-1');
+
+    it('idempotent save/unsave of a dispensary + product, scoped per user', async () => {
+      const repo = new FavoritesRepository(getPool().db);
+      await repo.deleteAllForUser(DEREK);
+
+      expect(await repo.addDispensary(DEREK, MPLS)).toBe(true);
+      // Second save is a no-op via ON CONFLICT DO NOTHING.
+      expect(await repo.addDispensary(DEREK, MPLS)).toBe(false);
+      expect(await repo.addProduct(DEREK, PRODUCT)).toBe(true);
+
+      const page = await repo.listForUser(DEREK, { limit: 24, offset: 0 });
+      expect(page.total).toBe(2);
+      // Newest-saved first: the product (saved last) precedes the dispensary.
+      expect(page.rows[0]?.productId).toBe(PRODUCT);
+      expect(page.rows[1]?.dispensaryId).toBe(MPLS);
+
+      expect(await repo.removeDispensary(DEREK, MPLS)).toBe(true);
+      // Removing an unsaved target is a no-op, not an error.
+      expect(await repo.removeDispensary(DEREK, MPLS)).toBe(false);
+
+      const after = await repo.listForUser(DEREK, { limit: 24, offset: 0 });
+      expect(after.total).toBe(1);
+      expect(after.rows[0]?.productId).toBe(PRODUCT);
+    });
+
+    it('the exclusive-arc CHECK rejects a row targeting both a dispensary and a product', async () => {
+      const pool = getPool();
+      await expect(
+        pool.sql`
+          INSERT INTO user_favorites (id, user_id, favoritable_type, dispensary_id, product_id)
+          VALUES (${newId()}, ${DEREK}, 'dispensary', ${MPLS}, ${PRODUCT})
+        `,
+      ).rejects.toThrow();
+    });
+
+    it('the partial unique index rejects a duplicate (user, dispensary) at the DB tier', async () => {
+      const pool = getPool();
+      const repo = new FavoritesRepository(pool.db);
+      await repo.deleteAllForUser(BEN);
+      await repo.addDispensary(BEN, STP);
+
+      await expect(
+        pool.sql`
+          INSERT INTO user_favorites (id, user_id, favoritable_type, dispensary_id)
+          VALUES (${newId()}, ${BEN}, 'dispensary', ${STP})
+        `,
+      ).rejects.toThrow();
+
+      await repo.deleteAllForUser(BEN);
+    });
+
+    it('deleteAllForUser purges only the target user', async () => {
+      const repo = new FavoritesRepository(getPool().db);
+      await repo.deleteAllForUser(ALICE);
+      await repo.deleteAllForUser(DEREK);
+      await repo.addDispensary(ALICE, MPLS);
+      await repo.addProduct(DEREK, PRODUCT);
+
+      const removed = await repo.deleteAllForUser(ALICE);
+      expect(removed).toBe(1);
+      expect((await repo.listForUser(ALICE, { limit: 24, offset: 0 })).total).toBe(0);
+      expect((await repo.listForUser(DEREK, { limit: 24, offset: 0 })).total).toBe(1);
+
+      await repo.deleteAllForUser(DEREK);
     });
   });
 });

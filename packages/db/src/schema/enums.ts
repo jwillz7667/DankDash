@@ -47,6 +47,13 @@ export const posProvider = pgEnum('pos_provider', [
 
 export const staffRole = pgEnum('staff_role', ['budtender', 'manager', 'owner']);
 
+/**
+ * The kinds of entity a consumer can save to their favorites. Drives the
+ * `user_favorites.favoritable_type` discriminator; the exclusive-arc CHECK on
+ * that table ties each value to exactly one populated FK column.
+ */
+export const favoritableType = pgEnum('favoritable_type', ['dispensary', 'product']);
+
 export const productType = pgEnum('product_type', [
   'flower',
   'preroll',
@@ -165,6 +172,23 @@ export const notificationChannel = pgEnum('notification_channel', [
   'in_app',
 ]);
 
+export const promoCodeType = pgEnum('promo_code_type', [
+  'percent',
+  'fixed_amount',
+  'free_delivery',
+]);
+
+export const promoCodeScope = pgEnum('promo_code_scope', ['platform', 'dispensary']);
+
+/**
+ * Who absorbs a promo discount at settlement. A promo's scope IS its funder:
+ * a platform-scoped code reduces the platform's revenue leg, a
+ * dispensary-scoped code reduces that dispensary's payout leg. Stored on the
+ * order as a snapshot so the settlement path never has to join back to the
+ * promo to route the money.
+ */
+export const discountFundedBy = pgEnum('discount_funded_by', ['platform', 'dispensary']);
+
 /**
  * What a customer is reporting when they open an order dispute. `other` is
  * the catch-all for anything the fixed categories don't cover; the free-text
@@ -223,3 +247,6 @@ export type VerificationContext = (typeof verificationContext.enumValues)[number
 export type NotificationChannel = (typeof notificationChannel.enumValues)[number];
 export type DisputeCategory = (typeof disputeCategory.enumValues)[number];
 export type DisputeStatus = (typeof disputeStatus.enumValues)[number];
+export type PromoCodeType = (typeof promoCodeType.enumValues)[number];
+export type PromoCodeScope = (typeof promoCodeScope.enumValues)[number];
+export type DiscountFundedBy = (typeof discountFundedBy.enumValues)[number];

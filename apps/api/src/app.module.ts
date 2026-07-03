@@ -17,6 +17,7 @@
  *                         standalone to avoid an Auth↔Notifications cycle)
  *   - IdentityModule     (/me + Persona KYC start + webhook — mounted /v1)
  *   - IdentityVerificationModule (Veriff client for driver-handoff ID scan — /v1/webhooks/veriff)
+ *   - FavoritesModule    (consumer saved dispensaries/products — /v1/me/favorites)
  *   - DispensariesModule (public dispensary list/read + admin CRUD — /v1)
  *   - CatalogModule      (products, categories, lab results — /v1 + /v1/admin)
  *   - ListingsModule     (vendor-scoped listings with RLS — /v1/vendor)
@@ -75,6 +76,7 @@ import { ComplianceModule } from './modules/compliance/compliance.module.js';
 import { DispensariesModule } from './modules/dispensaries/dispensaries.module.js';
 import { DisputesModule } from './modules/disputes/disputes.module.js';
 import { DriversModule } from './modules/drivers/drivers.module.js';
+import { FavoritesModule } from './modules/favorites/favorites.module.js';
 import { HealthModule } from './modules/health/health.module.js';
 import { IdentityModule } from './modules/identity/identity.module.js';
 import { IdentityVerificationModule } from './modules/identity-verification/identity-verification.module.js';
@@ -83,6 +85,7 @@ import { NotificationsModule } from './modules/notifications/notifications.modul
 import { OrdersModule } from './modules/orders/orders.module.js';
 import { PaymentsModule } from './modules/payments/payments.module.js';
 import { PayoutsModule } from './modules/payouts/payouts.module.js';
+import { PromotionsModule } from './modules/promotions/promotions.module.js';
 import { RealtimeModule } from './modules/realtime/realtime.module.js';
 import { SearchModule } from './modules/search/search.module.js';
 import { SettingsModule } from './modules/settings/settings.module.js';
@@ -117,6 +120,7 @@ import { StaffModule } from './modules/staff/staff.module.js';
     PasswordResetModule,
     IdentityModule,
     IdentityVerificationModule,
+    FavoritesModule,
     DispensariesModule,
     CatalogModule,
     VendorCatalogModule,
@@ -125,6 +129,7 @@ import { StaffModule } from './modules/staff/staff.module.js';
     SearchModule,
     CartModule,
     CheckoutModule,
+    PromotionsModule,
     PaymentsModule,
     PayoutsModule,
     StaffModule,
