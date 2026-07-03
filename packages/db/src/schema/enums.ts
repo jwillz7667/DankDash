@@ -166,6 +166,33 @@ export const notificationChannel = pgEnum('notification_channel', [
 ]);
 
 /**
+ * What a customer is reporting when they open an order dispute. `other` is
+ * the catch-all for anything the fixed categories don't cover; the free-text
+ * `order_disputes.description` carries the specifics regardless of category.
+ */
+export const disputeCategory = pgEnum('dispute_category', [
+  'missing_item',
+  'wrong_item',
+  'quality',
+  'late',
+  'other',
+]);
+
+/**
+ * Lifecycle of an order dispute. `open` on creation; a vendor/admin resolves
+ * it to `resolved_refund` (a refund was issued through the existing refund
+ * flow) or `resolved_no_action` (reviewed, no refund — a note is required).
+ * `withdrawn` is reserved for a future consumer-withdraw / admin-close path;
+ * no endpoint sets it yet.
+ */
+export const disputeStatus = pgEnum('dispute_status', [
+  'open',
+  'resolved_refund',
+  'resolved_no_action',
+  'withdrawn',
+]);
+
+/**
  * Mirror of every enum's string-literal union for use in app code
  * (eg. `OrderStatus = 'placed' | 'accepted' | ...`). Drizzle's `.enumValues`
  * field carries the tuple at the type level; we widen it to a const tuple
@@ -194,3 +221,5 @@ export type ComplianceCheckType = (typeof complianceCheckType.enumValues)[number
 export type MetrcStatus = (typeof metrcStatus.enumValues)[number];
 export type VerificationContext = (typeof verificationContext.enumValues)[number];
 export type NotificationChannel = (typeof notificationChannel.enumValues)[number];
+export type DisputeCategory = (typeof disputeCategory.enumValues)[number];
+export type DisputeStatus = (typeof disputeStatus.enumValues)[number];
