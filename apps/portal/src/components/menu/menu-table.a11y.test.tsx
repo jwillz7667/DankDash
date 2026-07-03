@@ -20,7 +20,7 @@ import type {
   SyncVendorListingsResult,
   VendorListingWithProduct,
 } from '../../lib/api/vendor-listings.js';
-import type { VendorListingActions } from '../../lib/listings/listing-actions.js';
+import type { VendorMenuActions } from '../../lib/listings/menu-actions.js';
 import { MenuTable } from './menu-table.js';
 
 const NOW = new Date('2026-05-20T12:00:00.000Z');
@@ -59,10 +59,11 @@ function makeListing(overrides: Partial<VendorListingWithProduct> = {}): VendorL
   return { ...base, ...overrides, product };
 }
 
-function buildActions(): VendorListingActions {
+function buildActions(): VendorMenuActions {
+  const notInvoked = vi.fn(async () => Promise.reject(new Error('not invoked')));
   return {
     list: vi.fn(async () => []),
-    patch: vi.fn(async () => Promise.reject(new Error('not invoked'))),
+    patch: notInvoked,
     remove: vi.fn(async () => undefined),
     sync: vi.fn(
       async (): Promise<SyncVendorListingsResult> => ({
@@ -70,7 +71,11 @@ function buildActions(): VendorListingActions {
         syncedAt: NOW.toISOString(),
       }),
     ),
-    requestImageUpload: vi.fn(async () => Promise.reject(new Error('not invoked'))),
+    requestImageUpload: notInvoked,
+    createItem: notInvoked,
+    getProduct: notInvoked,
+    patchProduct: notInvoked,
+    requestProductImageUpload: notInvoked,
   };
 }
 
@@ -87,7 +92,12 @@ describe('MenuTable — a11y', () => {
   it('has zero violations with an empty listings state', async () => {
     const { container } = render(
       <main>
-        <MenuTable initialListings={[]} actions={buildActions()} nowFactory={() => NOW} />
+        <MenuTable
+          initialListings={[]}
+          actions={buildActions()}
+          categories={[]}
+          nowFactory={() => NOW}
+        />
       </main>,
     );
     const results = await checkA11y(container);
@@ -125,7 +135,12 @@ describe('MenuTable — a11y', () => {
     ];
     const { container } = render(
       <main>
-        <MenuTable initialListings={listings} actions={buildActions()} nowFactory={() => NOW} />
+        <MenuTable
+          initialListings={listings}
+          actions={buildActions()}
+          categories={[]}
+          nowFactory={() => NOW}
+        />
       </main>,
     );
     const results = await checkA11y(container);
@@ -138,6 +153,7 @@ describe('MenuTable — a11y', () => {
         <MenuTable
           initialListings={[makeListing()]}
           actions={buildActions()}
+          categories={[]}
           nowFactory={() => NOW}
         />
       </main>,
@@ -162,6 +178,7 @@ describe('MenuTable — a11y', () => {
             }),
           ]}
           actions={buildActions()}
+          categories={[]}
           nowFactory={() => NOW}
         />
       </main>,

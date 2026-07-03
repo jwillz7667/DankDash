@@ -6,7 +6,7 @@ import type {
   VendorListing,
   VendorListingWithProduct,
 } from '../../lib/api/vendor-listings.js';
-import { type VendorListingActions } from '../../lib/listings/listing-actions.js';
+import { type VendorMenuActions } from '../../lib/listings/menu-actions.js';
 import { MenuTable } from './menu-table.js';
 
 const NOW = new Date('2026-05-20T12:00:00.000Z');
@@ -45,18 +45,22 @@ function makeListing(overrides: Partial<VendorListingWithProduct> = {}): VendorL
   return { ...base, ...overrides, product };
 }
 
-function makeActions(overrides: Partial<VendorListingActions> = {}): VendorListingActions {
+function makeActions(overrides: Partial<VendorMenuActions> = {}): VendorMenuActions {
+  const notStubbed = (name: string) => () => Promise.reject(new Error(`${name} not stubbed`));
   return {
     list: overrides.list ?? (() => Promise.resolve([])),
-    patch: overrides.patch ?? (() => Promise.reject(new Error('patch not stubbed'))),
+    patch: overrides.patch ?? notStubbed('patch'),
     remove: overrides.remove ?? (() => Promise.resolve()),
     sync:
       overrides.sync ??
       (() =>
         Promise.resolve<SyncVendorListingsResult>({ updated: 0, syncedAt: NOW.toISOString() })),
-    requestImageUpload:
-      overrides.requestImageUpload ??
-      (() => Promise.reject(new Error('requestImageUpload not stubbed'))),
+    requestImageUpload: overrides.requestImageUpload ?? notStubbed('requestImageUpload'),
+    createItem: overrides.createItem ?? notStubbed('createItem'),
+    getProduct: overrides.getProduct ?? notStubbed('getProduct'),
+    patchProduct: overrides.patchProduct ?? notStubbed('patchProduct'),
+    requestProductImageUpload:
+      overrides.requestProductImageUpload ?? notStubbed('requestProductImageUpload'),
   };
 }
 
@@ -72,7 +76,14 @@ describe('MenuTable rendering', () => {
       sku: 'B',
       updatedAt: '2026-05-19T00:00:00.000Z',
     });
-    render(<MenuTable initialListings={[a, b]} actions={makeActions()} nowFactory={() => NOW} />);
+    render(
+      <MenuTable
+        initialListings={[a, b]}
+        actions={makeActions()}
+        categories={[]}
+        nowFactory={() => NOW}
+      />,
+    );
     const rows = screen.getAllByTestId('menu-row');
     expect(rows).toHaveLength(2);
     expect(rows[0]).toHaveAttribute('data-listing-id', b.id);
@@ -80,8 +91,15 @@ describe('MenuTable rendering', () => {
   });
 
   it('shows an empty state when no listings are seeded', () => {
-    render(<MenuTable initialListings={[]} actions={makeActions()} nowFactory={() => NOW} />);
-    expect(screen.getByText(/No listings yet/i)).toBeInTheDocument();
+    render(
+      <MenuTable
+        initialListings={[]}
+        actions={makeActions()}
+        categories={[]}
+        nowFactory={() => NOW}
+      />,
+    );
+    expect(screen.getByText(/No items yet/i)).toBeInTheDocument();
     expect(screen.queryByTestId('menu-table')).not.toBeInTheDocument();
   });
 
@@ -106,7 +124,14 @@ describe('MenuTable rendering', () => {
       id: '01935f3d-0000-7000-8000-000000000034',
       sku: 'PE-3.5',
     });
-    render(<MenuTable initialListings={[og, pe]} actions={makeActions()} nowFactory={() => NOW} />);
+    render(
+      <MenuTable
+        initialListings={[og, pe]}
+        actions={makeActions()}
+        categories={[]}
+        nowFactory={() => NOW}
+      />,
+    );
     fireEvent.change(screen.getByPlaceholderText(/Search SKU/i), {
       target: { value: 'Goodfellas' },
     });
@@ -128,7 +153,14 @@ describe('MenuTable sync banner derivation', () => {
       isActive: true,
       lastSyncedAt: null,
     });
-    render(<MenuTable initialListings={[a, b]} actions={makeActions()} nowFactory={() => NOW} />);
+    render(
+      <MenuTable
+        initialListings={[a, b]}
+        actions={makeActions()}
+        categories={[]}
+        nowFactory={() => NOW}
+      />,
+    );
     const banner = screen.getByTestId('sync-banner');
     expect(banner.textContent ?? '').toContain('Never synced');
   });
@@ -148,6 +180,7 @@ describe('MenuTable sync banner derivation', () => {
       <MenuTable
         initialListings={[recent, inactive]}
         actions={makeActions()}
+        categories={[]}
         nowFactory={() => NOW}
       />,
     );
@@ -181,6 +214,7 @@ describe('MenuTable patch + sync flow', () => {
       <MenuTable
         initialListings={[b, a]}
         actions={makeActions({ patch })}
+        categories={[]}
         nowFactory={() => NOW}
       />,
     );
@@ -216,6 +250,7 @@ describe('MenuTable patch + sync flow', () => {
       <MenuTable
         initialListings={[initial]}
         actions={makeActions({ list, sync })}
+        categories={[]}
         nowFactory={() => NOW}
       />,
     );
