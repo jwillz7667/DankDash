@@ -39,6 +39,7 @@ function makeRow(overrides: Partial<Order> = {}): Order {
     discountFundedBy: null,
     complianceCheckPayload: {},
     deliveryAddressSnapshot: {},
+    scheduledFor: null,
     placedAt: PLACED_AT,
     paymentFailedAt: null,
     acceptedAt: null,
@@ -237,6 +238,7 @@ describe('projectOrderListItem', () => {
       dispensaryId: '01935f3d-0000-7000-8000-000000000010',
       status: 'en_route_dropoff',
       totalCents: 11019,
+      scheduledFor: null,
       placedAt: '2026-05-18T19:00:00.000Z',
       statusChangedAt: '2026-05-18T19:01:00.000Z',
     });

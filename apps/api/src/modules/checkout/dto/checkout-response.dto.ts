@@ -105,6 +105,12 @@ export const OrderResponseSchema = z
     discountCents: z.number().int().nonnegative(),
     totalCents: z.number().int().nonnegative(),
     items: z.array(OrderItemResponseSchema).readonly(),
+    /**
+     * Future-dated delivery target ("schedule for later"), or `null` for an
+     * ASAP order. Validated at checkout against the dispensary's open hours
+     * and the MN legal sale window at this instant.
+     */
+    scheduledFor: z.string().datetime({ offset: true }).nullable(),
     placedAt: z.string().datetime({ offset: true }),
     statusChangedAt: z.string().datetime({ offset: true }),
     createdAt: z.string().datetime({ offset: true }),

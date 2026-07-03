@@ -60,6 +60,7 @@ import { uuidv7 } from 'uuidv7';
 import { createCronMetrics } from './instrumentation/cron-spans.js';
 import { createMetricsServer } from './instrumentation/metrics-server.js';
 import { scheduleDispatchJob, scheduleOfferExpiryJob } from './jobs/dispatch/index.js';
+import { scheduleScheduledReleaseJob } from './jobs/scheduled-release/index.js';
 import {
   createEtaObserver,
   createGeofenceObserver,
@@ -206,6 +207,11 @@ async function main(): Promise<void> {
     idGen: uuidv7,
   });
 
+  // Releases future-dated ("schedule for later") orders parked in
+  // `ready_for_pickup` into `awaiting_driver` once their window is near, so
+  // the dispatch tick can begin sourcing a driver. See scheduled-release.job.ts.
+  const scheduledReleaseTask = scheduleScheduledReleaseJob({ orders, logger });
+
   // Archive bucket shares the same R2 account as the rest of the storage
   // layer. We construct a dedicated client here rather than reuse one
   // from `apps/api` because the worker process owns its DI graph.
@@ -339,6 +345,7 @@ async function main(): Promise<void> {
     webhookCleanupTask.stop();
     dispatchTask.stop();
     offerExpiryTask.stop();
+    scheduledReleaseTask.stop();
     partitionTask.stop();
     monthlyPartitionRolloverTask.stop();
     metrcReportingTask?.stop();

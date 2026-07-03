@@ -19,6 +19,7 @@ function makeOrder(
     acceptedAt: null,
     preppingAt: null,
     preparedAt: null,
+    scheduledFor: null,
     ...overrides,
   };
 }
@@ -106,6 +107,42 @@ describe('bucketByColumn', () => {
       makeOrder({ id: 'newer', status: 'prepping', statusChangedAt: '2026-05-19T09:00:00Z' }),
     ];
     expect(bucketByColumn(orders).prepping.map((o) => o.id)).toEqual(['older', 'newer']);
+  });
+
+  it('sorts ASAP orders ahead of scheduled orders within a column', () => {
+    const orders = [
+      makeOrder({ id: 'sched-1', status: 'prepping', scheduledFor: '2026-05-20T20:00:00Z' }),
+      makeOrder({ id: 'asap-1', status: 'prepping', scheduledFor: null }),
+      makeOrder({ id: 'sched-2', status: 'prepping', scheduledFor: '2026-05-20T21:00:00Z' }),
+      makeOrder({ id: 'asap-2', status: 'prepping', scheduledFor: null }),
+    ];
+    expect(bucketByColumn(orders).prepping.map((o) => o.id)).toEqual([
+      'asap-1',
+      'asap-2',
+      'sched-1',
+      'sched-2',
+    ]);
+  });
+
+  it('keeps relative order stable among orders of the same schedule class', () => {
+    // Two ASAP then two scheduled, already ASAP-first: nothing should
+    // reorder — the sort is stable, so equal-rank orders are untouched.
+    const orders = [
+      makeOrder({ id: 'asap-a', status: 'ready_for_pickup', scheduledFor: null }),
+      makeOrder({ id: 'asap-b', status: 'awaiting_driver', scheduledFor: null }),
+      makeOrder({
+        id: 'sched-a',
+        status: 'ready_for_pickup',
+        scheduledFor: '2026-05-20T22:00:00Z',
+      }),
+      makeOrder({ id: 'sched-b', status: 'awaiting_driver', scheduledFor: '2026-05-20T19:00:00Z' }),
+    ];
+    expect(bucketByColumn(orders).ready.map((o) => o.id)).toEqual([
+      'asap-a',
+      'asap-b',
+      'sched-a',
+      'sched-b',
+    ]);
   });
 
   it('drops orders whose status falls outside any column (delivered, canceled)', () => {

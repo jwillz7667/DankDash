@@ -71,6 +71,15 @@ export const CheckoutRequestSchema = z
     paymentMethodId: z.string().uuid().optional(),
     driverTipCents: z.number().int().min(MIN_DRIVER_TIP_CENTS).max(MAX_DRIVER_TIP_CENTS),
     deliveryInstructions: z.string().trim().max(MAX_DELIVERY_INSTRUCTIONS_LENGTH).optional(),
+    /**
+     * Optional future-dated delivery target ("schedule for later"). Omitted
+     * = ASAP fulfillment. When present it must be an ISO-8601 instant with an
+     * offset; the service validates the lead/horizon bounds (1h–7d ahead) and
+     * re-runs the compliance evaluation against this instant so the MN sale
+     * window and the dispensary's open hours are enforced at the SCHEDULED
+     * time, not at checkout. See `scheduled-window.ts`.
+     */
+    scheduledFor: z.string().datetime({ offset: true }).optional(),
   })
   .strict();
 

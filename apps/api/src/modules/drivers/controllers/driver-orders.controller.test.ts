@@ -72,6 +72,7 @@ const DETAIL: DriverOrderDetailResponse = {
     discountCents: 0,
     totalCents: 6500,
     items: [],
+    scheduledFor: null,
     placedAt: '2026-05-15T18:00:00.000Z',
     statusChangedAt: '2026-05-15T20:30:00.000Z',
     createdAt: '2026-05-15T18:00:00.000Z',

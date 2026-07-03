@@ -53,6 +53,7 @@ function makeOrder(status: Order['status'] = 'placed'): Order {
     discountFundedBy: null,
     complianceCheckPayload: {},
     deliveryAddressSnapshot: {},
+    scheduledFor: null,
     placedAt: PINNED_NOW,
     paymentFailedAt: null,
     acceptedAt: null,

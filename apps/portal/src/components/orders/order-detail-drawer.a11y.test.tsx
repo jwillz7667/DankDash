@@ -52,6 +52,7 @@ function orderDetail(overrides: Partial<VendorOrderDetail> = {}): VendorOrderDet
       ratedAt: null,
     },
     ratings: { customer: null, review: null, dispensary: null, driver: null },
+    scheduledFor: null,
     ...overrides,
   };
 }

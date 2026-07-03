@@ -20,6 +20,15 @@
  * follow-on `OrderTransitionedEvent` (toStatus `awaiting_driver`) hits the
  * `toStatus !== 'ready_for_pickup'` guard and is a no-op. No loop.
  *
+ * Scheduled orders: a future-dated ("schedule for later") order that a
+ * vendor marks ready ahead of its window is NOT dispatched immediately —
+ * doing so would strand a driver at the counter until the slot. When the
+ * order is not yet due (`now < scheduled_for - lead`) this listener leaves
+ * it parked in `ready_for_pickup`; the scheduled-release worker
+ * (`apps/workers/.../scheduled-release`) fires `DISPATCH_QUEUE` once the
+ * release instant arrives. ASAP orders (`scheduled_for = null`) are always
+ * "due" and dispatch immediately, exactly as before.
+ *
  * Idempotency: a (theoretical) duplicate `ready_for_pickup` event would
  * find the order already at `awaiting_driver`; the second `DISPATCH_QUEUE`
  * is refused by the state machine with `ORDER_INVALID_TRANSITION`. That is
@@ -29,7 +38,8 @@
  * before `emitDeferred` fired), so a missed auto-dispatch degrades to the
  * dispatch worker's own backstop / manual intervention rather than data loss.
  */
-import { OrderError } from '@dankdash/orders';
+import { type OrdersRepository } from '@dankdash/db';
+import { OrderError, isScheduledDispatchDue } from '@dankdash/orders';
 import { Injectable, Logger } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
 import { ORDER_TRANSITIONED_EVENT, OrderTransitionedEvent } from './order-transition.events.js';
@@ -37,6 +47,8 @@ import { OrderTransitionService } from './order-transition.service.js';
 
 export interface OrderDispatchQueueListenerDeps {
   readonly transitions: OrderTransitionService;
+  /** Read-only lookup for the order's `scheduled_for` (defer gate). */
+  readonly orders: OrdersRepository;
 }
 
 @Injectable()
@@ -48,6 +60,19 @@ export class OrderDispatchQueueListener {
   @OnEvent(ORDER_TRANSITIONED_EVENT, { suppressErrors: true })
   async onOrderTransitioned(event: OrderTransitionedEvent): Promise<void> {
     if (event.toStatus !== 'ready_for_pickup') {
+      return;
+    }
+
+    // Defer scheduled orders that aren't due yet — leave them parked in
+    // `ready_for_pickup` for the scheduled-release worker. A missing order
+    // row (impossible post-transition) resolves to `null` scheduledFor, which
+    // is "due", so the ASAP path is unchanged.
+    const order = await this.deps.orders.findById(event.orderId);
+    const scheduledFor = order?.scheduledFor ?? null;
+    if (!isScheduledDispatchDue(scheduledFor, new Date())) {
+      this.logger.debug(
+        `deferring auto-dispatch for scheduled order ${event.orderId} until near ${scheduledFor?.toISOString() ?? 'unknown'}`,
+      );
       return;
     }
 

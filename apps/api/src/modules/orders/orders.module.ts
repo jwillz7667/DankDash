@@ -90,9 +90,9 @@ const orderTransitionServiceProvider: FactoryProvider<OrderTransitionService> = 
 // post-commit is safe.
 const orderDispatchQueueListenerProvider: FactoryProvider<OrderDispatchQueueListener> = {
   provide: OrderDispatchQueueListener,
-  inject: [OrderTransitionService],
-  useFactory: (transitions: OrderTransitionService): OrderDispatchQueueListener =>
-    new OrderDispatchQueueListener({ transitions }),
+  inject: [OrderTransitionService, DRIZZLE_DB],
+  useFactory: (transitions: OrderTransitionService, db: Database): OrderDispatchQueueListener =>
+    new OrderDispatchQueueListener({ transitions, orders: new OrdersRepository(db) }),
 };
 
 @Module({

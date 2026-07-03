@@ -75,6 +75,10 @@ export function applyOrderCreated(
     acceptedAt: null,
     preppingAt: null,
     preparedAt: null,
+    // The realtime `order:created` envelope doesn't carry the schedule;
+    // a snapshot refresh fills the real value. Treating it as ASAP keeps
+    // the freshly-inserted card at the top of its column until then.
+    scheduledFor: null,
   };
   return [projected, ...state];
 }

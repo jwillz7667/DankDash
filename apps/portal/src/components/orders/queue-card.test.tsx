@@ -20,6 +20,7 @@ function order(overrides: Partial<VendorQueueOrderSummary> = {}): VendorQueueOrd
     acceptedAt: null,
     preppingAt: null,
     preparedAt: null,
+    scheduledFor: null,
     ...overrides,
   };
 }
@@ -56,6 +57,25 @@ describe('QueueCard', () => {
     const { container } = render(<QueueCard order={order()} now={NOW} />);
     const titled = container.querySelector('[title="2026-05-19T11:55:00.000Z"]');
     expect(titled).not.toBeNull();
+  });
+
+  describe('scheduled orders', () => {
+    it('renders a Scheduled badge with the Central-time delivery slot for a scheduled order', () => {
+      // 2026-07-02T20:00Z is 3:00 PM in America/Chicago (CDT, UTC-5).
+      const { container } = render(
+        <QueueCard order={order({ scheduledFor: '2026-07-02T20:00:00.000Z' })} now={NOW} />,
+      );
+      const badge = container.querySelector('[data-testid="queue-card-scheduled"]');
+      expect(badge).not.toBeNull();
+      expect(badge?.textContent).toContain('Scheduled');
+      expect(badge?.textContent).toContain('Jul 2');
+      expect(badge?.textContent).toContain('3:00');
+    });
+
+    it('renders no Scheduled badge for an ASAP order (scheduledFor null)', () => {
+      const { container } = render(<QueueCard order={order({ scheduledFor: null })} now={NOW} />);
+      expect(container.querySelector('[data-testid="queue-card-scheduled"]')).toBeNull();
+    });
   });
 
   describe('interactivity (onSelect)', () => {

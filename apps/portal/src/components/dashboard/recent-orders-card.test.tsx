@@ -20,6 +20,7 @@ function makeOrder(overrides: Partial<VendorQueueOrderSummary> = {}): VendorQueu
     acceptedAt: null,
     preppingAt: null,
     preparedAt: null,
+    scheduledFor: null,
     ...overrides,
   };
 }

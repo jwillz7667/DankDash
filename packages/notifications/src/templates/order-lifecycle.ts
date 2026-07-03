@@ -1,14 +1,23 @@
-import { formatMinutes, formatOrderShort, formatUsdCents } from './format.js';
+import {
+  formatMinutes,
+  formatOrderShort,
+  formatScheduledWindow,
+  formatUsdCents,
+} from './format.js';
 import type { RenderedNotification } from '../types.js';
 import type { Template } from './template.js';
 
 export const orderAcceptedTemplate: Template<'order.accepted'> = (payload) => {
   const short = formatOrderShort(payload.orderId);
-  const etaSuffix =
-    payload.etaMinutes !== undefined
-      ? ` Estimated ready in ${formatMinutes(payload.etaMinutes)}.`
-      : '';
-  const body = `${payload.dispensaryName} accepted your order ${short}.${etaSuffix}`;
+  // A scheduled order confirms its delivery window; otherwise fall back to the
+  // ASAP "estimated ready" suffix (present only when an ETA was supplied).
+  const suffix =
+    payload.scheduledForIso !== undefined
+      ? ` Scheduled for delivery ${formatScheduledWindow(payload.scheduledForIso)}.`
+      : payload.etaMinutes !== undefined
+        ? ` Estimated ready in ${formatMinutes(payload.etaMinutes)}.`
+        : '';
+  const body = `${payload.dispensaryName} accepted your order ${short}.${suffix}`;
   const rendered: ReadonlyArray<RenderedNotification> = [
     {
       channel: 'push',

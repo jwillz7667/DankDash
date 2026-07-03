@@ -58,6 +58,7 @@ const RESPONSE: CheckoutResponse = {
         createdAt: '2026-05-18T19:00:00.000Z',
       },
     ],
+    scheduledFor: null,
     placedAt: '2026-05-18T19:00:00.000Z',
     statusChangedAt: '2026-05-18T19:00:00.000Z',
     createdAt: '2026-05-18T19:00:00.000Z',

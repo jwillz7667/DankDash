@@ -70,6 +70,35 @@ export function formatShortCode(shortCode: string): string {
 }
 
 /**
+ * Timezone every MN dispensary operates in. Scheduled-delivery instants
+ * arrive as UTC ISO-8601 and must render in Central so the operator
+ * reads the wall-clock time the customer requested — never the browser's
+ * local zone, which may differ for remote support staff.
+ */
+const DISPENSARY_TIME_ZONE = 'America/Chicago';
+
+const SCHEDULED_FORMATTER = new Intl.DateTimeFormat('en-US', {
+  weekday: 'short',
+  month: 'short',
+  day: 'numeric',
+  hour: 'numeric',
+  minute: '2-digit',
+  timeZone: DISPENSARY_TIME_ZONE,
+});
+
+/**
+ * Scheduled-delivery ISO timestamp → "Thu, Jul 2, 3:00 PM", rendered in
+ * America/Chicago. Unlike {@link formatRelativeTime} this is deliberately
+ * absolute: a future-dated order's requested time is what the operator
+ * stages against, so relative phrasing ("in 4h") would obscure it.
+ */
+export function formatScheduledFor(iso: string): string {
+  const at = Date.parse(iso);
+  if (Number.isNaN(at)) return '—';
+  return SCHEDULED_FORMATTER.format(at);
+}
+
+/**
  * Visual escalation tone for an order's "time in current status."
  * The dispensary's queue health is hard to read from raw timestamps —
  * a single color flip across the card draws the operator's eye to

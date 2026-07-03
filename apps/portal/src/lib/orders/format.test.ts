@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { ageTone, formatMoney, formatRelativeTime, formatShortCode } from './format.js';
+import {
+  ageTone,
+  formatMoney,
+  formatRelativeTime,
+  formatScheduledFor,
+  formatShortCode,
+} from './format.js';
 
 describe('formatMoney', () => {
   it('formats integer cents into $X.XX', () => {
@@ -63,6 +69,22 @@ describe('formatRelativeTime', () => {
 describe('formatShortCode', () => {
   it('prefixes with #', () => {
     expect(formatShortCode('A1B2')).toBe('#A1B2');
+  });
+});
+
+describe('formatScheduledFor', () => {
+  it('renders the requested instant in America/Chicago (CDT, UTC-5 in July)', () => {
+    // 20:00Z on Jul 2 is 3:00 PM Central during daylight time.
+    expect(formatScheduledFor('2026-07-02T20:00:00.000Z')).toMatch(/^Thu, Jul 2, 3:00\sPM$/u);
+  });
+
+  it('applies the Central standard-time offset (CST, UTC-6) in winter', () => {
+    // 20:00Z on Jan 2 is 2:00 PM Central during standard time.
+    expect(formatScheduledFor('2026-01-02T20:00:00.000Z')).toMatch(/^Fri, Jan 2, 2:00\sPM$/u);
+  });
+
+  it('returns "—" for an unparseable timestamp instead of throwing', () => {
+    expect(formatScheduledFor('not a date')).toBe('—');
   });
 });
 

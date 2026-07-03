@@ -50,6 +50,11 @@ const ZERO_TOTALS: ComplianceTotalsSnapshot = {
 
 export function evaluateCart(ctx: EvaluationContext): ComplianceEvaluation {
   const now = ctx.now ?? new Date();
+  // Time-of-sale rules (hours, license) evaluate at the fulfillment instant.
+  // For a scheduled ("later") order that is `scheduledFor`; for an ASAP
+  // order it collapses to `now`. Identity/place/quantity rules stay on
+  // `now` — see EvaluationContext.scheduledFor for the rationale.
+  const saleTime = ctx.scheduledFor ?? now;
   const evaluatedAt = now.toISOString();
   const results: RuleResult[] = [];
   let totals: ComplianceTotalsSnapshot;
@@ -57,8 +62,8 @@ export function evaluateCart(ctx: EvaluationContext): ComplianceEvaluation {
   try {
     results.push(checkAge(ctx, now));
     results.push(checkKyc(ctx));
-    results.push(checkLicense(ctx, now));
-    results.push(checkHours(ctx, now));
+    results.push(checkLicense(ctx, saleTime));
+    results.push(checkHours(ctx, saleTime));
     results.push(checkGeofence(ctx));
     results.push(checkPerTransactionLimits(ctx));
     results.push(checkProductProvenance(ctx));

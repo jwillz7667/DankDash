@@ -99,4 +99,4 @@ export const MN_DEFAULT_TIMEZONE = 'America/Chicago';
  *
  * Format: `YYYY-MM-DD.N` where N is the nth change on that day.
  */
-export const COMPLIANCE_EVALUATION_VERSION = '2026-05-18.1';
+export const COMPLIANCE_EVALUATION_VERSION = '2026-07-02.1';

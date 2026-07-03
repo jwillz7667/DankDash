@@ -10,7 +10,8 @@
  * EventEmitter2 caller must never see a rejection, since the triggering
  * transition has already committed.
  */
-import { OrderError } from '@dankdash/orders';
+import { type OrdersRepository } from '@dankdash/db';
+import { OrderError, SCHEDULED_DISPATCH_LEAD_MS } from '@dankdash/orders';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ORDER_TRANSITIONED_EVENT, OrderTransitionedEvent } from './order-transition.events.js';
 import { OrderDispatchQueueListener } from './order-dispatch-queue.listener.js';
@@ -34,17 +35,27 @@ function buildEvent(overrides: Partial<OrderTransitionedEvent> = {}): OrderTrans
 interface Harness {
   readonly listener: OrderDispatchQueueListener;
   readonly transition: ReturnType<typeof vi.fn>;
+  readonly findById: ReturnType<typeof vi.fn>;
 }
 
-function buildHarness(): Harness {
+/**
+ * `scheduledFor` defaults to `null` (an ASAP order) so the existing
+ * auto-dispatch assertions hold unchanged; individual tests override it to
+ * exercise the scheduled-order defer gate.
+ */
+function buildHarness(scheduledFor: Date | null = null): Harness {
   const transition = vi.fn().mockResolvedValue({
     orderId: ORDER_ID,
     fromStatus: 'ready_for_pickup',
     toStatus: 'awaiting_driver',
   });
   const transitions = { transition } as unknown as OrderTransitionService;
-  const listener = new OrderDispatchQueueListener({ transitions });
-  return { listener, transition };
+  // The listener only reads `order.scheduledFor`; a minimal stub row keeps the
+  // fixture honest without reconstructing the full 40-column Order.
+  const findById = vi.fn().mockResolvedValue({ id: ORDER_ID, scheduledFor });
+  const orders = { findById } as unknown as OrdersRepository;
+  const listener = new OrderDispatchQueueListener({ transitions, orders });
+  return { listener, transition, findById };
 }
 
 describe('OrderDispatchQueueListener', () => {
@@ -68,6 +79,35 @@ describe('OrderDispatchQueueListener', () => {
 
     expect(h.transition).toHaveBeenCalledOnce();
     expect(h.transition).toHaveBeenCalledWith({
+      orderId: ORDER_ID,
+      event: 'DISPATCH_QUEUE',
+      actor: { role: 'system' },
+      reason: 'auto-dispatch on ready_for_pickup',
+    });
+  });
+
+  it('parks a scheduled order that is not yet due (no DISPATCH_QUEUE)', async () => {
+    // Far-future slot: release instant (scheduled_for − lead) is well ahead of
+    // now, so the listener must leave the order in `ready_for_pickup`.
+    const scheduledFor = new Date(Date.now() + 24 * 60 * 60 * 1000);
+    const parked = buildHarness(scheduledFor);
+
+    await parked.listener.onOrderTransitioned(buildEvent());
+
+    expect(parked.findById).toHaveBeenCalledWith(ORDER_ID);
+    expect(parked.transition).not.toHaveBeenCalled();
+  });
+
+  it('dispatches a scheduled order once within the release lead window', async () => {
+    // Slot half a lead-window out: release instant is already in the past, so
+    // the order is due and must auto-dispatch exactly like an ASAP order.
+    const scheduledFor = new Date(Date.now() + SCHEDULED_DISPATCH_LEAD_MS / 2);
+    const due = buildHarness(scheduledFor);
+
+    await due.listener.onOrderTransitioned(buildEvent());
+
+    expect(due.transition).toHaveBeenCalledOnce();
+    expect(due.transition).toHaveBeenCalledWith({
       orderId: ORDER_ID,
       event: 'DISPATCH_QUEUE',
       actor: { role: 'system' },

@@ -20,6 +20,36 @@ final class OrderDTODecodingTests: XCTestCase {
     XCTAssertEqual(domain.items.first?.thcMgTotal, Decimal(string: "100.0"))
   }
 
+  func test_orderResponse_parsesScheduledFor_whenPresent() throws {
+    let scheduled = Self.orderJSON.replacingOccurrences(
+      of: "\"placedAt\": \"2026-05-20T13:10:00.000Z\",",
+      with: "\"placedAt\": \"2026-05-20T13:10:00.000Z\", \"scheduledFor\": \"2026-05-21T20:00:00.000Z\","
+    )
+    let dto = try decoder.decode(OrderResponseDTO.self, from: scheduled.data(using: .utf8)!)
+    let domain = try XCTUnwrap(dto.toDomain())
+
+    XCTAssertEqual(domain.scheduledFor, CatalogWire.parseISO8601("2026-05-21T20:00:00.000Z"))
+  }
+
+  func test_orderResponse_scheduledForIsNil_whenAbsent() throws {
+    // The base fixture carries no `scheduledFor` key — an ASAP order.
+    let dto = try decoder.decode(OrderResponseDTO.self, from: Self.orderJSON.data(using: .utf8)!)
+    let domain = try XCTUnwrap(dto.toDomain())
+
+    XCTAssertNil(domain.scheduledFor)
+  }
+
+  func test_orderResponse_scheduledForIsNil_whenNull() throws {
+    let withNull = Self.orderJSON.replacingOccurrences(
+      of: "\"placedAt\": \"2026-05-20T13:10:00.000Z\",",
+      with: "\"placedAt\": \"2026-05-20T13:10:00.000Z\", \"scheduledFor\": null,"
+    )
+    let dto = try decoder.decode(OrderResponseDTO.self, from: withNull.data(using: .utf8)!)
+    let domain = try XCTUnwrap(dto.toDomain())
+
+    XCTAssertNil(domain.scheduledFor)
+  }
+
   func test_orderResponse_refusesWholeOrder_ifItemMalformed() throws {
     let bad = Self.orderJSON.replacingOccurrences(
       of: "\"thcMgTotal\": \"100.0\"",

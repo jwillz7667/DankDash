@@ -211,6 +211,11 @@ export const OrderResponseSchema = z
     dispensaryId: z.string().uuid(),
     driverId: z.string().uuid().nullable(),
     status: OrderStatusSchema,
+    /**
+     * Future-dated delivery target ("schedule for later"), or `null` for an
+     * ASAP order. The portal badges it and the iOS order-detail surfaces it.
+     */
+    scheduledFor: z.string().nullable(),
     statusChangedAt: z.string(),
     subtotalCents: z.number().int(),
     cannabisTaxCents: z.number().int(),
@@ -255,6 +260,7 @@ export const OrderListItemSchema = z
     dispensaryId: z.string().uuid(),
     status: OrderStatusSchema,
     totalCents: z.number().int(),
+    scheduledFor: z.string().nullable(),
     placedAt: z.string(),
     statusChangedAt: z.string(),
   })
@@ -323,6 +329,12 @@ export const VendorQueueOrderResponseSchema = z
     itemCount: z.number().int().nonnegative(),
     subtotalCents: z.number().int(),
     totalCents: z.number().int(),
+    /**
+     * Future-dated delivery target ("schedule for later"), or `null` for an
+     * ASAP order. Drives the queue card's "Scheduled" badge and the
+     * scheduled-after-ASAP ordering within a column.
+     */
+    scheduledFor: z.string().nullable(),
     placedAt: z.string(),
     statusChangedAt: z.string(),
     acceptedAt: z.string().nullable(),

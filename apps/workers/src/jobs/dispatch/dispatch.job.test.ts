@@ -94,6 +94,7 @@ function makeOrder(overrides: Partial<Order> = {}): Order {
     totalCents: 6600,
     complianceCheckPayload: {},
     deliveryAddressSnapshot: {},
+    scheduledFor: null,
     placedAt: new Date(ATTEMPT_STARTED.getTime() - 60_000),
     paymentFailedAt: null,
     acceptedAt: new Date(ATTEMPT_STARTED.getTime() - 50_000),

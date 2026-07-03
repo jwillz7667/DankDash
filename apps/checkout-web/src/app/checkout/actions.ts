@@ -63,6 +63,8 @@ export async function placeOrder(formData: FormData): Promise<void> {
     typeof rawInstructions === 'string'
       ? rawInstructions.trim().slice(0, MAX_DELIVERY_INSTRUCTIONS)
       : '';
+  const rawScheduledFor = formData.get('scheduledFor');
+  const scheduledFor = typeof rawScheduledFor === 'string' ? rawScheduledFor.trim() : '';
 
   let target: string;
   try {
@@ -70,6 +72,7 @@ export async function placeOrder(formData: FormData): Promise<void> {
       deliveryAddressId: session.deliveryAddressId,
       driverTipCents,
       ...(deliveryInstructions.length > 0 ? { deliveryInstructions } : {}),
+      ...(scheduledFor.length > 0 ? { scheduledFor } : {}),
     });
     await clearCheckoutSession();
     const q = new URLSearchParams({

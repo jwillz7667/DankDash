@@ -388,6 +388,7 @@ function projectOrder(order: Order, items: readonly OrderItem[]): OrderResponse 
     discountCents: order.discountCents,
     totalCents: order.totalCents,
     items: items.map(projectOrderItem),
+    scheduledFor: order.scheduledFor === null ? null : order.scheduledFor.toISOString(),
     placedAt: order.placedAt.toISOString(),
     statusChangedAt: order.statusChangedAt.toISOString(),
     createdAt: order.createdAt.toISOString(),

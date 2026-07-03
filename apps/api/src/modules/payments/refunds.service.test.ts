@@ -95,6 +95,7 @@ function makeOrder(overrides: Partial<Order> = {}): Order {
     discountFundedBy: null,
     complianceCheckPayload: {},
     deliveryAddressSnapshot: {},
+    scheduledFor: null,
     placedAt: new Date('2026-05-01T00:00:00.000Z'),
     paymentFailedAt: null,
     acceptedAt: null,

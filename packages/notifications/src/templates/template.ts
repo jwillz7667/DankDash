@@ -13,6 +13,12 @@ export interface TemplatePayloads {
     readonly orderId: string;
     readonly dispensaryName: string;
     readonly etaMinutes?: number;
+    /**
+     * Present only for future-dated ("schedule for later") orders — the
+     * order's `scheduled_for` as an ISO-8601 instant. When set, the accepted
+     * notification confirms the scheduled window instead of an ASAP ETA.
+     */
+    readonly scheduledForIso?: string;
   };
   'order.prepping': {
     readonly orderId: string;

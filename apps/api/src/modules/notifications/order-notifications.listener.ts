@@ -96,7 +96,15 @@ export class OrderNotificationsListener {
         await this.deps.dispatcher.dispatch({
           userId: order.userId,
           templateKey: 'order.accepted',
-          payload: { orderId: order.id, dispensaryName },
+          // A scheduled order confirms its delivery window in the accepted
+          // push; ASAP orders omit the field and read as before.
+          payload: {
+            orderId: order.id,
+            dispensaryName,
+            ...(order.scheduledFor === null
+              ? {}
+              : { scheduledForIso: order.scheduledFor.toISOString() }),
+          },
           appVariant: 'consumer',
           idempotencyKey,
         });

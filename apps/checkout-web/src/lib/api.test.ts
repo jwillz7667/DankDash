@@ -120,6 +120,7 @@ describe('placeCheckout', () => {
     driverTipCents: 500,
     discountCents: 0,
     totalCents: 2180,
+    scheduledFor: null,
   };
   const resp = {
     order,
@@ -149,6 +150,35 @@ describe('placeCheckout', () => {
     );
     const body = JSON.parse(String(calls[0]?.init.body)) as Record<string, unknown>;
     expect(body['deliveryInstructions']).toBe('gate 4');
+  });
+
+  it('includes scheduledFor when provided and omits it when absent', async () => {
+    const withSlot = recorder(json(resp, 201));
+    await placeCheckout(
+      'cart1',
+      'tok',
+      {
+        deliveryAddressId: 'addr-1',
+        driverTipCents: 500,
+        scheduledFor: '2026-07-03T20:00:00.000Z',
+      },
+      { fetchImpl: withSlot.fetchImpl, baseUrl: BASE },
+    );
+    const scheduledBody = JSON.parse(String(withSlot.calls[0]?.init.body)) as Record<
+      string,
+      unknown
+    >;
+    expect(scheduledBody['scheduledFor']).toBe('2026-07-03T20:00:00.000Z');
+
+    const asap = recorder(json(resp, 201));
+    await placeCheckout(
+      'cart1',
+      'tok',
+      { deliveryAddressId: 'addr-1', driverTipCents: 500, scheduledFor: '' },
+      { fetchImpl: asap.fetchImpl, baseUrl: BASE },
+    );
+    const asapBody = JSON.parse(String(asap.calls[0]?.init.body)) as Record<string, unknown>;
+    expect('scheduledFor' in asapBody).toBe(false);
   });
 
   it('maps a 422 to CHECKOUT_FAILED', async () => {

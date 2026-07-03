@@ -14,3 +14,9 @@ export {
   tryNextOrderState,
   type TransitionResult,
 } from './order-machine.js';
+export {
+  SCHEDULED_DISPATCH_LEAD_MINUTES,
+  SCHEDULED_DISPATCH_LEAD_MS,
+  isScheduledDispatchDue,
+  scheduledDispatchReleaseAt,
+} from './scheduling.js';

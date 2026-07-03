@@ -162,6 +162,32 @@ describe('order lifecycle templates', () => {
     expect(push.body).toContain('Estimated ready in 12 minutes');
   });
 
+  it('order.accepted confirms the scheduled window when scheduledForIso is provided', () => {
+    // 2026-07-02T20:00:00Z = 3:00 PM CDT (America/Chicago).
+    const rendered = renderTemplate('order.accepted', {
+      orderId: ORDER_ID,
+      dispensaryName: 'Green Roots',
+      scheduledForIso: '2026-07-02T20:00:00.000Z',
+    });
+    const push = rendered[0];
+    if (push?.channel !== 'push') throw new TypeError('expected push');
+    expect(push.body).toContain('Scheduled for delivery');
+    expect(push.body).toContain('Thu, Jul 2 at 3:00 PM');
+  });
+
+  it('order.accepted prefers the scheduled window over an ETA when both are present', () => {
+    const rendered = renderTemplate('order.accepted', {
+      orderId: ORDER_ID,
+      dispensaryName: 'Green Roots',
+      etaMinutes: 12,
+      scheduledForIso: '2026-07-02T20:00:00.000Z',
+    });
+    const push = rendered[0];
+    if (push?.channel !== 'push') throw new TypeError('expected push');
+    expect(push.body).toContain('Scheduled for delivery');
+    expect(push.body).not.toContain('Estimated ready');
+  });
+
   it('order.prepping renders push + in_app with the dispensary name', () => {
     const rendered = renderTemplate('order.prepping', {
       orderId: ORDER_ID,

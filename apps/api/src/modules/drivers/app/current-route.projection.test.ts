@@ -48,6 +48,7 @@ const ORDER: Order = {
   discountFundedBy: null,
   complianceCheckPayload: {},
   deliveryAddressSnapshot: SNAPSHOT,
+  scheduledFor: null,
   placedAt: ISO('2026-05-19T14:00:00.000Z'),
   paymentFailedAt: null,
   acceptedAt: ISO('2026-05-19T14:05:00.000Z'),

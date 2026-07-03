@@ -45,6 +45,7 @@ export function projectVendorQueueOrder(row: VendorQueueOrderRow): VendorQueueOr
     itemCount: row.itemCount,
     subtotalCents: row.subtotalCents,
     totalCents: row.totalCents,
+    scheduledFor: iso(row.scheduledFor),
     placedAt: row.placedAt.toISOString(),
     statusChangedAt: row.statusChangedAt.toISOString(),
     acceptedAt: iso(row.acceptedAt),
@@ -69,6 +70,7 @@ export function projectOrder(o: Order): OrderResponse {
     driverTipCents: o.driverTipCents,
     discountCents: o.discountCents,
     totalCents: o.totalCents,
+    scheduledFor: iso(o.scheduledFor),
     timestamps: {
       placedAt: o.placedAt.toISOString(),
       paymentFailedAt: iso(o.paymentFailedAt),
@@ -151,6 +153,7 @@ export function projectOrderListItem(o: Order): OrderListItem {
     dispensaryId: o.dispensaryId,
     status: o.status,
     totalCents: o.totalCents,
+    scheduledFor: iso(o.scheduledFor),
     placedAt: o.placedAt.toISOString(),
     statusChangedAt: o.statusChangedAt.toISOString(),
   };

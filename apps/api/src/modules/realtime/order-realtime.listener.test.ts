@@ -47,6 +47,7 @@ function buildOrder(overrides: Partial<Order> = {}): Order {
     discountFundedBy: null,
     complianceCheckPayload: {},
     deliveryAddressSnapshot: {},
+    scheduledFor: null,
     placedAt: CREATED_AT,
     paymentFailedAt: null,
     acceptedAt: OCCURRED_AT,

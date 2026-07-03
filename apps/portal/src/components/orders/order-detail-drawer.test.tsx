@@ -50,6 +50,7 @@ function detail(overrides: Partial<VendorOrderDetail> = {}): VendorOrderDetail {
       ratedAt: null,
     },
     ratings: { customer: null, review: null, dispensary: null, driver: null },
+    scheduledFor: null,
     ...overrides,
   };
 }
