@@ -22,10 +22,26 @@ import {
   CreateProductRequestSchema,
   PatchProductRequestSchema,
 } from '../../admin/dto/create-product.dto.js';
+import type { ProductResponse } from '../../dto/index.js';
 
 export class CreateVendorProductDto extends createZodDto(CreateProductRequestSchema) {}
 
 export class PatchVendorProductDto extends createZodDto(PatchProductRequestSchema) {}
+
+/**
+ * Vendor product read/write response. Extends the public ProductResponse with a
+ * `shared` marker used only on the vendor surface:
+ *
+ *   - GET returns `shared: true` for a SHARED admin-catalog product the caller
+ *     merely lists (hydrated so the portal editor can present it as editable),
+ *     and `shared: false` for a product the caller already owns.
+ *   - PATCH always returns `shared: false`: editing a shared product forks a
+ *     private copy (a NEW vendor-owned product id) and returns that copy, so
+ *     the portal knows the row's productId changed on save.
+ */
+export interface VendorProductResponse extends ProductResponse {
+  readonly shared: boolean;
+}
 
 export type {
   CreateProductRequest as CreateVendorProductRequest,

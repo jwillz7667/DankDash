@@ -8,12 +8,16 @@
  *   - CREATE: authors a product AND its listing together via the atomic
  *     `createItem` action (POST /v1/vendor/listings/with-product) — the vendor
  *     never sees the product/listing split.
- *   - EDIT: seeds from the listing row, then — for a vendor-owned product —
- *     hydrates the full product form via `getProduct`. Saving dispatches a
- *     product PATCH (name/potency/photos/…) and a listing PATCH (price/qty/
- *     visibility/override photos/…) as needed, then folds the merged row back
- *     to the table. For a listing bound to a shared catalog product (getProduct
- *     404s), the product fields render read-only and only the listing is edited.
+ *   - EDIT: seeds from the listing row, then hydrates the full product form via
+ *     `getProduct`, which resolves for both a vendor-owned product AND a shared
+ *     catalog product the store lists (the latter flagged `shared: true`).
+ *     Saving dispatches a product PATCH (name/potency/photos/…) and a listing
+ *     PATCH (price/qty/visibility/override photos/…) as needed, then folds the
+ *     merged row back to the table. Editing a shared product forks a private,
+ *     store-owned copy server-side — the product PATCH returns a NEW product id,
+ *     which the editor carries onto the merged row (the table refetch confirms).
+ *     `getProduct` only fails on a genuine load error, in which case the product
+ *     fields fall back to a read-only header and only the listing is edited.
  *
  * Compliance stays server-authoritative: the product form previews the beverage
  * caps for fast feedback, but every write is re-validated by the API and any
@@ -260,14 +264,29 @@ export function MenuItemEditor({
     setError(null);
     try {
       let mergedProductSummary = original.product;
+      // The product id can change here: editing a SHARED catalog product forks a
+      // private copy server-side and repoints this listing onto it, so the PATCH
+      // returns a NEW product id. Track it and carry it onto the merged row so
+      // subsequent edits target the fork (the table refetch confirms it).
+      let nextProductId = original.productId;
       if (productPatch !== null) {
         const updated = await actions.patchProduct(original.productId, productPatch);
         mergedProductSummary = mergeProductIntoSummary(original.product, updated);
+        nextProductId = updated.id;
       }
-      let mergedListing: VendorListingWithProduct = { ...original, product: mergedProductSummary };
+      let mergedListing: VendorListingWithProduct = {
+        ...original,
+        productId: nextProductId,
+        product: mergedProductSummary,
+      };
       if (listingResult !== null) {
         const updated = await actions.patch(original.id, listingResult);
-        mergedListing = { ...mergedListing, ...updated, product: mergedProductSummary };
+        mergedListing = {
+          ...mergedListing,
+          ...updated,
+          productId: nextProductId,
+          product: mergedProductSummary,
+        };
       }
       onSaved(mergedListing);
       onClose();
@@ -333,6 +352,15 @@ export function MenuItemEditor({
               <ReadOnlyProduct listing={(mode as { listing: VendorListingWithProduct }).listing} />
             ) : (
               <>
+                {productLoad.product.shared ? (
+                  <p
+                    className="rounded-md border border-outline-subtle bg-surface-muted/40 px-3 py-2 text-xs text-muted"
+                    data-testid="shared-product-fork-note"
+                  >
+                    This is a shared catalog product. Editing its details creates your store&apos;s
+                    own copy — other stores&apos; menus are unaffected.
+                  </p>
+                ) : null}
                 <ProductFields
                   form={productForm}
                   categories={categories}
@@ -530,6 +558,7 @@ const PLACEHOLDER_OWNED: VendorProduct = {
   flavorTags: [],
   createdAt: '',
   updatedAt: '',
+  shared: false,
 };
 
 function mergeProductIntoSummary(
@@ -538,6 +567,9 @@ function mergeProductIntoSummary(
 ): VendorListingWithProduct['product'] {
   return {
     ...summary,
+    // Carry the (possibly forked) product id so the compact summary and the
+    // listing's productId agree after a shared-product edit forks a new copy.
+    id: product.id,
     brand: product.brand,
     name: product.name,
     productType: product.productType,

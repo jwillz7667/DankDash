@@ -65,6 +65,7 @@ function makeProduct(overrides: Partial<VendorProduct> = {}): VendorProduct {
     flavorTags: [],
     createdAt: '2026-05-18T19:00:00.000Z',
     updatedAt: '2026-05-19T19:00:00.000Z',
+    shared: false,
     ...overrides,
   };
 }
@@ -264,10 +265,10 @@ describe('MenuItemEditor — edit (vendor-owned)', () => {
   });
 });
 
-describe('MenuItemEditor — edit (shared catalog product)', () => {
+describe('MenuItemEditor — edit (product load failure → read-only fallback)', () => {
   it('renders the product read-only and patches only the listing', async () => {
     const listing = makeListing();
-    const getProduct = vi.fn(async () => Promise.reject(new Error('not found')));
+    const getProduct = vi.fn(async () => Promise.reject(new Error('load failed')));
     const patch = vi.fn(async () => makeListing({ priceCents: 5000 }));
     const patchProduct = vi.fn(async () => makeProduct());
 
@@ -293,5 +294,70 @@ describe('MenuItemEditor — edit (shared catalog product)', () => {
       expect(patch).toHaveBeenCalledWith(listing.id, expect.objectContaining({ priceCents: 5000 }));
     });
     expect(patchProduct).not.toHaveBeenCalled();
+  });
+});
+
+describe('MenuItemEditor — edit (shared catalog product → fork on save)', () => {
+  it('hydrates a shared product as editable and shows the fork note', async () => {
+    const listing = makeListing();
+    const product = makeProduct({ id: listing.product.id, shared: true, name: 'Shared Blend' });
+    const getProduct = vi.fn(async () => product);
+
+    render(
+      <MenuItemEditor
+        mode={{ kind: 'edit', listing }}
+        categories={CATEGORIES}
+        actions={makeActions({ getProduct })}
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect((screen.getByLabelText('Name') as HTMLInputElement).value).toBe('Shared Blend');
+    });
+    expect(screen.getByTestId('shared-product-fork-note')).toBeInTheDocument();
+  });
+
+  it('forks on save and points the saved row at the new product id', async () => {
+    const listing = makeListing();
+    const shared = makeProduct({ id: listing.product.id, shared: true, name: 'Shared Blend' });
+    const forkedId = '01935f3d-0000-7000-8000-0000000000ff';
+    const getProduct = vi.fn(async () => shared);
+    // The API forks and returns the NEW owned product (a fresh id, shared:false).
+    const patchProduct = vi.fn(async () => makeProduct({ id: forkedId, name: 'My Blend' }));
+    const patch = vi.fn(async () => makeListing());
+    const onSaved = vi.fn<(row: VendorListingWithProduct) => void>();
+
+    render(
+      <MenuItemEditor
+        mode={{ kind: 'edit', listing }}
+        categories={CATEGORIES}
+        actions={makeActions({ getProduct, patchProduct, patch })}
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+        onSaved={onSaved}
+      />,
+    );
+
+    await waitFor(() => {
+      expect((screen.getByLabelText('Name') as HTMLInputElement).value).toBe('Shared Blend');
+    });
+    fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'My Blend' } });
+    fireEvent.click(screen.getByTestId('menu-item-editor-save'));
+
+    await waitFor(() => {
+      expect(patchProduct).toHaveBeenCalledWith(
+        listing.productId,
+        expect.objectContaining({ name: 'My Blend' }),
+      );
+    });
+    // The listing was untouched (no price/qty change), so only the product forked.
+    expect(patch).not.toHaveBeenCalled();
+    const savedRow = onSaved.mock.calls[0]?.[0];
+    expect(savedRow?.productId).toBe(forkedId);
+    expect(savedRow?.product.id).toBe(forkedId);
+    expect(savedRow?.product.name).toBe('My Blend');
   });
 });

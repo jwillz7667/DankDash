@@ -37,15 +37,16 @@ import { Injectable } from '@nestjs/common';
 import { BEVERAGE_LIMITS } from '../admin/dto/index.js';
 import {
   assertProductCategoryExists,
+  assertProductImageKeysAllowed,
   assertProductImageKeysOwned,
   toNewProductColumns,
 } from './vendor-product-write.js';
 import type {
   CreateVendorProductRequest,
   PatchVendorProductRequest,
+  VendorProductResponse,
 } from './dto/vendor-product.dto.js';
 import type { VendorContext } from '../../listings/vendor/vendor-context.types.js';
-import type { ProductResponse } from '../dto/index.js';
 
 @Injectable()
 export class VendorProductsService {
@@ -54,76 +55,127 @@ export class VendorProductsService {
     private readonly categories: ProductCategoriesRepository,
   ) {}
 
-  async list(ctx: VendorContext): Promise<readonly ProductResponse[]> {
+  async list(ctx: VendorContext): Promise<readonly VendorProductResponse[]> {
     const rows = await this.products.listForDispensary(ctx.dispensaryId);
-    return rows.map((row) => projectProduct(row));
+    return rows.map((row) => projectProduct(row, false));
   }
 
   /**
-   * Single vendor-owned product with every field. The unified portal Menu
-   * editor calls this on open to hydrate the full product form (the menu list
-   * carries only a compact product summary). Returns 404 for a product this
-   * dispensary does not own — including a global catalog product — so the
-   * editor can fall back to a read-only product header without leaking whether
-   * the row exists elsewhere.
+   * Single product with every field, for the unified portal Menu editor to
+   * hydrate the full product form (the menu list carries only a compact product
+   * summary). Two shapes are addressable here:
+   *
+   *   - a product this dispensary OWNS → `shared: false`;
+   *   - a SHARED admin-catalog product the dispensary merely lists →
+   *     `shared: true`. The editor presents it as editable; the first edit
+   *     forks a private copy (see {@link patch}).
+   *
+   * Anything else — another tenant's product, a shared product this store does
+   * not list, a tombstone — is a 404, so a probe cannot tell "missing" from
+   * "not reachable by you".
    */
-  async get(ctx: VendorContext, id: string): Promise<ProductResponse> {
-    const row = await this.products.findByIdForDispensary(id, ctx.dispensaryId);
-    if (row === null) throw new NotFoundError('Product', id);
-    return projectProduct(row);
+  async get(ctx: VendorContext, id: string): Promise<VendorProductResponse> {
+    const owned = await this.products.findByIdForDispensary(id, ctx.dispensaryId);
+    if (owned !== null) return projectProduct(owned, false);
+
+    const shared = await this.products.findSharedListedByDispensary(id, ctx.dispensaryId);
+    if (shared !== null) return projectProduct(shared, true);
+
+    throw new NotFoundError('Product', id);
   }
 
-  async create(ctx: VendorContext, body: CreateVendorProductRequest): Promise<ProductResponse> {
+  async create(
+    ctx: VendorContext,
+    body: CreateVendorProductRequest,
+  ): Promise<VendorProductResponse> {
     await assertProductCategoryExists(this.categories, body.categoryId);
     if (body.imageKeys !== undefined) {
       assertProductImageKeysOwned(ctx.dispensaryId, body.imageKeys);
     }
     const row = await this.products.create(toNewProductColumns(ctx.dispensaryId, body));
-    return projectProduct(row);
+    return projectProduct(row, false);
   }
 
+  /**
+   * Edit product-level fields. Ownership determines the write path, transparently:
+   *
+   *   - OWNED product → in-place update (`shared: false` response, same id).
+   *   - SHARED catalog product this dispensary lists → copy-on-write FORK: a
+   *     vendor-owned copy is created with the patch applied and the caller's
+   *     listings are repointed onto it, all in one transaction. The response is
+   *     the fork — a NEW product id, `shared: false`. The shared row and other
+   *     dispensaries' menus are untouched. Callers must expect the id to change.
+   *
+   * A product the caller neither owns nor lists is a 404 (unchanged contract).
+   */
   async patch(
     ctx: VendorContext,
     id: string,
     body: PatchVendorProductRequest,
-  ): Promise<ProductResponse> {
+  ): Promise<VendorProductResponse> {
     if (Object.keys(body).length === 0) {
       throw new ValidationError('Patch body must include at least one field', { productId: id });
     }
-    const existing = await this.products.findByIdForDispensary(id, ctx.dispensaryId);
-    if (existing === null) {
-      throw new NotFoundError('Product', id);
-    }
+
+    const owned = await this.products.findByIdForDispensary(id, ctx.dispensaryId);
+    if (owned !== null) return this.patchOwned(ctx, owned, body);
+
+    const shared = await this.products.findSharedListedByDispensary(id, ctx.dispensaryId);
+    if (shared !== null) return this.forkAndPatch(ctx, shared, body);
+
+    throw new NotFoundError('Product', id);
+  }
+
+  private async patchOwned(
+    ctx: VendorContext,
+    existing: Product,
+    body: PatchVendorProductRequest,
+  ): Promise<VendorProductResponse> {
     if (body.categoryId !== undefined && body.categoryId !== existing.categoryId) {
       await assertProductCategoryExists(this.categories, body.categoryId);
     }
     assertBeverageInvariants(existing, body);
     if (body.imageKeys !== undefined) {
-      assertProductImageKeysOwned(ctx.dispensaryId, body.imageKeys);
+      // Baseline = the persisted row, so a product forked earlier can retain the
+      // inherited catalog photos while any new key stays under this prefix.
+      assertProductImageKeysAllowed(ctx.dispensaryId, body.imageKeys, existing.imageKeys);
     }
+    const updated = await this.products.updateForDispensary(
+      existing.id,
+      ctx.dispensaryId,
+      buildProductPatch(body),
+    );
+    if (updated === null) throw new NotFoundError('Product', existing.id);
+    return projectProduct(updated, false);
+  }
 
-    const patchInput: Partial<Omit<NewProduct, 'id' | 'createdAt' | 'createdByDispensaryId'>> = {
-      ...(body.categoryId !== undefined ? { categoryId: body.categoryId } : {}),
-      ...(body.brand !== undefined ? { brand: body.brand } : {}),
-      ...(body.name !== undefined ? { name: body.name } : {}),
-      ...(body.description !== undefined ? { description: body.description } : {}),
-      ...(body.productType !== undefined ? { productType: body.productType } : {}),
-      ...(body.strainType !== undefined ? { strainType: body.strainType } : {}),
-      ...(body.thcMgPerUnit !== undefined ? { thcMgPerUnit: body.thcMgPerUnit } : {}),
-      ...(body.cbdMgPerUnit !== undefined ? { cbdMgPerUnit: body.cbdMgPerUnit } : {}),
-      ...(body.weightGramsPerUnit !== undefined
-        ? { weightGramsPerUnit: body.weightGramsPerUnit }
-        : {}),
-      ...(body.servingCount !== undefined ? { servingCount: body.servingCount } : {}),
-      ...(body.thcMgPerServing !== undefined ? { thcMgPerServing: body.thcMgPerServing } : {}),
-      ...(body.imageKeys !== undefined ? { imageKeys: [...body.imageKeys] } : {}),
-      ...(body.effectsTags !== undefined ? { effectsTags: [...body.effectsTags] } : {}),
-      ...(body.flavorTags !== undefined ? { flavorTags: [...body.flavorTags] } : {}),
-      ...(body.isActive !== undefined ? { isActive: body.isActive } : {}),
-    };
-    const updated = await this.products.updateForDispensary(id, ctx.dispensaryId, patchInput);
-    if (updated === null) throw new NotFoundError('Product', id);
-    return projectProduct(updated);
+  private async forkAndPatch(
+    ctx: VendorContext,
+    source: Product,
+    body: PatchVendorProductRequest,
+  ): Promise<VendorProductResponse> {
+    if (body.categoryId !== undefined && body.categoryId !== source.categoryId) {
+      await assertProductCategoryExists(this.categories, body.categoryId);
+    }
+    // The forked copy carries the beverage caps of the merged (source + patch)
+    // result — a fork can never smuggle an out-of-spec beverage past the
+    // statutory limits (also a hard DB CHECK on the products row).
+    assertBeverageInvariants(source, body);
+    if (body.imageKeys !== undefined) {
+      // Baseline = the shared source's photos, so the vendor keeps the catalog
+      // imagery it inherits while any newly-uploaded key stays under its prefix.
+      assertProductImageKeysAllowed(ctx.dispensaryId, body.imageKeys, source.imageKeys);
+    }
+    const result = await this.products.forkSharedProductForDispensary({
+      sourceProductId: source.id,
+      dispensaryId: ctx.dispensaryId,
+      patch: buildProductPatch(body),
+    });
+    // null = the caller's listings were repointed by a concurrent fork between
+    // the reachability read and the row lock; surface as 404 like any product
+    // the caller no longer reaches.
+    if (result === null) throw new NotFoundError('Product', source.id);
+    return projectProduct(result.product, false);
   }
 
   async remove(ctx: VendorContext, id: string): Promise<void> {
@@ -162,8 +214,39 @@ function assertBeverageInvariants(existing: Product, patch: PatchVendorProductRe
   }
 }
 
-function projectProduct(product: Product): ProductResponse {
+/**
+ * Maps a validated patch request onto the products update columns, keeping only
+ * the fields the request actually carries so a partial patch never overwrites an
+ * absent field with a default. Shared by the in-place (owned) update and the
+ * copy-on-write fork so the two paths apply an identical column mapping.
+ */
+function buildProductPatch(
+  body: PatchVendorProductRequest,
+): Partial<Omit<NewProduct, 'id' | 'createdAt' | 'createdByDispensaryId'>> {
   return {
+    ...(body.categoryId !== undefined ? { categoryId: body.categoryId } : {}),
+    ...(body.brand !== undefined ? { brand: body.brand } : {}),
+    ...(body.name !== undefined ? { name: body.name } : {}),
+    ...(body.description !== undefined ? { description: body.description } : {}),
+    ...(body.productType !== undefined ? { productType: body.productType } : {}),
+    ...(body.strainType !== undefined ? { strainType: body.strainType } : {}),
+    ...(body.thcMgPerUnit !== undefined ? { thcMgPerUnit: body.thcMgPerUnit } : {}),
+    ...(body.cbdMgPerUnit !== undefined ? { cbdMgPerUnit: body.cbdMgPerUnit } : {}),
+    ...(body.weightGramsPerUnit !== undefined
+      ? { weightGramsPerUnit: body.weightGramsPerUnit }
+      : {}),
+    ...(body.servingCount !== undefined ? { servingCount: body.servingCount } : {}),
+    ...(body.thcMgPerServing !== undefined ? { thcMgPerServing: body.thcMgPerServing } : {}),
+    ...(body.imageKeys !== undefined ? { imageKeys: [...body.imageKeys] } : {}),
+    ...(body.effectsTags !== undefined ? { effectsTags: [...body.effectsTags] } : {}),
+    ...(body.flavorTags !== undefined ? { flavorTags: [...body.flavorTags] } : {}),
+    ...(body.isActive !== undefined ? { isActive: body.isActive } : {}),
+  };
+}
+
+function projectProduct(product: Product, shared: boolean): VendorProductResponse {
+  return {
+    shared,
     id: product.id,
     categoryId: product.categoryId,
     brand: product.brand,

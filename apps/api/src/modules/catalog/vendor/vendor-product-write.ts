@@ -68,6 +68,32 @@ export function assertProductImageKeysOwned(dispensaryId: string, keys: readonly
 }
 
 /**
+ * Like {@link assertProductImageKeysOwned} but also admits any key already on a
+ * baseline row. The baseline is the persisted product on an owned patch, or the
+ * shared source product on a copy-on-write fork. A vendor editing a forked (or
+ * about-to-be-forked) product keeps the inherited catalog photos — which live
+ * under the admin/seed or another store's R2 namespace — while any NEW key must
+ * still sit under its own prefix. Inherited keys are trustworthy: they can only
+ * originate from a shared catalog product, never from vendor-supplied input.
+ */
+export function assertProductImageKeysAllowed(
+  dispensaryId: string,
+  keys: readonly string[],
+  baselineKeys: readonly string[],
+): void {
+  const inherited = new Set(baselineKeys);
+  const foreign = keys.filter(
+    (key) => !isProductImageKeyOwnedBy(dispensaryId, key) && !inherited.has(key),
+  );
+  if (foreign.length > 0) {
+    throw new ValidationError('imageKeys must reference objects uploaded under this dispensary', {
+      dispensaryId,
+      foreign,
+    });
+  }
+}
+
+/**
  * Pre-flights the category FK so a bad `categoryId` surfaces as a typed 422
  * rather than a generic DB constraint 500. Category rows are global (not
  * tenant-scoped), so this read does not need the dispensary transaction scope.

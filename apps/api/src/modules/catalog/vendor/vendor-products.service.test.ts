@@ -88,13 +88,25 @@ class FakeProductsRepo implements Pick<
   | 'findByIdForDispensary'
   | 'updateForDispensary'
   | 'softDeleteForDispensary'
+  | 'findSharedListedByDispensary'
+  | 'forkSharedProductForDispensary'
 > {
   public rows: Product[] = [];
+  public listings: { id: string; dispensaryId: string; productId: string }[] = [];
   public createCalls: (Omit<NewProduct, 'id'> & { id?: string })[] = [];
   public updateCalls: { id: string; dispensaryId: string; patch: Partial<NewProduct> }[] = [];
+  public forkCalls: {
+    sourceProductId: string;
+    dispensaryId: string;
+    patch: Partial<NewProduct>;
+  }[] = [];
 
   seed(p: Product): void {
     this.rows.push(p);
+  }
+
+  seedListing(id: string, dispensaryId: string, productId: string): void {
+    this.listings.push({ id, dispensaryId, productId });
   }
 
   create(input: Omit<NewProduct, 'id'> & { id?: string }): Promise<Product> {
@@ -150,6 +162,44 @@ class FakeProductsRepo implements Pick<
     row.deletedAt = new Date();
     return Promise.resolve(true);
   }
+
+  findSharedListedByDispensary(id: string, dispensaryId: string): Promise<Product | null> {
+    const row = this.rows.find(
+      (r) => r.id === id && r.createdByDispensaryId === null && r.isActive && r.deletedAt === null,
+    );
+    if (row === undefined) return Promise.resolve(null);
+    const listed = this.listings.some((l) => l.productId === id && l.dispensaryId === dispensaryId);
+    return Promise.resolve(listed ? row : null);
+  }
+
+  forkSharedProductForDispensary(input: {
+    sourceProductId: string;
+    dispensaryId: string;
+    patch: Partial<NewProduct>;
+  }): Promise<{ product: Product; repointedListingCount: number } | null> {
+    this.forkCalls.push(input);
+    const callerListings = this.listings.filter(
+      (l) => l.productId === input.sourceProductId && l.dispensaryId === input.dispensaryId,
+    );
+    if (callerListings.length === 0) return Promise.resolve(null);
+    const source = this.rows.find(
+      (r) =>
+        r.id === input.sourceProductId &&
+        r.createdByDispensaryId === null &&
+        r.isActive &&
+        r.deletedAt === null,
+    );
+    if (source === undefined) return Promise.resolve(null);
+    const copy = makeProduct({
+      ...source,
+      ...(input.patch as Partial<Product>),
+      id: `${source.id}-fork`,
+      createdByDispensaryId: input.dispensaryId,
+    });
+    this.rows.push(copy);
+    for (const l of callerListings) l.productId = copy.id;
+    return Promise.resolve({ product: copy, repointedListingCount: callerListings.length });
+  }
 }
 
 class FakeCategoriesRepo implements Pick<ProductCategoriesRepository, 'findById'> {
@@ -200,6 +250,34 @@ describe('VendorProductsService.get', () => {
 
   it('404s a product that does not exist', async () => {
     const { svc } = makeService();
+
+    await expect(svc.get(CTX, PRODUCT_ID)).rejects.toBeInstanceOf(NotFoundError);
+  });
+
+  it('returns a SHARED catalog product the caller lists, flagged shared:true', async () => {
+    const { svc, products } = makeService();
+    products.seed(makeProduct({ createdByDispensaryId: null }));
+    products.seedListing('01935f3d-0000-7000-8000-0000000000e1', DISP, PRODUCT_ID);
+
+    const res = await svc.get(CTX, PRODUCT_ID);
+
+    expect(res.id).toBe(PRODUCT_ID);
+    expect(res.shared).toBe(true);
+  });
+
+  it('flags an owned product shared:false', async () => {
+    const { svc, products } = makeService();
+    products.seed(makeProduct({ createdByDispensaryId: DISP }));
+
+    const res = await svc.get(CTX, PRODUCT_ID);
+
+    expect(res.shared).toBe(false);
+  });
+
+  it('404s a SHARED catalog product the caller does not list', async () => {
+    const { svc, products } = makeService();
+    products.seed(makeProduct({ createdByDispensaryId: null }));
+    // No listing seeded for CTX.dispensaryId.
 
     await expect(svc.get(CTX, PRODUCT_ID)).rejects.toBeInstanceOf(NotFoundError);
   });
@@ -299,6 +377,93 @@ describe('VendorProductsService.patch', () => {
     await expect(
       svc.patch(CTX, PRODUCT_ID, { imageKeys: [`dispensaries/${OTHER_DISP}/products/x.jpg`] }),
     ).rejects.toBeInstanceOf(ValidationError);
+  });
+});
+
+describe('VendorProductsService.patch — copy-on-write fork of a shared product', () => {
+  const LISTING_A = '01935f3d-0000-7000-8000-0000000000e1';
+  const LISTING_B = '01935f3d-0000-7000-8000-0000000000e2';
+
+  it('forks a shared product the caller lists and returns the new copy (shared:false)', async () => {
+    const { svc, products } = makeService();
+    products.seed(makeProduct({ createdByDispensaryId: null, name: 'Shared Blend' }));
+    products.seedListing(LISTING_A, DISP, PRODUCT_ID);
+
+    const res = await svc.patch(CTX, PRODUCT_ID, { name: 'My Blend' });
+
+    expect(products.forkCalls).toHaveLength(1);
+    expect(products.forkCalls[0]?.patch).toEqual({ name: 'My Blend' });
+    expect(res.id).not.toBe(PRODUCT_ID);
+    expect(res.name).toBe('My Blend');
+    expect(res.shared).toBe(false);
+  });
+
+  it('repoints every one of the callers listings onto the fork', async () => {
+    const { svc, products } = makeService();
+    products.seed(makeProduct({ createdByDispensaryId: null }));
+    products.seedListing(LISTING_A, DISP, PRODUCT_ID);
+    products.seedListing(LISTING_B, DISP, PRODUCT_ID);
+    // Another dispensary's listing for the same shared product stays put.
+    products.seedListing('01935f3d-0000-7000-8000-0000000000e3', OTHER_DISP, PRODUCT_ID);
+
+    const res = await svc.patch(CTX, PRODUCT_ID, { brand: 'Mine' });
+
+    const callerListings = products.listings.filter((l) => l.dispensaryId === DISP);
+    expect(callerListings.every((l) => l.productId === res.id)).toBe(true);
+    const otherListing = products.listings.find((l) => l.dispensaryId === OTHER_DISP);
+    expect(otherListing?.productId).toBe(PRODUCT_ID);
+  });
+
+  it('404s when the caller neither owns nor lists the product (no fork)', async () => {
+    const { svc, products } = makeService();
+    products.seed(makeProduct({ createdByDispensaryId: null }));
+    // No listing for CTX.dispensaryId.
+
+    await expect(svc.patch(CTX, PRODUCT_ID, { name: 'X' })).rejects.toBeInstanceOf(NotFoundError);
+    expect(products.forkCalls).toHaveLength(0);
+  });
+
+  it('rejects a fork that would exceed the beverage serving cap (Minn. Stat. § 342.46)', async () => {
+    const { svc, products } = makeService();
+    products.seed(
+      makeProduct({
+        createdByDispensaryId: null,
+        productType: 'beverage',
+        thcMgPerServing: '5.000',
+        servingCount: 2,
+      }),
+    );
+    products.seedListing(LISTING_A, DISP, PRODUCT_ID);
+
+    await expect(svc.patch(CTX, PRODUCT_ID, { servingCount: 3 })).rejects.toBeInstanceOf(
+      ValidationError,
+    );
+    expect(products.forkCalls).toHaveLength(0);
+  });
+
+  it('carries inherited foreign imageKeys from the shared source onto the fork', async () => {
+    const { svc, products } = makeService();
+    const inherited = `dispensaries/${OTHER_DISP}/products/seed.jpg`;
+    products.seed(makeProduct({ createdByDispensaryId: null, imageKeys: [inherited] }));
+    products.seedListing(LISTING_A, DISP, PRODUCT_ID);
+
+    const owned = `${dispensaryProductImagePrefix(DISP)}new.jpg`;
+    const res = await svc.patch(CTX, PRODUCT_ID, { imageKeys: [inherited, owned] });
+
+    expect(res.imageKeys).toEqual([inherited, owned]);
+  });
+
+  it('rejects a new foreign imageKey not present on the shared source', async () => {
+    const { svc, products } = makeService();
+    products.seed(makeProduct({ createdByDispensaryId: null, imageKeys: [] }));
+    products.seedListing(LISTING_A, DISP, PRODUCT_ID);
+
+    await expect(
+      svc.patch(CTX, PRODUCT_ID, {
+        imageKeys: [`dispensaries/${OTHER_DISP}/products/forged.jpg`],
+      }),
+    ).rejects.toBeInstanceOf(ValidationError);
+    expect(products.forkCalls).toHaveLength(0);
   });
 });
 
