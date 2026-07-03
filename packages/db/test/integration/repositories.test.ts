@@ -738,6 +738,213 @@ describe('repository coverage', () => {
     });
   });
 
+  describe('Copy-on-write fork + global search reachability', () => {
+    async function flowerCategoryId(): Promise<string> {
+      const cat = await new ProductCategoriesRepository(getPool().db).findBySlug('flower');
+      if (cat === null) throw new Error('seed missing flower category');
+      return cat.id;
+    }
+
+    it('surfaces a vendor-owned product in global search only while a live listing backs it', async () => {
+      const pool = getPool();
+      const products = new ProductsRepository(pool.db);
+      const listings = new DispensaryListingsRepository(pool.db);
+      const categoryId = await flowerCategoryId();
+      const token = `zqx${Date.now().toString(36)}`;
+
+      const owned = await products.create({
+        categoryId,
+        brand: 'Boreal',
+        name: `Nebula ${token}`,
+        productType: 'flower',
+        strainType: 'hybrid',
+        thcMgPerUnit: '600.000',
+        weightGramsPerUnit: '3.500',
+        createdByDispensaryId: MPLS,
+      });
+
+      // Orphaned vendor-owned product (no listing) is invisible in global reads.
+      expect((await products.search(token)).some((p) => p.id === owned.id)).toBe(false);
+      expect((await products.listByCategory(categoryId)).some((p) => p.id === owned.id)).toBe(
+        false,
+      );
+
+      const listing = await listings.create({
+        dispensaryId: MPLS,
+        productId: owned.id,
+        sku: `SKU-${newId()}`,
+        priceCents: 4500,
+        quantityAvailable: 10,
+      });
+
+      // Buyable → visible in plain search, category browse, and faceted search.
+      expect((await products.search(token)).some((p) => p.id === owned.id)).toBe(true);
+      expect((await products.listByCategory(categoryId)).some((p) => p.id === owned.id)).toBe(true);
+      const faceted = await products.searchWithFilters({ query: token, limit: 50, offset: 0 });
+      expect(faceted.results.some((p) => p.id === owned.id)).toBe(true);
+
+      // Sold out → excluded again (EXISTS gate requires quantity_available > 0).
+      await listings.update(listing.id, { quantityAvailable: 0 });
+      expect((await products.search(token)).some((p) => p.id === owned.id)).toBe(false);
+    });
+
+    it('keeps a shared product with zero listings visible in global search', async () => {
+      const pool = getPool();
+      const products = new ProductsRepository(pool.db);
+      const categoryId = await flowerCategoryId();
+      const token = `shx${Date.now().toString(36)}`;
+
+      const shared = await products.create({
+        categoryId,
+        brand: 'Admin',
+        name: `Comet ${token}`,
+        productType: 'flower',
+        thcMgPerUnit: '500.000',
+        weightGramsPerUnit: '3.500',
+        // createdByDispensaryId omitted → NULL → shared admin catalog.
+      });
+
+      expect((await products.search(token)).some((p) => p.id === shared.id)).toBe(true);
+    });
+
+    it('forks a shared product: repoints only the callers listings, others stay on the original', async () => {
+      const pool = getPool();
+      const products = new ProductsRepository(pool.db);
+      const listings = new DispensaryListingsRepository(pool.db);
+      const categoryId = await flowerCategoryId();
+      const token = `frk${Date.now().toString(36)}`;
+
+      const shared = await products.create({
+        categoryId,
+        brand: 'Admin',
+        name: `Source ${token}`,
+        productType: 'flower',
+        thcMgPerUnit: '720.000',
+        weightGramsPerUnit: '3.500',
+      });
+      const mplsL1 = await listings.create({
+        dispensaryId: MPLS,
+        productId: shared.id,
+        sku: `SKU-${newId()}`,
+        priceCents: 4500,
+        quantityAvailable: 8,
+      });
+      const mplsL2 = await listings.create({
+        dispensaryId: MPLS,
+        productId: shared.id,
+        sku: `SKU-${newId()}`,
+        priceCents: 4700,
+        quantityAvailable: 6,
+      });
+      const stpL = await listings.create({
+        dispensaryId: STP,
+        productId: shared.id,
+        sku: `SKU-${newId()}`,
+        priceCents: 4600,
+        quantityAvailable: 5,
+      });
+
+      const result = await products.forkSharedProductForDispensary({
+        sourceProductId: shared.id,
+        dispensaryId: MPLS,
+        patch: { name: `Mine ${token}` },
+      });
+
+      expect(result).not.toBeNull();
+      const fork = result!.product;
+      expect(fork.id).not.toBe(shared.id);
+      expect(fork.createdByDispensaryId).toBe(MPLS);
+      expect(fork.name).toBe(`Mine ${token}`);
+      // Unpatched columns are carried verbatim from the source.
+      expect(fork.thcMgPerUnit).toBe(shared.thcMgPerUnit);
+      expect(result!.repointedListingCount).toBe(2);
+
+      // MPLS listings repointed to the fork; STP untouched on the original.
+      expect((await listings.findById(mplsL1.id))?.productId).toBe(fork.id);
+      expect((await listings.findById(mplsL2.id))?.productId).toBe(fork.id);
+      expect((await listings.findById(stpL.id))?.productId).toBe(shared.id);
+
+      // MPLS no longer lists the shared original; STP still does.
+      expect(await products.findSharedListedByDispensary(shared.id, MPLS)).toBeNull();
+      expect((await products.findSharedListedByDispensary(shared.id, STP))?.id).toBe(shared.id);
+
+      // The fork is buyable via the repointed MPLS listings → reachable in
+      // global search AND resolvable to its owning store's listing (the consumer
+      // add-to-cart path).
+      expect((await products.search(token)).some((p) => p.id === fork.id)).toBe(true);
+      const resolved = await listings.listAvailableForProduct(fork.id, { limit: 10, offset: 0 });
+      expect(resolved.results.every((r) => r.listing.dispensaryId === MPLS)).toBe(true);
+      expect(resolved.total).toBe(2);
+    });
+
+    it('returns null forking a shared product the caller does not list', async () => {
+      const pool = getPool();
+      const products = new ProductsRepository(pool.db);
+      const categoryId = await flowerCategoryId();
+      const token = `nol${Date.now().toString(36)}`;
+
+      const shared = await products.create({
+        categoryId,
+        brand: 'Admin',
+        name: `Untouched ${token}`,
+        productType: 'flower',
+        thcMgPerUnit: '400.000',
+        weightGramsPerUnit: '3.500',
+      });
+
+      const result = await products.forkSharedProductForDispensary({
+        sourceProductId: shared.id,
+        dispensaryId: MG,
+        patch: { name: `Nope ${token}` },
+      });
+      expect(result).toBeNull();
+    });
+
+    it('serializes concurrent forks so exactly one copy owns the caller listings', async () => {
+      const pool = getPool();
+      const products = new ProductsRepository(pool.db);
+      const listings = new DispensaryListingsRepository(pool.db);
+      const categoryId = await flowerCategoryId();
+      const token = `cc${Date.now().toString(36)}`;
+
+      const shared = await products.create({
+        categoryId,
+        brand: 'Admin',
+        name: `Race ${token}`,
+        productType: 'flower',
+        thcMgPerUnit: '650.000',
+        weightGramsPerUnit: '3.500',
+      });
+      const listing = await listings.create({
+        dispensaryId: MPLS,
+        productId: shared.id,
+        sku: `SKU-${newId()}`,
+        priceCents: 4500,
+        quantityAvailable: 9,
+      });
+
+      const [r1, r2] = await Promise.all([
+        products.forkSharedProductForDispensary({
+          sourceProductId: shared.id,
+          dispensaryId: MPLS,
+          patch: { name: `A ${token}` },
+        }),
+        products.forkSharedProductForDispensary({
+          sourceProductId: shared.id,
+          dispensaryId: MPLS,
+          patch: { name: `B ${token}` },
+        }),
+      ]);
+
+      // The row lock lets exactly one fork win; the loser sees its listing
+      // already repointed and returns null — no split, no duplicate owner.
+      const winners = [r1, r2].filter((r) => r !== null);
+      expect(winners).toHaveLength(1);
+      const winner = winners[0]!;
+      expect((await listings.findById(listing.id))?.productId).toBe(winner.product.id);
+    });
+  });
+
   // -------------------------------------------------------------------------
   // Carts
   // -------------------------------------------------------------------------
