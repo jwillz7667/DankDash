@@ -47,6 +47,7 @@ export function projectCustomerOrder(order: Order, items: readonly OrderItem[]):
     discountCents: order.discountCents,
     totalCents: order.totalCents,
     items: items.map(projectCustomerOrderItem),
+    scheduledFor: order.scheduledFor === null ? null : order.scheduledFor.toISOString(),
     placedAt: order.placedAt.toISOString(),
     statusChangedAt: order.statusChangedAt.toISOString(),
     createdAt: order.createdAt.toISOString(),

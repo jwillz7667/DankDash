@@ -45,6 +45,7 @@ const VALID_ORDER = {
   dispensaryId: '01935f3d-0000-7000-8000-0000000000a1',
   driverId: '01935f3d-0000-7000-8000-0000000000d1',
   status: 'en_route_pickup' as const,
+  scheduledFor: null,
   statusChangedAt: '2026-05-19T14:30:00.000Z',
   subtotalCents: 5000,
   cannabisTaxCents: 500,
