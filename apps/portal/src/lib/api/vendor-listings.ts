@@ -17,6 +17,7 @@
  */
 import type { ApiClient } from './client.js';
 import type { ImageUploadTicket, UploadableImageType } from './image-uploads.js';
+import type { CreateVendorProductInput } from './vendor-products.js';
 
 export interface VendorListing {
   readonly id: string;
@@ -187,5 +188,41 @@ export async function requestListingImageUpload(
   return client.request<ImageUploadTicket>('/v1/vendor/listings/image-uploads', {
     method: 'POST',
     body: { contentType },
+  });
+}
+
+/**
+ * The listing half of a combined "create menu item" — the sellable fields,
+ * minus `productId` (the product is created in the same request) and minus
+ * `imageKeys` (a brand-new listing has no override gallery; photos live on the
+ * product it was created with). Mirrors `CreateMenuItemListingSchema`.
+ */
+export interface CreateMenuItemListingInput {
+  readonly sku: string;
+  readonly priceCents: number;
+  readonly compareAtPriceCents?: number | null;
+  readonly quantityAvailable?: number;
+  readonly metrcPackageTag?: string | null;
+}
+
+/** Combined create body for POST /v1/vendor/listings/with-product. */
+export interface CreateMenuItemInput {
+  readonly product: CreateVendorProductInput;
+  readonly listing: CreateMenuItemListingInput;
+}
+
+/**
+ * POST /v1/vendor/listings/with-product — author a vendor-owned product AND its
+ * listing atomically. Returns the joined row (same shape as a menu list row) so
+ * the table can splice it in without a re-fetch. The unified Menu "add item"
+ * flow is the only caller.
+ */
+export async function createMenuItem(
+  client: ApiClient,
+  input: CreateMenuItemInput,
+): Promise<VendorListingWithProduct> {
+  return client.request<VendorListingWithProduct>('/v1/vendor/listings/with-product', {
+    method: 'POST',
+    body: input,
   });
 }

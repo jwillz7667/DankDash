@@ -58,14 +58,21 @@ import {
   type DispensaryListing,
   type NewDispensaryListing,
   type Product,
+  type ProductCategoriesRepository,
   type ProductsRepository,
 } from '@dankdash/db';
 import { ConflictError, NotFoundError, ValidationError } from '@dankdash/types';
 import { Injectable } from '@nestjs/common';
+import {
+  assertProductCategoryExists,
+  assertProductImageKeysOwned,
+  toNewProductColumns,
+} from '../../catalog/vendor/vendor-product-write.js';
 import { CatalogCacheService } from '../../catalog-cache/catalog-cache.service.js';
 import { isImageKeyOwnedBy } from './listing-image-keys.js';
 import type {
   CreateListingRequest,
+  CreateMenuItemRequest,
   ListingListResponse,
   ListingResponse,
   ListingWithProductResponse,
@@ -88,6 +95,12 @@ export class VendorListingsService {
     private readonly db: Database,
     private readonly reposFor: ScopedReposFactory,
     private readonly cache: CatalogCacheService,
+    /**
+     * Category rows are global (not tenant-scoped), so the combined
+     * create-with-product path pre-flights the category FK with a plain
+     * (non-transaction-scoped) repo before opening the write transaction.
+     */
+    private readonly categories: ProductCategoriesRepository,
   ) {}
 
   async list(ctx: VendorContext): Promise<ListingListResponse> {
@@ -145,6 +158,55 @@ export class VendorListingsService {
     // Invalidate after the tx commits — a write that rolls back leaves the
     // cache untouched, which is correct. The menu projection is the only
     // public surface a listing edit reaches; the feed key is unaffected.
+    await this.cache.invalidateListing(ctx.dispensaryId);
+    return result;
+  }
+
+  /**
+   * POST /v1/vendor/listings/with-product — author a vendor-owned product AND
+   * its dispensary listing atomically. The portal's unified Menu surface calls
+   * this so the operator never has to understand the product/listing split, and
+   * a failed listing insert never leaves an orphaned product behind (both rows
+   * are created in one transaction — a throw rolls back the product too).
+   *
+   * Category existence and product-image ownership are global/pure checks, so
+   * they run BEFORE the transaction opens — a bad request never starts a tx.
+   * The SKU-uniqueness pre-flight runs INSIDE the tx before the product insert,
+   * so a duplicate SKU fails fast as a 409 without authoring an orphan product.
+   * Returns the same `ListingWithProductResponse` shape the menu list returns,
+   * so the portal can splice the new row straight into its table snapshot.
+   */
+  async createWithProduct(
+    ctx: VendorContext,
+    body: CreateMenuItemRequest,
+  ): Promise<ListingWithProductResponse> {
+    await assertProductCategoryExists(this.categories, body.product.categoryId);
+    if (body.product.imageKeys !== undefined) {
+      assertProductImageKeysOwned(ctx.dispensaryId, body.product.imageKeys);
+    }
+    const result = await this.withScope(ctx, async ({ listings, products }) => {
+      const dup = await listings.findByDispensaryAndSku(ctx.dispensaryId, body.listing.sku);
+      if (dup !== null) {
+        throw new ConflictError(
+          'LISTING_SKU_TAKEN',
+          'A listing with this SKU already exists for this dispensary',
+          { dispensaryId: ctx.dispensaryId, sku: body.listing.sku },
+        );
+      }
+      const product = await products.create(toNewProductColumns(ctx.dispensaryId, body.product));
+      const listing = await listings.create({
+        dispensaryId: ctx.dispensaryId,
+        productId: product.id,
+        sku: body.listing.sku,
+        priceCents: body.listing.priceCents,
+        compareAtPriceCents: body.listing.compareAtPriceCents ?? null,
+        ...(body.listing.quantityAvailable !== undefined
+          ? { quantityAvailable: body.listing.quantityAvailable }
+          : {}),
+        metrcPackageTag: body.listing.metrcPackageTag ?? null,
+      });
+      return projectListingWithProduct(listing, product);
+    });
     await this.cache.invalidateListing(ctx.dispensaryId);
     return result;
   }

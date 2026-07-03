@@ -99,6 +99,19 @@ export async function createVendorProduct(
   return client.request<VendorProduct>('/v1/vendor/products', { method: 'POST', body });
 }
 
+/**
+ * GET /v1/vendor/products/:id — the full vendor-owned product. The unified
+ * Menu editor calls this on open (for a vendor-owned listing) to hydrate every
+ * field the compact list-row product summary omits (description, cbd, servings,
+ * tags). 404s for a global catalog product the vendor doesn't own.
+ */
+export async function getVendorProduct(
+  client: ApiClient,
+  productId: string,
+): Promise<VendorProduct> {
+  return client.request<VendorProduct>(`/v1/vendor/products/${encodeURIComponent(productId)}`);
+}
+
 export async function patchVendorProduct(
   client: ApiClient,
   productId: string,

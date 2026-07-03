@@ -51,10 +51,19 @@ import { RateLimit } from '../../../common/decorators/rate-limit.decorator.js';
 import { Roles } from '../../auth/decorators/roles.decorator.js';
 import { RolesGuard } from '../../auth/guards/roles.guard.js';
 import { CurrentDispensary } from './current-dispensary.decorator.js';
-import { CreateListingRequestDto, PatchListingRequestDto } from './dto/index.js';
+import {
+  CreateListingRequestDto,
+  CreateMenuItemRequestDto,
+  PatchListingRequestDto,
+} from './dto/index.js';
 import { VendorContextGuard } from './vendor-context.guard.js';
 import { VendorListingsService } from './vendor-listings.service.js';
-import type { ListingListResponse, ListingResponse, SyncListingsResponse } from './dto/index.js';
+import type {
+  ListingListResponse,
+  ListingResponse,
+  ListingWithProductResponse,
+  SyncListingsResponse,
+} from './dto/index.js';
 import type { VendorContext } from './vendor-context.types.js';
 
 @Controller('vendor/listings')
@@ -77,6 +86,27 @@ export class VendorListingsController {
     @Body() body: CreateListingRequestDto,
   ): Promise<ListingResponse> {
     return this.listings.create(ctx, body);
+  }
+
+  /**
+   * Combined create — authors a vendor-owned product AND its listing in one
+   * atomic request. The portal's unified Menu "add item" flow posts here so the
+   * operator never touches the product/listing split. Returns the joined
+   * with-product row so the menu table can splice it in without a re-fetch.
+   */
+  @Post('with-product')
+  @HttpCode(HttpStatus.CREATED)
+  @RateLimit({
+    name: 'vendor-listing-create-with-product',
+    tracker: 'user',
+    limit: 60,
+    windowMs: 60_000,
+  })
+  createWithProduct(
+    @CurrentDispensary() ctx: VendorContext,
+    @Body() body: CreateMenuItemRequestDto,
+  ): Promise<ListingWithProductResponse> {
+    return this.listings.createWithProduct(ctx, body);
   }
 
   /**

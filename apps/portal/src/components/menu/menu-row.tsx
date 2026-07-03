@@ -63,8 +63,8 @@ export interface MenuRowProps {
     listingId: string,
     patch: PatchVendorListingInput,
   ) => Promise<VendorListingWithProduct>;
-  /** Open the override panel for a richer edit (SKU, compareAt, Metrc tag). */
-  readonly onOpenOverride?: (listing: VendorListingWithProduct) => void;
+  /** Open the full item editor (product details + pricing/availability). */
+  readonly onEdit?: (listing: VendorListingWithProduct) => void;
   /** Public R2 base for the thumbnail; undefined renders a brand monogram. */
   readonly imageBaseUrl?: string;
   /** Deterministic clock for the sync-staleness label. */
@@ -73,13 +73,7 @@ export interface MenuRowProps {
 
 type FieldKey = 'price' | 'quantity';
 
-export function MenuRow({
-  listing,
-  onPatch,
-  onOpenOverride,
-  imageBaseUrl,
-  now,
-}: MenuRowProps): ReactNode {
+export function MenuRow({ listing, onPatch, onEdit, imageBaseUrl, now }: MenuRowProps): ReactNode {
   const clock = now ?? new Date();
   const [editing, setEditing] = useState<FieldKey | null>(null);
   const [busy, setBusy] = useState(false);
@@ -229,18 +223,18 @@ export function MenuRow({
       </td>
 
       <td className="py-3 pl-3 pr-5 text-right">
-        {onOpenOverride !== undefined ? (
+        {onEdit !== undefined ? (
           <Button
             type="button"
             variant="ghost"
             size="sm"
-            aria-label={`Override ${listing.sku}`}
+            aria-label={`Edit ${listing.sku}`}
             onClick={() => {
-              onOpenOverride(listing);
+              onEdit(listing);
             }}
           >
             <Pencil aria-hidden="true" className="h-3.5 w-3.5" />
-            Override
+            Edit
           </Button>
         ) : null}
         {error !== null ? (

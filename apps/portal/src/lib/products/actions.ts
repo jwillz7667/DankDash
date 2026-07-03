@@ -11,6 +11,7 @@ import { buildServerApiClient } from '../api/server-client.js';
 import {
   createVendorProduct,
   deleteVendorProduct,
+  getVendorProduct,
   listVendorProducts,
   patchVendorProduct,
   requestProductImageUpload,
@@ -39,6 +40,10 @@ export async function createVendorProductAction(
   input: CreateVendorProductInput,
 ): Promise<VendorProduct> {
   return createVendorProduct(await authedClient(), input);
+}
+
+export async function getVendorProductAction(id: string): Promise<VendorProduct> {
+  return getVendorProduct(await authedClient(), id);
 }
 
 export async function patchVendorProductAction(

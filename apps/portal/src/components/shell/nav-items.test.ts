@@ -8,11 +8,11 @@ describe('visibleFor', () => {
 
     expect(keys).toContain('dashboard');
     expect(keys).toContain('orders');
+    // Menu is the single item-management surface open to every vendor role
+    // (products + listings unified); the server still enforces compliance.
     expect(keys).toContain('menu');
     expect(keys).toContain('analytics');
-    // Products is open to every vendor role — a budtender can author catalog
-    // products (the server still enforces all compliance limits).
-    expect(keys).toContain('products');
+    expect(keys).not.toContain('products');
     expect(keys).not.toContain('staff');
     expect(keys).not.toContain('promotions');
     expect(keys).not.toContain('disputes');
@@ -26,7 +26,6 @@ describe('visibleFor', () => {
       'dashboard',
       'orders',
       'menu',
-      'products',
       'staff',
       'promotions',
       'disputes',

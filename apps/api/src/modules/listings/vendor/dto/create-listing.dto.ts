@@ -51,7 +51,13 @@ const METRC_TAG_REGEX = /^1[A-Z0-9]{7}[A-F0-9]{16}$/u;
  */
 const MAX_LISTING_IMAGES = 10;
 
-const ListingFields = {
+/**
+ * The listing write fields, exported so the combined "create menu item" DTO
+ * (`create-menu-item.dto.ts`) reuses these exact price/SKU/Metrc validators
+ * instead of re-declaring them — a second copy of the Metrc regex or the
+ * price cap is the drift the compliance header warns against.
+ */
+export const ListingFields = {
   productId: z.string().uuid(),
   sku: z.string().min(1).max(120),
   priceCents: z.number().int().positive().max(1_000_000_00),
@@ -71,7 +77,7 @@ const ListingFields = {
  * either field is absent or null — the patch reuse defers to the same
  * check after merging against the persisted row.
  */
-function compareAtPriceOk(input: {
+export function compareAtPriceOk(input: {
   readonly priceCents?: number | undefined;
   readonly compareAtPriceCents?: number | null | undefined;
 }): boolean {

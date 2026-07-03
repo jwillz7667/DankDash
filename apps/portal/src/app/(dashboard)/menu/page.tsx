@@ -8,15 +8,22 @@ import {
   listVendorListings,
   type VendorListingWithProduct,
 } from '../../../lib/api/vendor-listings.js';
+import { listProductCategories, type ProductCategory } from '../../../lib/api/vendor-products.js';
 import { loadPublicEnv } from '../../../lib/env.js';
 import {
+  createMenuItemAction,
   deleteVendorListingAction,
   listVendorListingsAction,
   patchVendorListingAction,
   requestListingImageUploadAction,
   triggerVendorListingsSyncAction,
 } from '../../../lib/listings/actions.js';
-import { type VendorListingActions } from '../../../lib/listings/listing-actions.js';
+import { type VendorMenuActions } from '../../../lib/listings/menu-actions.js';
+import {
+  getVendorProductAction,
+  patchVendorProductAction,
+  requestProductImageUploadAction,
+} from '../../../lib/products/actions.js';
 
 export const metadata: Metadata = {
   title: 'Menu — DankDash for Business',
@@ -40,19 +47,28 @@ export default async function MenuPage(): Promise<ReactNode> {
   }
 
   let initialListings: readonly VendorListingWithProduct[];
+  let categories: readonly ProductCategory[];
   try {
-    const result = await listVendorListings(ctx.client);
-    initialListings = result.listings;
+    const [listingResult, categoryResult] = await Promise.all([
+      listVendorListings(ctx.client),
+      listProductCategories(ctx.client),
+    ]);
+    initialListings = listingResult.listings;
+    categories = categoryResult;
   } catch (error) {
     return <MenuFetchError storeName={ctx.dispensary.name} error={error} />;
   }
 
-  const actions: VendorListingActions = {
+  const actions: VendorMenuActions = {
     list: listVendorListingsAction,
     patch: patchVendorListingAction,
     remove: deleteVendorListingAction,
     sync: triggerVendorListingsSyncAction,
     requestImageUpload: requestListingImageUploadAction,
+    createItem: createMenuItemAction,
+    getProduct: getVendorProductAction,
+    patchProduct: patchVendorProductAction,
+    requestProductImageUpload: requestProductImageUploadAction,
   };
 
   const imageBaseUrl = loadPublicEnv().NEXT_PUBLIC_R2_PUBLIC_BASE_URL;
@@ -66,12 +82,18 @@ export default async function MenuPage(): Promise<ReactNode> {
           </p>
           <h1 className="text-3xl font-semibold tracking-tight text-foreground">Menu</h1>
           <p className="max-w-2xl text-sm text-muted">
-            Listings, pricing, inventory, and POS reconciliation. Inline edits commit immediately;
-            the public menu picks up the change as the catalog cache cycles.
+            Your products, pricing, inventory, and photos in one place. Add an item or open one to
+            edit every detail; inline price and quantity edits commit immediately. The public menu
+            picks up changes as the catalog cache cycles.
           </p>
         </div>
       </header>
-      <MenuTable initialListings={initialListings} actions={actions} imageBaseUrl={imageBaseUrl} />
+      <MenuTable
+        initialListings={initialListings}
+        actions={actions}
+        categories={categories}
+        imageBaseUrl={imageBaseUrl}
+      />
     </div>
   );
 }

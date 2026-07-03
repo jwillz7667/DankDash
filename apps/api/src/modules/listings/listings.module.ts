@@ -27,7 +27,12 @@
  * — every operation runs inside a tx that needs tx-bound repos, and the
  * factory pattern keeps the service unit-testable.
  */
-import { DispensaryListingsRepository, ProductsRepository, type Database } from '@dankdash/db';
+import {
+  DispensaryListingsRepository,
+  ProductCategoriesRepository,
+  ProductsRepository,
+  type Database,
+} from '@dankdash/db';
 import { Module, type FactoryProvider } from '@nestjs/common';
 import { DRIZZLE_DB } from '../../infrastructure/drizzle.module.js';
 import { AuthModule } from '../auth/auth.module.js';
@@ -51,6 +56,9 @@ const vendorListingsServiceProvider: FactoryProvider<VendorListingsService> = {
         products: new ProductsRepository(scopedDb),
       }),
       cache,
+      // Category rows are global — the combined create-with-product path reads
+      // them with a plain (non-tx-scoped) repo before opening the transaction.
+      new ProductCategoriesRepository(db),
     ),
 };
 

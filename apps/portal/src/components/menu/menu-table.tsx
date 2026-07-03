@@ -23,16 +23,18 @@
  * and the panel fold their patches back through the same `handlePatch`.
  */
 import { DomainError, type ErrorDetails } from '@dankdash/types';
-import { PackageOpen, Search } from 'lucide-react';
+import { PackageOpen, Plus, Search } from 'lucide-react';
 import { useCallback, useMemo, useState, type ReactNode } from 'react';
 import {
   type PatchVendorListingInput,
   type SyncVendorListingsResult,
   type VendorListingWithProduct,
 } from '../../lib/api/vendor-listings.js';
-import { type VendorListingActions } from '../../lib/listings/listing-actions.js';
+import { type ProductCategory } from '../../lib/api/vendor-products.js';
+import { type VendorMenuActions } from '../../lib/listings/menu-actions.js';
+import { Button } from '../ui/button.js';
 import { Input } from '../ui/input.js';
-import { ListingOverridePanel } from './listing-override-panel.js';
+import { MenuItemEditor, type MenuItemEditorMode } from './menu-item-editor.js';
 import { MenuRow } from './menu-row.js';
 import { SyncBanner } from './sync-banner.js';
 
@@ -52,7 +54,9 @@ class MenuSnapshotError extends DomainError {
 
 export interface MenuTableProps {
   readonly initialListings: readonly VendorListingWithProduct[];
-  readonly actions: VendorListingActions;
+  readonly actions: VendorMenuActions;
+  /** Product categories for the item editor's category picker. */
+  readonly categories: readonly ProductCategory[];
   /** Public R2 base for image previews; undefined renders placeholders. */
   readonly imageBaseUrl?: string;
   /** Test seam — deterministic clock for sync labels. */
@@ -62,6 +66,7 @@ export interface MenuTableProps {
 export function MenuTable({
   initialListings,
   actions,
+  categories,
   imageBaseUrl,
   nowFactory,
 }: MenuTableProps): ReactNode {
@@ -69,7 +74,7 @@ export function MenuTable({
     [...initialListings].sort(compareListings),
   );
   const [query, setQuery] = useState('');
-  const [overrideListing, setOverrideListing] = useState<VendorListingWithProduct | null>(null);
+  const [editor, setEditor] = useState<MenuItemEditorMode | null>(null);
   const now = nowFactory?.() ?? new Date();
 
   const oldestLastSyncedAt = useMemo<string | null>(() => {
@@ -122,6 +127,22 @@ export function MenuTable({
     [actions, listings],
   );
 
+  const handleCreated = useCallback((row: VendorListingWithProduct): void => {
+    setListings((prev) => {
+      const next = [row, ...prev.filter((r) => r.id !== row.id)];
+      next.sort(compareListings);
+      return next;
+    });
+  }, []);
+
+  const handleSaved = useCallback((row: VendorListingWithProduct): void => {
+    setListings((prev) => {
+      const next = prev.map((r) => (r.id === row.id ? row : r));
+      next.sort(compareListings);
+      return next;
+    });
+  }, []);
+
   const handleSync = useCallback(async (): Promise<SyncVendorListingsResult> => {
     return actions.sync();
   }, [actions]);
@@ -165,31 +186,47 @@ export function MenuTable({
       <div className="rounded-2xl border border-outline bg-surface shadow-sm">
         <div className="flex flex-col gap-3 border-b border-outline-subtle px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
           <div>
-            <h2 className="text-base font-semibold tracking-tight text-foreground">Listings</h2>
+            <h2 className="text-base font-semibold tracking-tight text-foreground">Items</h2>
             <p className="text-sm text-muted">
-              Every SKU your store offers. Click a price or quantity to edit; toggle the switch to
-              show or hide a listing on the public menu.
+              Everything your store offers. Click a price or quantity to edit inline, or open an
+              item for its full details — name, photos, potency, and availability.
             </p>
           </div>
-          <label className="relative block">
-            <span className="sr-only">Filter listings</span>
-            <Search
-              aria-hidden="true"
-              className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted"
-            />
-            <Input
-              value={query}
-              onChange={(e) => {
-                setQuery(e.target.value);
+          <div className="flex items-center gap-3">
+            <label className="relative block">
+              <span className="sr-only">Filter items</span>
+              <Search
+                aria-hidden="true"
+                className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted"
+              />
+              <Input
+                value={query}
+                onChange={(e) => {
+                  setQuery(e.target.value);
+                }}
+                placeholder="Search SKU, brand, or product"
+                className="h-9 w-full pl-9 text-sm sm:w-64"
+              />
+            </label>
+            <Button
+              size="sm"
+              onClick={() => {
+                setEditor({ kind: 'create' });
               }}
-              placeholder="Search SKU, brand, or product"
-              className="h-9 w-full pl-9 text-sm sm:w-72"
-            />
-          </label>
+              data-testid="menu-add-item"
+            >
+              <Plus aria-hidden="true" className="h-4 w-4" />
+              Add item
+            </Button>
+          </div>
         </div>
 
         {listings.length === 0 ? (
-          <EmptyState />
+          <EmptyState
+            onAdd={() => {
+              setEditor({ kind: 'create' });
+            }}
+          />
         ) : filtered.length === 0 ? (
           <NoMatchesState
             query={query}
@@ -228,7 +265,9 @@ export function MenuTable({
                     key={listing.id}
                     listing={listing}
                     onPatch={handlePatch}
-                    onOpenOverride={setOverrideListing}
+                    onEdit={(l) => {
+                      setEditor({ kind: 'edit', listing: l });
+                    }}
                     imageBaseUrl={imageBaseUrl}
                     now={now}
                   />
@@ -239,15 +278,19 @@ export function MenuTable({
         )}
       </div>
 
-      <ListingOverridePanel
-        listing={overrideListing}
-        onClose={() => {
-          setOverrideListing(null);
-        }}
-        onPatch={handlePatch}
-        requestImageUpload={actions.requestImageUpload}
-        imageBaseUrl={imageBaseUrl}
-      />
+      {editor !== null ? (
+        <MenuItemEditor
+          mode={editor}
+          categories={categories}
+          actions={actions}
+          onClose={() => {
+            setEditor(null);
+          }}
+          onCreated={handleCreated}
+          onSaved={handleSaved}
+          imageBaseUrl={imageBaseUrl}
+        />
+      ) : null}
     </div>
   );
 }
@@ -258,19 +301,23 @@ function compareListings(a: VendorListingWithProduct, b: VendorListingWithProduc
   return Date.parse(b.createdAt) - Date.parse(a.createdAt);
 }
 
-function EmptyState(): ReactNode {
+function EmptyState({ onAdd }: { readonly onAdd: () => void }): ReactNode {
   return (
     <div className="flex flex-col items-center gap-3 px-5 py-16 text-center">
       <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-moss-50 text-moss-700">
         <PackageOpen aria-hidden="true" className="h-5 w-5" />
       </div>
       <div className="space-y-1">
-        <h3 className="text-sm font-semibold tracking-tight text-foreground">No listings yet</h3>
+        <h3 className="text-sm font-semibold tracking-tight text-foreground">No items yet</h3>
         <p className="max-w-sm text-sm text-muted">
-          Once your products are in the global catalog, list them here with a price and inventory to
-          start selling.
+          Add your first item — name it, price it, set inventory, and upload a photo — and it goes
+          live on your menu.
         </p>
       </div>
+      <Button size="sm" onClick={onAdd} data-testid="menu-empty-add-item">
+        <Plus aria-hidden="true" className="h-4 w-4" />
+        Add item
+      </Button>
     </div>
   );
 }

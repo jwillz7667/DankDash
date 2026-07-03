@@ -53,6 +53,16 @@ export class VendorProductsController {
     return { products: await this.products.list(ctx) };
   }
 
+  @Get(':id')
+  @HttpCode(HttpStatus.OK)
+  @RateLimit({ name: 'vendor-products-get', tracker: 'user', limit: 120, windowMs: 60_000 })
+  get(
+    @CurrentDispensary() ctx: VendorContext,
+    @Param('id', ParseUUIDPipe) id: string,
+  ): Promise<ProductResponse> {
+    return this.products.get(ctx, id);
+  }
+
   @Post()
   @HttpCode(HttpStatus.CREATED)
   @RateLimit({ name: 'vendor-products-create', tracker: 'user', limit: 60, windowMs: 60_000 })

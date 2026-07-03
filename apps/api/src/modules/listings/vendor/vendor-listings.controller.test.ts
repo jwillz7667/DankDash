@@ -15,6 +15,7 @@ import { describe, expect, it } from 'vitest';
 import { VendorListingsController } from './vendor-listings.controller.js';
 import type {
   CreateListingRequest,
+  CreateMenuItemRequest,
   ListingListResponse,
   ListingResponse,
   ListingWithProductResponse,
@@ -71,6 +72,7 @@ const LISTING_WITH_PRODUCT: ListingWithProductResponse = {
 class FakeVendorListingsService {
   public listCalls: VendorContext[] = [];
   public createCalls: { ctx: VendorContext; body: CreateListingRequest }[] = [];
+  public createWithProductCalls: { ctx: VendorContext; body: CreateMenuItemRequest }[] = [];
   public patchCalls: { ctx: VendorContext; id: string; body: PatchListingRequest }[] = [];
   public deleteCalls: { ctx: VendorContext; id: string }[] = [];
   public syncCalls: VendorContext[] = [];
@@ -82,6 +84,17 @@ class FakeVendorListingsService {
   create = (ctx: VendorContext, body: CreateListingRequest): Promise<ListingResponse> => {
     this.createCalls.push({ ctx, body });
     return Promise.resolve({ ...LISTING, sku: body.sku, priceCents: body.priceCents });
+  };
+  createWithProduct = (
+    ctx: VendorContext,
+    body: CreateMenuItemRequest,
+  ): Promise<ListingWithProductResponse> => {
+    this.createWithProductCalls.push({ ctx, body });
+    return Promise.resolve({
+      ...LISTING_WITH_PRODUCT,
+      sku: body.listing.sku,
+      priceCents: body.listing.priceCents,
+    });
   };
   patch = (ctx: VendorContext, id: string, body: PatchListingRequest): Promise<ListingResponse> => {
     this.patchCalls.push({ ctx, id, body });
@@ -124,6 +137,30 @@ describe('VendorListingsController.create', () => {
     expect(svc.createCalls).toEqual([{ ctx: CTX, body }]);
     expect(res.sku).toBe('NS-NEW-1G');
     expect(res.priceCents).toBe(1500);
+  });
+});
+
+describe('VendorListingsController.createWithProduct', () => {
+  it('forwards (ctx, body) and returns the joined with-product row', async () => {
+    const svc = new FakeVendorListingsService();
+    const controller = new VendorListingsController(svc as unknown as VendorListingsService);
+
+    const body: CreateMenuItemRequest = {
+      product: {
+        categoryId: '01935f3d-0000-7000-8000-000000000040',
+        brand: 'North Star',
+        name: 'Blue Dream 1g',
+        productType: 'flower',
+        thcMgPerUnit: '250.000',
+      },
+      listing: { sku: 'NS-BD-1G', priceCents: 1800 },
+    };
+    const res = await controller.createWithProduct(CTX, body);
+
+    expect(svc.createWithProductCalls).toEqual([{ ctx: CTX, body }]);
+    expect(res.sku).toBe('NS-BD-1G');
+    expect(res.priceCents).toBe(1800);
+    expect(res.product.brand).toBe('North Star');
   });
 });
 
