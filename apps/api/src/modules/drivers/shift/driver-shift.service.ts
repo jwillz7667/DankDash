@@ -3,14 +3,21 @@
  *
  *   start()        — POST /v1/driver/shift/start. Opens a shift row,
  *                    promotes `drivers.current_status` from `offline` to
- *                    `online`. Refuses if a shift is already active, if
- *                    the driver has not completed background check, or
- *                    if insurance has lapsed. All three checks happen
+ *                    `online`. Refuses if the driver has not completed
+ *                    background check, or if insurance has lapsed. A
+ *                    residual shift/online state is handled by
+ *                    `healOrRejectResidualShift`: an ABANDONED shift (the
+ *                    driver force-quit while online and never punched out)
+ *                    is auto-closed and the start proceeds, while a
+ *                    genuinely live shift (recent location ping) or an
+ *                    in-flight delivery still fails with
+ *                    `DRIVER_SHIFT_ALREADY_ACTIVE`. All checks happen
  *                    inside the same tx that creates the shift, behind a
  *                    `SELECT … FOR UPDATE` on the drivers row, so a
  *                    second device hitting `shift/start` simultaneously
- *                    blocks on the row lock and fails the "already
- *                    active" check after the first wins.
+ *                    blocks on the row lock and — because the first start
+ *                    just refreshed the location — fails the staleness
+ *                    check after the first wins.
  *
  *   end()          — POST /v1/driver/shift/end. Closes the active shift
  *                    with an ending location and demotes the driver to
@@ -38,6 +45,7 @@
 import {
   DriverShiftsRepository,
   DriversRepository,
+  isDriverShiftStale,
   type Database,
   type Driver,
   type DriverShift,
@@ -100,26 +108,18 @@ export class DriverShiftService {
         });
       }
 
-      if (driver.currentStatus !== 'offline') {
-        throw new DriverError(
-          'DRIVER_SHIFT_ALREADY_ACTIVE',
-          'cannot start a shift while the driver is not offline',
-          { driverId: ctx.driverId, currentStatus: driver.currentStatus },
-        );
-      }
-
-      // Belt-and-suspenders: even if a status of `offline` slipped past
-      // the driver row, an open `driver_shifts` row must not coexist
-      // with a new one. The DB partial index prevents two concurrent
-      // open shifts; this check turns the resulting unique violation
-      // into a typed 409 instead of a generic Postgres error.
+      // Residual online/shift state blocks a clean start. This is either a
+      // non-`offline` status or a lingering open `driver_shifts` row (the DB
+      // partial index prevents two concurrent open shifts). Both are the
+      // "already active" surface — but an ABANDONED shift (driver force-quit
+      // the app while online / on_break / unavailable and never punched out)
+      // must not wedge them out of ever going online again. So instead of a
+      // flat 409, self-heal a stale residual shift here and start fresh in the
+      // same tx; only a genuinely live shift (recent ping) or an in-flight
+      // delivery still 409s.
       const active = await scoped.shifts.findActiveForDriver(ctx.driverId);
-      if (active !== null) {
-        throw new DriverError(
-          'DRIVER_SHIFT_ALREADY_ACTIVE',
-          'an open shift already exists for this driver',
-          { driverId: ctx.driverId, shiftId: active.id },
-        );
+      if (driver.currentStatus !== 'offline' || active !== null) {
+        await this.healOrRejectResidualShift(scoped, driver, active, body.startingLocation, now);
       }
 
       assertOnboardingComplete(driver, now);
@@ -135,6 +135,72 @@ export class DriverShiftService {
       await scoped.drivers.updateLocation(ctx.driverId, body.startingLocation, now);
       return projectDriverShift(shift);
     });
+  }
+
+  /**
+   * Resolve a driver who is not cleanly `offline` before a fresh shift start.
+   *
+   * Throws `DRIVER_SHIFT_ALREADY_ACTIVE` when the residual state is genuinely
+   * live and must not be disturbed:
+   *   - the driver is mid-delivery (`current_order_id` set, or an `en_route_*`
+   *     status) — auto-closing would orphan the order; or
+   *   - an open shift exists whose driver is still reporting location within
+   *     the staleness window (a real second-device / double-tap race).
+   *
+   * Otherwise the residual shift is abandoned — closes it (if a row exists)
+   * and drops the driver to `offline` so the caller's `start()` proceeds. All
+   * writes are on the already-locked driver row inside the caller's tx.
+   */
+  private async healOrRejectResidualShift(
+    scoped: DriverShiftScopedRepos,
+    driver: Driver,
+    active: DriverShift | null,
+    healEndLocation: StartShiftRequest['startingLocation'],
+    now: Date,
+  ): Promise<void> {
+    if (driver.currentOrderId !== null || STATUS_BLOCKS_SHIFT_END.includes(driver.currentStatus)) {
+      throw new DriverError(
+        'DRIVER_SHIFT_ALREADY_ACTIVE',
+        'cannot start a shift while assigned to an active delivery',
+        {
+          driverId: driver.id,
+          currentStatus: driver.currentStatus,
+          currentOrderId: driver.currentOrderId,
+        },
+      );
+    }
+
+    // No open shift row but a non-`offline` status is an inconsistent residual
+    // (e.g. stuck `unavailable`) — always heal-able. An open shift is heal-able
+    // only once it has gone stale.
+    const isStale =
+      active === null ||
+      isDriverShiftStale(
+        { startedAt: active.startedAt, currentLocationUpdatedAt: driver.currentLocationUpdatedAt },
+        now,
+      );
+    if (!isStale) {
+      throw new DriverError(
+        'DRIVER_SHIFT_ALREADY_ACTIVE',
+        'an open shift is already active for this driver',
+        // `active` is non-null here: `active === null` forces `isStale` true
+        // above, so a null shift never reaches this genuinely-live branch.
+        { driverId: driver.id, shiftId: active.id, currentStatus: driver.currentStatus },
+      );
+    }
+
+    if (active !== null) {
+      const closed = await scoped.shifts.end(active.id, healEndLocation, now);
+      if (closed === null) {
+        throw new DriverError('DRIVER_SHIFT_ALREADY_ACTIVE', 'stale shift disappeared mid-tx', {
+          driverId: driver.id,
+          shiftId: active.id,
+        });
+      }
+    }
+    if (driver.currentStatus !== 'offline') {
+      await scoped.drivers.setStatus(driver.id, 'offline');
+    }
   }
 
   async end(
