@@ -80,9 +80,7 @@ export class ProductsRepository extends BaseRepository {
           eq(products.categoryId, categoryId),
           eq(products.isActive, true),
           isNull(products.deletedAt),
-          // Vendor-authored products are reachable only via their owning
-          // dispensary's menu, never the global category browse.
-          isNull(products.createdByDispensaryId),
+          this.globalVisibilityFilter(),
         ),
       );
   }
@@ -99,8 +97,7 @@ export class ProductsRepository extends BaseRepository {
         and(
           eq(products.isActive, true),
           isNull(products.deletedAt),
-          // Global search never surfaces a tenant's private catalog.
-          isNull(products.createdByDispensaryId),
+          this.globalVisibilityFilter(),
           sql`${products.searchVector} @@ websearch_to_tsquery('english', ${query})`,
         ),
       )
@@ -203,6 +200,46 @@ export class ProductsRepository extends BaseRepository {
     };
   }
 
+  /**
+   * Dispensary-agnostic (global) catalog visibility. A product surfaces in the
+   * consumer-facing global browse/search when it is either:
+   *   - a shared admin-catalog product (`created_by_dispensary_id IS NULL`), or
+   *   - a vendor-owned product that is actually buyable: at least one active,
+   *     in-stock listing at an active, non-deleted dispensary.
+   *
+   * Copy-on-write forking (migration 0015 + `forkSharedProductForDispensary`)
+   * turns the products shoppers actually buy into vendor-owned rows, so those
+   * must be reachable from the dispensary-agnostic consumer search — but only
+   * while a live listing backs them, so an orphaned fork (no listing, e.g. a
+   * lost concurrent-fork copy) never pollutes search. Shared products stay
+   * unconditionally visible: they are the canonical catalog, and the
+   * product→listing resolution endpoint already handles "no store carries it
+   * right now" with an empty page rather than a 404 — so gating shared products
+   * on stock would needlessly empty the consumer search at low-inventory times.
+   *
+   * Index-friendly: the correlated EXISTS hits `dispensary_listings_product_idx`
+   * (product_id) and PK-joins `dispensaries`; the per-product listing fan-out is
+   * a handful of rows, so no new index is warranted.
+   */
+  private globalVisibilityFilter(): SQL {
+    const buyableListingExists = exists(
+      this.db
+        .select({ one: sql`1` })
+        .from(dispensaryListings)
+        .innerJoin(dispensaries, eq(dispensaries.id, dispensaryListings.dispensaryId))
+        .where(
+          and(
+            eq(dispensaryListings.productId, products.id),
+            eq(dispensaryListings.isActive, true),
+            sql`${dispensaryListings.quantityAvailable} > 0`,
+            eq(dispensaries.status, 'active'),
+            isNull(dispensaries.deletedAt),
+          ),
+        ),
+    );
+    return sql`(${products.createdByDispensaryId} IS NULL OR ${buyableListingExists})`;
+  }
+
   private buildSearchFilters(input: {
     readonly query?: string | undefined;
     readonly categoryId?: string | undefined;
@@ -210,15 +247,16 @@ export class ProductsRepository extends BaseRepository {
     readonly dispensaryId?: string | undefined;
   }): readonly SQL[] {
     const filters: SQL[] = [eq(products.isActive, true), isNull(products.deletedAt)];
-    // Ownership scope: the unfiltered/global browse only sees the admin catalog
-    // (created_by_dispensary_id IS NULL); a dispensary-scoped browse also sees
-    // that store's OWN authored products, never another tenant's.
+    // Ownership scope. A dispensary-scoped browse sees the admin catalog plus
+    // that store's OWN authored products, never another tenant's. The
+    // unfiltered/global browse sees the admin catalog plus every vendor-owned
+    // product that is actually buyable somewhere (see globalVisibilityFilter).
     if (input.dispensaryId !== undefined) {
       filters.push(
         sql`(${products.createdByDispensaryId} IS NULL OR ${products.createdByDispensaryId} = ${input.dispensaryId})`,
       );
     } else {
-      filters.push(isNull(products.createdByDispensaryId));
+      filters.push(this.globalVisibilityFilter());
     }
     if (input.query !== undefined) {
       filters.push(
@@ -292,9 +330,7 @@ export class ProductsRepository extends BaseRepository {
     return this.db
       .select()
       .from(products)
-      .where(
-        and(eq(products.createdByDispensaryId, dispensaryId), isNull(products.deletedAt)),
-      )
+      .where(and(eq(products.createdByDispensaryId, dispensaryId), isNull(products.deletedAt)))
       .orderBy(desc(products.updatedAt), desc(products.createdAt));
   }
 
@@ -347,6 +383,131 @@ export class ProductsRepository extends BaseRepository {
       )
       .returning({ id: products.id });
     return rows.length > 0;
+  }
+
+  /**
+   * A SHARED (admin-catalog) product this dispensary carries at least one
+   * listing for. The vendor Menu editor issues this to hydrate the product form
+   * for a shared catalog item so the operator can edit it — the edit forks a
+   * private copy. Returns null when the product is missing, tombstoned,
+   * inactive, vendor-owned, or not listed by this dispensary, so the vendor
+   * surface maps that to a 404 exactly like an unowned product (a probe cannot
+   * distinguish the cases).
+   */
+  async findSharedListedByDispensary(id: string, dispensaryId: string): Promise<Product | null> {
+    const [row] = await this.db
+      .select()
+      .from(products)
+      .where(
+        and(
+          eq(products.id, id),
+          isNull(products.createdByDispensaryId),
+          eq(products.isActive, true),
+          isNull(products.deletedAt),
+          exists(
+            this.db
+              .select({ one: sql`1` })
+              .from(dispensaryListings)
+              .where(
+                and(
+                  eq(dispensaryListings.productId, products.id),
+                  eq(dispensaryListings.dispensaryId, dispensaryId),
+                ),
+              ),
+          ),
+        ),
+      )
+      .limit(1);
+    return row ?? null;
+  }
+
+  /**
+   * Copy-on-write fork of a shared catalog product into a vendor-owned copy.
+   *
+   * A vendor editing the product-level fields of a SHARED product it merely
+   * lists cannot mutate the shared row — other dispensaries list the same
+   * product. Instead, in ONE transaction we:
+   *   1. lock this dispensary's listings for the source product (`FOR UPDATE`),
+   *      which yields the exact rows to repoint AND serializes concurrent forks
+   *      of the same (source, dispensary): a second in-flight fork re-evaluates
+   *      the predicate after the winner commits, finds its listings repointed,
+   *      matches zero rows, and returns null — no split, no duplicate copy;
+   *   2. copy every product column with the caller's patch overlaid, under a
+   *      fresh UUIDv7 owned by the caller. `search_vector` is intentionally not
+   *      carried — the products trigger recomputes it on insert;
+   *   3. repoint ONLY the caller's listings onto the copy; other dispensaries'
+   *      listings stay on the shared original.
+   *
+   * Returns null when the caller has no listing for the source (never listed, or
+   * a concurrent fork already repointed them). Lab results (COAs) are NOT
+   * copied: they are admin-authored, batch-specific certificates tied to the
+   * original SKU, and the vendor product surface never authors them.
+   */
+  async forkSharedProductForDispensary(input: {
+    readonly sourceProductId: string;
+    readonly dispensaryId: string;
+    readonly patch: Partial<Omit<NewProduct, 'id' | 'createdAt' | 'createdByDispensaryId'>>;
+  }): Promise<{ readonly product: Product; readonly repointedListingCount: number } | null> {
+    return this.db.transaction(async (tx) => {
+      const lockedListings = await tx
+        .select({ id: dispensaryListings.id })
+        .from(dispensaryListings)
+        .where(
+          and(
+            eq(dispensaryListings.dispensaryId, input.dispensaryId),
+            eq(dispensaryListings.productId, input.sourceProductId),
+          ),
+        )
+        .for('update');
+      if (lockedListings.length === 0) return null;
+
+      const [source] = await tx
+        .select()
+        .from(products)
+        .where(eq(products.id, input.sourceProductId))
+        .limit(1);
+      // The source must still be a live shared product. A vendor-owned or
+      // tombstoned source is not forkable — the owner path or a 404 applies.
+      if (source === undefined) return null;
+      if (source.createdByDispensaryId !== null || source.deletedAt !== null || !source.isActive) {
+        return null;
+      }
+
+      // Copy every authored column explicitly, then overlay the patch. Managed
+      // columns (id, timestamps, deletedAt, searchVector, owner) are set fresh
+      // or left to defaults/triggers — never carried from the source.
+      const copyValues = {
+        categoryId: source.categoryId,
+        brand: source.brand,
+        name: source.name,
+        description: source.description,
+        productType: source.productType,
+        strainType: source.strainType,
+        thcMgPerUnit: source.thcMgPerUnit,
+        cbdMgPerUnit: source.cbdMgPerUnit,
+        weightGramsPerUnit: source.weightGramsPerUnit,
+        servingCount: source.servingCount,
+        thcMgPerServing: source.thcMgPerServing,
+        imageKeys: source.imageKeys,
+        effectsTags: source.effectsTags,
+        flavorTags: source.flavorTags,
+        isActive: source.isActive,
+        ...input.patch,
+        id: newId(),
+        createdByDispensaryId: input.dispensaryId,
+      } satisfies NewProduct;
+
+      const [copy] = await tx.insert(products).values(copyValues).returning();
+      if (copy === undefined) throw new RepositoryError('products fork insert returned no row');
+
+      const listingIds = lockedListings.map((l) => l.id);
+      await tx
+        .update(dispensaryListings)
+        .set({ productId: copy.id, updatedAt: new Date() })
+        .where(inArray(dispensaryListings.id, listingIds));
+
+      return { product: copy, repointedListingCount: listingIds.length };
+    });
   }
 }
 
