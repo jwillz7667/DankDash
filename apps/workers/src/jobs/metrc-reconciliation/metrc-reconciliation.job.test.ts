@@ -67,6 +67,7 @@ function makeOrder(id: string, dispensaryId: string, overrides: Partial<Order> =
     totalCents: 12_325,
     complianceCheckPayload: {},
     deliveryAddressSnapshot: {},
+    scheduledFor: null,
     placedAt: new Date('2026-05-18T00:00:00.000Z'),
     paymentFailedAt: null,
     acceptedAt: new Date('2026-05-18T00:05:00.000Z'),
