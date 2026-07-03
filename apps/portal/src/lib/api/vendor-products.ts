@@ -44,6 +44,14 @@ export interface VendorProduct {
   readonly flavorTags: readonly string[];
   readonly createdAt: string;
   readonly updatedAt: string;
+  /**
+   * True when this is a SHARED admin-catalog product the store merely lists
+   * (returned by GET). The Menu editor still presents it as editable; the first
+   * save forks a private, store-owned copy (see the copy-on-write fork). A
+   * product the store owns — including one PATCH just returned after forking —
+   * is `false`.
+   */
+  readonly shared: boolean;
 }
 
 /** Create body — mirrors CreateProductRequest. dispensary ownership is header-derived. */
