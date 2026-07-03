@@ -78,6 +78,11 @@ public enum DriverDispatchEvent: Sendable, Equatable {
   case offerNew(offerId: UUID)
   case offerExpired(offerId: UUID)
   case deliveryClaimed(orderId: UUID)
+  /// The server closed this driver's shift for them (currently only the
+  /// workers' inactivity auto-expiry). The reducer tears the shift down to
+  /// offline and surfaces a banner — a still-open app reconciles without
+  /// waiting for the next `GET /v1/driver/me`.
+  case shiftEnded(shiftId: UUID)
 }
 
 /// A status change observed on the `/driver` socket. The reducer maps
@@ -415,6 +420,10 @@ actor DriverRealtimeConnection {
     socket.on("delivery:claimed") { [weak self] data, _ in
       self?.handleDeliveryClaimed(data: data)
     }
+    // Shift lifecycle — the server auto-ended this driver's shift (inactivity).
+    socket.on("driver:shift_ended") { [weak self] data, _ in
+      self?.handleShiftEnded(data: data)
+    }
   }
 
   private nonisolated func handleStatusChanged(data: [Any]) {
@@ -446,6 +455,12 @@ actor DriverRealtimeConnection {
     guard let dict = data.first as? [String: Any],
           let orderId = Self.uuidField(dict, "orderId") else { return }
     Task { [weak self] in await self?.broadcastDispatch(.deliveryClaimed(orderId: orderId)) }
+  }
+
+  private nonisolated func handleShiftEnded(data: [Any]) {
+    guard let dict = data.first as? [String: Any],
+          let shiftId = Self.uuidField(dict, "shiftId") else { return }
+    Task { [weak self] in await self?.broadcastDispatch(.shiftEnded(shiftId: shiftId)) }
   }
 
   /// Pull a UUID out of a socket payload field, tolerating a malformed or

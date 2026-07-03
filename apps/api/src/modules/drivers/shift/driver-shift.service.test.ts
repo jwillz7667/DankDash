@@ -5,12 +5,15 @@
  *   start()
  *     1. Reads the drivers row under FOR UPDATE inside one tx, then
  *        promotes the row from `offline` → `online` and inserts a shift.
- *     2. Refuses to start a shift if the row is not in `offline` (i.e.
- *        a stale guard-snapshot cannot smuggle a double-start past the
- *        re-read).
- *     3. Refuses if a `driver_shifts` row with `ended_at IS NULL`
- *        already exists for the driver, even if the drivers row says
- *        `offline` (belt-and-suspenders against partial-update bugs).
+ *     2. Self-heals an ABANDONED residual shift: a driver stuck
+ *        non-`offline` (or carrying a stale open shift) because the app
+ *        was force-quit while online is auto-closed and started fresh, so
+ *        they can never be wedged out of going online.
+ *     3. Still refuses (`DRIVER_SHIFT_ALREADY_ACTIVE`) for a genuinely
+ *        LIVE residual: a fresh open shift (recent location ping) or a
+ *        driver mid-delivery (`en_route_*` / `current_order_id` set) —
+ *        auto-closing those would strand a real second device or orphan
+ *        an in-flight order.
  *     4. Refuses to start if onboarding is incomplete: no background
  *        check, or insurance lapsed. The insurance comparison treats
  *        "expires today" as still valid (policy in force through EOD).
@@ -47,6 +50,9 @@ import type {
 } from '@dankdash/db';
 
 const NOW = new Date('2026-05-18T19:00:00.000Z');
+// 90 minutes before NOW — comfortably past the 45-minute inactivity window, so
+// a shift started this long ago with no fresher ping counts as abandoned.
+const STALE_STARTED_AT = new Date(NOW.getTime() - 90 * 60 * 1000);
 const TODAY_ISO = '2026-05-18';
 const YESTERDAY_ISO = '2026-05-17';
 const TOMORROW_ISO = '2026-05-19';
@@ -243,11 +249,17 @@ describe('DriverShiftService.start', () => {
     expect(rig.drivers.row?.currentLocation).toEqual(START_LOC);
   });
 
-  it.each(['online', 'on_break', 'unavailable', 'en_route_pickup', 'en_route_dropoff'] as const)(
-    'refuses to start when the driver is %s (must be offline)',
+  it.each(['en_route_pickup', 'en_route_dropoff'] as const)(
+    'refuses to start while the driver is mid-delivery (%s) — never auto-healed',
     async (status) => {
       const rig = makeRig();
-      rig.drivers.row = makeDriver({ currentStatus: status });
+      // A stale open shift is present, but the delivery status must win: an
+      // in-flight order can never be auto-ended by a re-online attempt.
+      rig.drivers.row = makeDriver({
+        currentStatus: status,
+        currentOrderId: '01935f3d-0000-7000-8000-0000000000ee',
+      });
+      rig.shifts.active = makeShift({ startedAt: STALE_STARTED_AT });
 
       const err = await rig.service
         .start(makeContext(status), { startingLocation: START_LOC }, NOW)
@@ -255,14 +267,31 @@ describe('DriverShiftService.start', () => {
       expect(err).toBeInstanceOf(DriverError);
       expect((err as DriverError).code).toBe('DRIVER_SHIFT_ALREADY_ACTIVE');
       expect(rig.shifts.startCalls).toEqual([]);
+      expect(rig.shifts.endCalls).toEqual([]);
       expect(rig.drivers.statusCalls).toEqual([]);
     },
   );
 
-  it('refuses when an open shift already exists even if driver row says offline', async () => {
+  it('refuses a genuinely live open shift (recent location ping) even if status slipped', async () => {
+    // Fresh open shift + a location ping inside the staleness window = a real
+    // second-device/double-tap race, not an abandoned shift. Must 409.
+    const rig = makeRig();
+    rig.drivers.row = makeDriver({ currentStatus: 'online', currentLocationUpdatedAt: NOW });
+    rig.shifts.active = makeShift({ startedAt: STALE_STARTED_AT });
+
+    const err = await rig.service
+      .start(makeContext('online'), { startingLocation: START_LOC }, NOW)
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(DriverError);
+    expect((err as DriverError).code).toBe('DRIVER_SHIFT_ALREADY_ACTIVE');
+    expect(rig.shifts.startCalls).toEqual([]);
+    expect(rig.shifts.endCalls).toEqual([]);
+  });
+
+  it('refuses a fresh open shift even when the driver row says offline', async () => {
     const rig = makeRig();
     rig.drivers.row = makeDriver({ currentStatus: 'offline' });
-    rig.shifts.active = makeShift();
+    rig.shifts.active = makeShift({ startedAt: NOW });
 
     const err = await rig.service
       .start(makeContext(), { startingLocation: START_LOC }, NOW)
@@ -270,6 +299,59 @@ describe('DriverShiftService.start', () => {
     expect(err).toBeInstanceOf(DriverError);
     expect((err as DriverError).code).toBe('DRIVER_SHIFT_ALREADY_ACTIVE');
     expect(rig.shifts.startCalls).toEqual([]);
+    expect(rig.shifts.endCalls).toEqual([]);
+  });
+
+  it.each(['online', 'on_break', 'unavailable'] as const)(
+    'self-heals an abandoned stale shift from %s: closes it and starts fresh',
+    async (status) => {
+      // The wedge: driver force-quit the app while %s with an open shift that
+      // then went stale (no ping past the window). Re-online must recover.
+      const rig = makeRig();
+      rig.drivers.row = makeDriver({ currentStatus: status, currentLocationUpdatedAt: null });
+      rig.shifts.active = makeShift({ startedAt: STALE_STARTED_AT });
+
+      const res = await rig.service.start(
+        makeContext(status),
+        { startingLocation: START_LOC },
+        NOW,
+      );
+
+      // Stale shift closed with the incoming start ping, then a new one opened.
+      expect(rig.shifts.endCalls).toEqual([{ id: SHIFT_ID, location: START_LOC, at: NOW }]);
+      expect(rig.shifts.startCalls).toEqual([
+        { driverId: DRIVER_ID, location: START_LOC, at: NOW },
+      ]);
+      // offline (heal) then online (fresh start).
+      expect(rig.drivers.statusCalls).toEqual([
+        { id: DRIVER_ID, status: 'offline' },
+        { id: DRIVER_ID, status: 'online' },
+      ]);
+      expect(res.driverId).toBe(DRIVER_ID);
+      expect(res.endedAt).toBeNull();
+    },
+  );
+
+  it('self-heals a driver stuck non-offline with no open shift row', async () => {
+    // Inconsistent residual (e.g. stuck `unavailable`) with no shift to close:
+    // reset to offline and start fresh, no `end` call.
+    const rig = makeRig();
+    rig.drivers.row = makeDriver({ currentStatus: 'unavailable' });
+    rig.shifts.active = null;
+
+    const res = await rig.service.start(
+      makeContext('unavailable'),
+      { startingLocation: START_LOC },
+      NOW,
+    );
+
+    expect(rig.shifts.endCalls).toEqual([]);
+    expect(rig.shifts.startCalls).toEqual([{ driverId: DRIVER_ID, location: START_LOC, at: NOW }]);
+    expect(rig.drivers.statusCalls).toEqual([
+      { id: DRIVER_ID, status: 'offline' },
+      { id: DRIVER_ID, status: 'online' },
+    ]);
+    expect(res.driverId).toBe(DRIVER_ID);
   });
 
   it('refuses if background check has not been recorded', async () => {

@@ -109,12 +109,31 @@ export const customerEtaUpdatedPayloadSchema = z.object({
 });
 export type CustomerEtaUpdatedPayload = z.infer<typeof customerEtaUpdatedPayloadSchema>;
 
+/**
+ * A driver's shift was closed out for them by the server — currently only
+ * the workers' stale-shift expiry cron (a driver who went online then
+ * stopped reporting location for longer than the inactivity threshold, the
+ * DoorDash "auto end dash" model). Fanned to the driver's room so an app
+ * that is still open flips its shift UI back to offline and shows the
+ * "taken offline due to inactivity" banner without waiting for the next
+ * `GET /v1/driver/me`. A closed app needs no event — it reads the
+ * authoritative `offline` status on next launch.
+ */
+export const driverShiftEndedPayloadSchema = z.object({
+  driverId: uuid,
+  shiftId: uuid,
+  reason: z.literal('inactivity_timeout'),
+  endedAt: isoTimestamp,
+});
+export type DriverShiftEndedPayload = z.infer<typeof driverShiftEndedPayloadSchema>;
+
 export const REALTIME_EVENT_TYPES = [
   'order:created',
   'order:status_changed',
   'driver:location',
   'offer:new',
   'offer:expired',
+  'driver:shift_ended',
   'customer:eta_updated',
 ] as const;
 export type RealtimeEventType = (typeof REALTIME_EVENT_TYPES)[number];
@@ -130,6 +149,7 @@ export const realtimeEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('driver:location'), payload: driverLocationPayloadSchema }),
   z.object({ type: z.literal('offer:new'), payload: offerNewPayloadSchema }),
   z.object({ type: z.literal('offer:expired'), payload: offerExpiredPayloadSchema }),
+  z.object({ type: z.literal('driver:shift_ended'), payload: driverShiftEndedPayloadSchema }),
   z.object({
     type: z.literal('customer:eta_updated'),
     payload: customerEtaUpdatedPayloadSchema,

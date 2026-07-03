@@ -1,5 +1,6 @@
 import { RepositoryError } from '@dankdash/types';
-import { and, asc, desc, eq, gt, isNull, lt, lte, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, isNull, lt, lte, notInArray, or, sql } from 'drizzle-orm';
+import { STALE_SHIFT_INACTIVITY_MS, isDriverShiftStale } from '../domain/driver-shift-staleness.js';
 import { type GeoPoint } from '../schema/custom-types.js';
 import {
   dispatchOffers,
@@ -74,6 +75,33 @@ export interface ExpiredOffer {
   readonly orderId: string;
   readonly driverId: string;
 }
+
+/**
+ * Identifying fields for one open shift the auto-expiry cron found stale —
+ * enough to drive the per-shift atomic close + the `driver:shift_ended`
+ * realtime fan-out (`driverId` is `drivers.id`, matching the socket room key).
+ */
+export interface StaleOpenShift {
+  readonly shiftId: string;
+  readonly driverId: string;
+}
+
+/**
+ * Result of a successful atomic stale-shift close. `null` is returned instead
+ * when the shift self-healed under the lock (driver came back, took a
+ * delivery, or another worker/API path already closed it).
+ */
+export interface ExpiredStaleShift {
+  readonly shiftId: string;
+  readonly driverId: string;
+}
+
+/**
+ * Driver statuses that mean an active delivery is in flight — a shift in one
+ * of these is NEVER auto-ended (it would orphan the order). Mirrors the API's
+ * `STATUS_BLOCKS_SHIFT_END`.
+ */
+const ACTIVE_DELIVERY_STATUSES: readonly DriverStatus[] = ['en_route_pickup', 'en_route_dropoff'];
 
 interface DriverRow extends Omit<Driver, 'currentLocation'> {
   readonly currentLocation: string | null;
@@ -488,6 +516,112 @@ export class DriverShiftsRepository extends BaseRepository {
         totalEarningsCents: sql`${driverShifts.totalEarningsCents} + ${earningsCents}`,
       })
       .where(eq(driverShifts.id, id));
+  }
+
+  /**
+   * Open shifts whose driver has gone quiet past the inactivity threshold and
+   * is NOT mid-delivery — the candidate set for the auto-expiry cron. The
+   * staleness clock is `COALESCE(current_location_updated_at, started_at)`
+   * (see {@link isDriverShiftStale}); a shift is excluded the moment the
+   * driver is on an active delivery (`current_order_id` set, or an
+   * `en_route_*` status) so a delivering driver is never auto-ended.
+   *
+   * Read-only and lock-free — the returned rows are candidates only; the
+   * per-shift close in {@link expireStaleShift} re-checks under a row lock so
+   * a driver who pings between this scan and the close is not ended.
+   */
+  async findStaleOpenShifts(
+    now: Date,
+    thresholdMs: number = STALE_SHIFT_INACTIVITY_MS,
+    limit = 500,
+  ): Promise<readonly StaleOpenShift[]> {
+    // Pass the threshold as an explicitly-cast timestamptz literal: the left
+    // side is a raw COALESCE expression (not a typed column), so drizzle can't
+    // infer the bind type and postgres.js would choke on a bare Date param.
+    const thresholdIso = new Date(now.getTime() - thresholdMs).toISOString();
+    const rows = await this.db
+      .select({ shiftId: driverShifts.id, driverId: driverShifts.driverId })
+      .from(driverShifts)
+      .innerJoin(drivers, eq(drivers.id, driverShifts.driverId))
+      .where(
+        and(
+          isNull(driverShifts.endedAt),
+          isNull(drivers.currentOrderId),
+          notInArray(drivers.currentStatus, [...ACTIVE_DELIVERY_STATUSES]),
+          sql`COALESCE(${drivers.currentLocationUpdatedAt}, ${driverShifts.startedAt}) < ${thresholdIso}::timestamptz`,
+        ),
+      )
+      .orderBy(asc(driverShifts.startedAt))
+      .limit(limit);
+    return rows;
+  }
+
+  /**
+   * Atomically close one stale shift and drop its driver back to `offline`,
+   * re-validating staleness + delivery-freedom under a `FOR UPDATE` lock so
+   * the close is safe against a racing location ping, delivery claim, or a
+   * concurrent API `shift/start` self-heal. Returns `null` (a benign no-op)
+   * whenever the shift healed itself in the interval since {@link
+   * findStaleOpenShifts} listed it.
+   *
+   * `ending_location` is deliberately left null: an abandoned shift has no
+   * fresh ending fix to record, and the last known position is already on the
+   * `drivers` row + location history.
+   */
+  async expireStaleShift(
+    shiftId: string,
+    now: Date,
+    thresholdMs: number = STALE_SHIFT_INACTIVITY_MS,
+  ): Promise<ExpiredStaleShift | null> {
+    return this.db.transaction(async (tx) => {
+      const [locked] = await tx
+        .select({
+          driverId: driverShifts.driverId,
+          startedAt: driverShifts.startedAt,
+          currentStatus: drivers.currentStatus,
+          currentOrderId: drivers.currentOrderId,
+          currentLocationUpdatedAt: drivers.currentLocationUpdatedAt,
+        })
+        .from(driverShifts)
+        .innerJoin(drivers, eq(drivers.id, driverShifts.driverId))
+        .where(and(eq(driverShifts.id, shiftId), isNull(driverShifts.endedAt)))
+        .for('update')
+        .limit(1);
+
+      // Shift already closed (API self-heal, or a prior tick) — nothing to do.
+      if (locked === undefined) return null;
+
+      // Driver picked up a delivery between the scan and this lock — never
+      // auto-end a delivering driver.
+      if (
+        locked.currentOrderId !== null ||
+        ACTIVE_DELIVERY_STATUSES.includes(locked.currentStatus)
+      ) {
+        return null;
+      }
+
+      // Driver pinged in the interval and is no longer stale.
+      if (
+        !isDriverShiftStale(
+          {
+            startedAt: locked.startedAt,
+            currentLocationUpdatedAt: locked.currentLocationUpdatedAt,
+          },
+          now,
+          thresholdMs,
+        )
+      ) {
+        return null;
+      }
+
+      await tx.update(driverShifts).set({ endedAt: now }).where(eq(driverShifts.id, shiftId));
+      await tx
+        .update(drivers)
+        .set({ currentStatus: 'offline', lastStatusChangeAt: now, updatedAt: now })
+        .where(eq(drivers.id, locked.driverId));
+
+      return { shiftId, driverId: locked.driverId };
+    });
   }
 }
 

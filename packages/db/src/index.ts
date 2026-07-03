@@ -33,6 +33,12 @@ export {
   type PayoutTerminalResolution,
   type PayoutTerminalStatus,
 } from './domain/payout-settlement.js';
+export {
+  STALE_SHIFT_INACTIVITY_MS,
+  isDriverShiftStale,
+  shiftLastActivityAt,
+  type ShiftActivitySnapshot,
+} from './domain/driver-shift-staleness.js';
 export { seed, stableUuid, type SeedOptions, type SeedSummary } from './seed.js';
 export {
   createEncryptionService,

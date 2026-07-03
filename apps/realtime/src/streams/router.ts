@@ -55,6 +55,7 @@ const eventName: Record<RealtimeEventType, string> = {
   'driver:location': 'driver:location',
   'offer:new': 'offer:new',
   'offer:expired': 'offer:expired',
+  'driver:shift_ended': 'driver:shift_ended',
   'customer:eta_updated': 'customer:eta_updated',
 };
 
@@ -139,6 +140,19 @@ export function routeEnvelope(envelope: RealtimeEnvelope): readonly RoutedBroadc
     case 'offer:new':
     case 'offer:expired': {
       const p = event.payload;
+      return [
+        {
+          namespace: '/driver',
+          room: driverRoom(p.driverId),
+          eventName: eventName[event.type],
+          payload: { ...p, envelopeId: envelope.id },
+        },
+      ];
+    }
+    case 'driver:shift_ended': {
+      const p = event.payload;
+      // Only the affected driver's own room — a shift auto-end is a
+      // per-driver lifecycle signal, never a broadcast.
       return [
         {
           namespace: '/driver',

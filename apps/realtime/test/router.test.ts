@@ -255,6 +255,29 @@ describe('routeEnvelope', () => {
     expect(out[0]?.eventName).toBe('offer:expired');
   });
 
+  it('routes driver:shift_ended to the affected driver room only', () => {
+    const out = routeEnvelope(
+      envelope({
+        type: 'driver:shift_ended',
+        payload: {
+          driverId: DRIVER_ID,
+          shiftId: '01900000-0000-7000-8000-000000000010',
+          reason: 'inactivity_timeout',
+          endedAt: '2026-05-19T12:45:00.000Z',
+        },
+      }),
+    );
+    expect(out).toHaveLength(1);
+    expect(out[0]?.namespace).toBe('/driver');
+    expect(out[0]?.room).toBe(`driver:${DRIVER_ID}`);
+    expect(out[0]?.eventName).toBe('driver:shift_ended');
+    expect(out[0]?.payload).toMatchObject({
+      driverId: DRIVER_ID,
+      reason: 'inactivity_timeout',
+      envelopeId: ENV_ID,
+    });
+  });
+
   it('routes customer:eta_updated only to the assigned customer room', () => {
     const out = routeEnvelope(
       envelope({

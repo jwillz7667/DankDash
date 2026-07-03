@@ -34,6 +34,7 @@ import {
   DispatchOffersRepository,
   DispensariesRepository,
   DriverLocationHistoryRepository,
+  DriverShiftsRepository,
   DriversRepository,
   LedgerEntriesRepository,
   MetrcTransactionsRepository,
@@ -61,6 +62,7 @@ import { createCronMetrics } from './instrumentation/cron-spans.js';
 import { createMetricsServer } from './instrumentation/metrics-server.js';
 import { scheduleDispatchJob, scheduleOfferExpiryJob } from './jobs/dispatch/index.js';
 import { scheduleScheduledReleaseJob } from './jobs/scheduled-release/index.js';
+import { scheduleStaleShiftExpiryJob } from './jobs/stale-shift-expiry/index.js';
 import {
   createEtaObserver,
   createGeofenceObserver,
@@ -106,6 +108,7 @@ async function main(): Promise<void> {
   const webhookEvents = new WebhookEventsProcessedRepository(pool.db);
   const orders = new OrdersRepository(pool.db);
   const drivers = new DriversRepository(pool.db);
+  const driverShifts = new DriverShiftsRepository(pool.db);
   const dispatchOffers = new DispatchOffersRepository(pool.db);
   const driverLocationHistory = new DriverLocationHistoryRepository(pool.db);
   const partitions = new PartitionsRepository(pool.db);
@@ -211,6 +214,18 @@ async function main(): Promise<void> {
   // `ready_for_pickup` into `awaiting_driver` once their window is near, so
   // the dispatch tick can begin sourcing a driver. See scheduled-release.job.ts.
   const scheduledReleaseTask = scheduleScheduledReleaseJob({ orders, logger });
+
+  // Auto-ends abandoned driver shifts (force-quit app / lost connectivity):
+  // closes open shifts whose driver stopped reporting location past the
+  // inactivity threshold and is not mid-delivery, then fans a
+  // `driver:shift_ended` event. Complements the API's self-healing
+  // `shift/start`. See stale-shift-expiry.job.ts.
+  const staleShiftExpiryTask = scheduleStaleShiftExpiryJob({
+    driverShifts,
+    logger,
+    publish: publishRealtime,
+    idGen: uuidv7,
+  });
 
   // Archive bucket shares the same R2 account as the rest of the storage
   // layer. We construct a dedicated client here rather than reuse one
@@ -346,6 +361,7 @@ async function main(): Promise<void> {
     dispatchTask.stop();
     offerExpiryTask.stop();
     scheduledReleaseTask.stop();
+    staleShiftExpiryTask.stop();
     partitionTask.stop();
     monthlyPartitionRolloverTask.stop();
     metrcReportingTask?.stop();

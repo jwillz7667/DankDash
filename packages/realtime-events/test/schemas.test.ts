@@ -148,6 +148,39 @@ describe('realtime envelope schema', () => {
     expect(() => realtimeEnvelopeSchema.parse(bad)).toThrow();
   });
 
+  it('accepts a well-formed driver:shift_ended envelope', () => {
+    const env: RealtimeEnvelope = {
+      ...SAMPLE_ENVELOPE,
+      event: {
+        type: 'driver:shift_ended',
+        payload: {
+          driverId: '01900000-0000-7000-8000-00000000000e',
+          shiftId: '01900000-0000-7000-8000-00000000000f',
+          reason: 'inactivity_timeout',
+          endedAt: '2026-05-19T12:45:00.000Z',
+        },
+      },
+    };
+    const parsed = realtimeEnvelopeSchema.parse(env);
+    expect(parsed.event.type).toBe('driver:shift_ended');
+  });
+
+  it('rejects a driver:shift_ended payload with an unknown reason', () => {
+    const bad = {
+      ...SAMPLE_ENVELOPE,
+      event: {
+        type: 'driver:shift_ended' as const,
+        payload: {
+          driverId: '01900000-0000-7000-8000-00000000000e',
+          shiftId: '01900000-0000-7000-8000-00000000000f',
+          reason: 'driver_request',
+          endedAt: '2026-05-19T12:45:00.000Z',
+        },
+      },
+    };
+    expect(() => realtimeEnvelopeSchema.parse(bad)).toThrow();
+  });
+
   it('rejects a customer:eta_updated payload with an unknown source', () => {
     const bad = {
       ...SAMPLE_ENVELOPE,
