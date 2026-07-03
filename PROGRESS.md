@@ -14,6 +14,34 @@ A one-paragraph entry per completed phase. Newest first. Source of truth for
 
 ---
 
+## Scheduled orders — "schedule for later" (future-dated delivery)
+
+_Status: shipped. Branch: `feat/scheduled-orders` (off `main`). See ADR 0011._
+
+DoorDash-style scheduled delivery across all four surfaces. A new nullable
+`orders.scheduled_for` (migration 0022, `NULL` = ASAP) carries an optional
+future delivery target set at checkout. No new order state and no state-machine
+fork — a scheduled order is a normal `placed` order; only the automatic
+`ready_for_pickup → awaiting_driver` hop is gated on time. What landed:
+
+- **Compliance at the scheduled instant** — `EvaluationContext.scheduledFor`
+  routes the sale-time rules (hours, license) to `scheduledFor ?? now` while
+  age/KYC/geofence/limits stay pinned to `now`; the MN sale window is enforced
+  at the delivery time, not checkout. `COMPLIANCE_EVALUATION_VERSION` bumped.
+  DST-transition tests added.
+- **Checkout** — optional `scheduledFor` (validated 1h–7d ahead via a typed
+  error, then re-run through compliance) snapshotted onto the order.
+- **Deferred dispatch** — shared `SCHEDULED_DISPATCH_LEAD_MINUTES` (20) in
+  `@dankdash/orders`; the auto-dispatch listener parks not-yet-due scheduled
+  orders, and a new 30s `scheduled-release` worker fires `DISPATCH_QUEUE` once
+  they come due (backed by a partial index).
+- **Surfaces** — vendor portal "Scheduled" badge + ASAP-first ordering;
+  `checkout-web` ASAP-default slot picker; iOS order-detail scheduled-time
+  display; `order.accepted` notification confirms the window.
+
+Deferred: per-dispensary prep times (flat 20-min lead for now); scheduled-time
+display on the checkout-web confirmation page and the iOS Orders list row.
+
 ## Integration & Wiring Audit — green-light restoration, JWT key-type fix, checkout-web
 
 _Status: shipped. Branch: `claude/multi-app-architecture-audit-pd5oun` (off `main`)._
