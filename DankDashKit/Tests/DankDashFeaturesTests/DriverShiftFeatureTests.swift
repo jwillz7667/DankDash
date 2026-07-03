@@ -1633,6 +1633,158 @@ final class DriverShiftFeatureTests: XCTestCase {
     }
   }
 
+  // MARK: - Go-online conflict recovery (DRIVER_SHIFT_ALREADY_ACTIVE)
+
+  func test_goOnline_alreadyActiveConflict_recoversByEndThenRetry() async {
+    // The wedge: the driver appears offline client-side, but the server
+    // reports a live residual shift. Go-online must end it and retry the start
+    // once, landing online — not banner a dead error.
+    let shift = Self.openShift()
+    let startAttempts = Locker<Int>(value: 0)
+    let endCalls = Locker<Int>(value: 0)
+    let store = TestStore(
+      initialState: DriverShiftFeature.State(
+        driver: Self.passedDriver(currentStatus: .offline),
+        currentCoordinate: Coordinate(latitude: 44.9778, longitude: -93.2650),
+        locationAuth: .authorizedAlways
+      )
+    ) {
+      DriverShiftFeature()
+    } withDependencies: {
+      Self.disableDependencies(&$0)
+      $0.backgroundLocationClient = .test(status: .authorizedAlways)
+      $0.driverRealtimeClient = Self.capturingRealtime()
+      $0.driverShiftAPIClient = DriverShiftAPIClient(
+        startShift: { _ in
+          await startAttempts.increment()
+          if await startAttempts.value == 1 { throw Self.shiftAlreadyActiveError() }
+          return shift
+        },
+        endShift: { _ in
+          await endCalls.increment()
+          return shift
+        },
+        updateStatus: { _ in throw DriverAPIError.unimplemented("updateStatus") }
+      )
+      $0.driverSessionStoreClient = Self.noopSessionStore()
+      $0.continuousClock = TestClock()
+      $0.date = .constant(Date(timeIntervalSince1970: 1_700_000_000))
+    }
+    store.exhaustivity = .off
+
+    await store.send(.toggleOnlineTapped)
+    await store.skipReceivedActions()
+
+    XCTAssertEqual(store.state.activeShift, shift, "recovery lands the driver online")
+    XCTAssertEqual(store.state.driver?.currentStatus, .online)
+    XCTAssertFalse(store.state.isPerformingShiftTransition)
+    XCTAssertNil(store.state.errorBanner)
+    let attempts = await startAttempts.value
+    let ends = await endCalls.value
+    XCTAssertEqual(attempts, 2, "start tried once, conflicted, retried once")
+    XCTAssertEqual(ends, 1, "the residual shift was ended before the retry")
+
+    await store.skipInFlightEffects()
+  }
+
+  func test_goOnline_conflictPersistsOnRetry_bannersWithoutLooping() async {
+    // If the retry also conflicts, surface the error and stop — never recurse.
+    let startAttempts = Locker<Int>(value: 0)
+    let store = TestStore(
+      initialState: DriverShiftFeature.State(
+        driver: Self.passedDriver(currentStatus: .offline),
+        currentCoordinate: Coordinate(latitude: 44.9778, longitude: -93.2650),
+        locationAuth: .authorizedAlways
+      )
+    ) {
+      DriverShiftFeature()
+    } withDependencies: {
+      Self.disableDependencies(&$0)
+      $0.backgroundLocationClient = .test(status: .authorizedAlways)
+      $0.driverShiftAPIClient = DriverShiftAPIClient(
+        startShift: { _ in
+          await startAttempts.increment()
+          throw Self.shiftAlreadyActiveError()
+        },
+        endShift: { _ in Self.openShift() },
+        updateStatus: { _ in throw DriverAPIError.unimplemented("updateStatus") }
+      )
+      $0.driverSessionStoreClient = Self.noopSessionStore()
+      $0.continuousClock = TestClock()
+      $0.date = .constant(Date(timeIntervalSince1970: 1_700_000_000))
+    }
+    store.exhaustivity = .off
+
+    await store.send(.toggleOnlineTapped)
+    await store.skipReceivedActions()
+
+    XCTAssertNil(store.state.activeShift)
+    XCTAssertFalse(store.state.isPerformingShiftTransition)
+    XCTAssertEqual(store.state.errorBanner, "an open shift is already active")
+    let attempts = await startAttempts.value
+    XCTAssertEqual(attempts, 2, "exactly one retry — no infinite loop")
+  }
+
+  // MARK: - Server-driven shift end (inactivity auto-expiry)
+
+  func test_dispatchEvent_shiftEnded_tearsDownToOfflineWithBanner() async {
+    let shift = Self.openShift()
+    let disconnects = Locker<Int>(value: 0)
+    let store = TestStore(
+      initialState: DriverShiftFeature.State(
+        driver: Self.passedDriver(currentStatus: .online),
+        activeShift: shift,
+        currentCoordinate: Coordinate(latitude: 44.97, longitude: -93.26),
+        availableDeliveries: [Self.availableDelivery()]
+      )
+    ) {
+      DriverShiftFeature()
+    } withDependencies: {
+      Self.disableDependencies(&$0)
+      $0.driverRealtimeClient = Self.capturingRealtime(disconnects: disconnects)
+      $0.backgroundLocationClient = BackgroundLocationClient(
+        authorizationStatus: { .authorizedAlways },
+        requestAlwaysAuthorization: { .authorizedAlways },
+        beginUpdates: { _ in },
+        endUpdates: { },
+        setUpdateMode: { _ in },
+        locationUpdates: { AsyncStream { $0.finish() } }
+      )
+      $0.driverSessionStoreClient = Self.noopSessionStore()
+    }
+    store.exhaustivity = .off
+
+    await store.send(.dispatchEventReceived(.shiftEnded(shiftId: shift.id)))
+    // Drain the teardown effect (endUpdates + disconnect + session clear).
+    await store.finish()
+
+    XCTAssertNil(store.state.activeShift)
+    XCTAssertEqual(store.state.driver?.currentStatus, .offline)
+    XCTAssertEqual(store.state.errorBanner, "You were taken offline due to inactivity.")
+    XCTAssertEqual(store.state.availableDeliveries, [])
+    let dropped = await disconnects.value
+    XCTAssertEqual(dropped, 1, "the /driver socket is torn down when the shift ends")
+  }
+
+  func test_dispatchEvent_shiftEnded_forADifferentShift_isIgnored() async {
+    let store = TestStore(
+      initialState: DriverShiftFeature.State(
+        driver: Self.passedDriver(currentStatus: .online),
+        activeShift: Self.openShift()
+      )
+    ) {
+      DriverShiftFeature()
+    } withDependencies: {
+      Self.disableDependencies(&$0)
+    }
+
+    // A stale event for a shift we're no longer running must not tear down the
+    // current one.
+    await store.send(.dispatchEventReceived(.shiftEnded(shiftId: UUID())))
+    XCTAssertNotNil(store.state.activeShift)
+    XCTAssertNil(store.state.errorBanner)
+  }
+
   // MARK: - State helpers
 
   func test_isOnline_requiresShiftAndOnShiftStatus() {
@@ -1705,6 +1857,21 @@ final class DriverShiftFeatureTests: XCTestCase {
       totalDeliveries: 64,
       createdAt: Date(timeIntervalSince1970: 1_700_000_000),
       updatedAt: Date(timeIntervalSince1970: 1_700_000_000)
+    )
+  }
+
+  /// The server's 409 for a live residual shift — the surface the go-online
+  /// self-recovery keys on. `message` is what the banner shows if recovery
+  /// ultimately fails.
+  nonisolated private static func shiftAlreadyActiveError() -> APIError {
+    APIError.server(
+      status: 409,
+      envelope: ErrorEnvelope(
+        error: ErrorEnvelope.ErrorBody(
+          code: "DRIVER_SHIFT_ALREADY_ACTIVE",
+          message: "an open shift is already active"
+        )
+      )
     )
   }
 

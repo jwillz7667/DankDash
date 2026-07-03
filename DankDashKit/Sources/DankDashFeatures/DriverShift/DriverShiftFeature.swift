@@ -153,6 +153,10 @@ public struct DriverShiftFeature: Sendable {
     case locationRationaleDismissed
     case authorizationRequestCompleted(LocationAuthorizationStatus)
     case shiftStarted(Result<DriverShift, ShiftErrorBox>)
+    /// Terminal result of the DRIVER_SHIFT_ALREADY_ACTIVE self-recovery
+    /// (end-then-start). Distinct from `shiftStarted` so a second conflict on
+    /// the retry surfaces as an error banner instead of recursing forever.
+    case shiftStartConflictRecovered(Result<DriverShift, ShiftErrorBox>)
     case shiftEnded(Result<DriverShift, ShiftErrorBox>)
 
     // Live updates while online
@@ -467,6 +471,39 @@ public struct DriverShiftFeature: Sendable {
         )
 
       case .shiftStarted(.failure(let box)):
+        // The wedge recovery: the server says a shift is already active. The
+        // backend auto-heals a *stale* shift on start, so this only lands for a
+        // genuinely live residual (e.g. an abandoned shift the driver's own
+        // device left open). End it, then retry the start once — the same
+        // manual fix that unwedges a driver in production. Keep the transition
+        // spinner up and the location stream running (both were started by
+        // performShiftStart); the retry reports via shiftStartConflictRecovered
+        // so a second conflict banners instead of recursing.
+        if box.isShiftAlreadyActive {
+          state.errorBanner = nil
+          let coord = state.currentCoordinate ?? .init(latitude: 0, longitude: 0)
+          return .run { [shiftAPI] send in
+            _ = try? await shiftAPI.endShift(coord)
+            do {
+              let shift = try await shiftAPI.startShift(coord)
+              await send(.shiftStartConflictRecovered(.success(shift)))
+            } catch {
+              await send(.shiftStartConflictRecovered(.failure(ShiftErrorBox(error))))
+            }
+          }
+        }
+        state.isPerformingShiftTransition = false
+        state.errorBanner = box.userFacingMessage()
+        return .cancel(id: CancelID.locationStream)
+
+      case .shiftStartConflictRecovered(.success(let shift)):
+        // Reuse the normal start-success path (state + side effects). The
+        // recovery already ended the stale shift, so this is a clean open.
+        return .send(.shiftStarted(.success(shift)))
+
+      case .shiftStartConflictRecovered(.failure(let box)):
+        // Recovery exhausted (end or the retry start failed) — surface the
+        // error and stop, no further retry.
         state.isPerformingShiftTransition = false
         state.errorBanner = box.userFacingMessage()
         return .cancel(id: CancelID.locationStream)
@@ -735,6 +772,13 @@ public struct DriverShiftFeature: Sendable {
             return .cancel(id: CancelID.deliveryRoute)
           }
           return .none
+
+        case .shiftEnded(let shiftId):
+          // The server auto-ended our shift (inactivity). Ignore a stale/
+          // duplicate event for a shift we're no longer running; otherwise
+          // tear the online session down to offline and tell the driver.
+          guard state.isOnline, state.activeShift?.id == shiftId else { return .none }
+          return performRemoteShiftEnd(state: &state)
         }
 
       case .presentedOffer(.delegate(.accepted(let offer))):
@@ -964,6 +1008,63 @@ public struct DriverShiftFeature: Sendable {
     }
   }
 
+  /// Tear the online session down to offline in response to a server-driven
+  /// shift end (the workers' inactivity auto-expiry). Mirrors the manual
+  /// go-offline teardown — stop tracking, drop the socket, clear the resumable
+  /// session — but keeps the shift's earnings untouched (the server closed it;
+  /// the next earnings refresh reconciles) and surfaces a clear banner so the
+  /// driver knows why they stopped receiving work.
+  private func performRemoteShiftEnd(state: inout State) -> Effect<Action> {
+    state.isPerformingShiftTransition = false
+    state.activeShift = nil
+    state.heatmap = []
+    state.locationMode = .standard(accuracy: .balanced)
+    state.presentedOffer = nil
+    state.availableDeliveries = []
+    state.selectedDelivery = nil
+    state.selectedDeliveryRoute = nil
+    state.deliveryDetailError = nil
+    state.lastPublishedIdleLocation = nil
+    state.lastIdlePublishAt = nil
+    state.errorBanner = "You were taken offline due to inactivity."
+    state.driver = state.driver.map { driver in
+      Driver(
+        id: driver.id,
+        userId: driver.userId,
+        vehicle: driver.vehicle,
+        insuranceDocKey: driver.insuranceDocKey,
+        insuranceExpiresAt: driver.insuranceExpiresAt,
+        backgroundCheckPassedAt: driver.backgroundCheckPassedAt,
+        backgroundCheckProviderRef: driver.backgroundCheckProviderRef,
+        currentStatus: .offline,
+        lastStatusChangeAt: now,
+        currentLocation: driver.currentLocation,
+        currentLocationUpdatedAt: driver.currentLocationUpdatedAt,
+        currentOrderId: driver.currentOrderId,
+        ratingAvg: driver.ratingAvg,
+        ratingCount: driver.ratingCount,
+        totalDeliveries: driver.totalDeliveries,
+        createdAt: driver.createdAt,
+        updatedAt: driver.updatedAt
+      )
+    }
+    return .merge(
+      .cancel(id: CancelID.locationStream),
+      .cancel(id: CancelID.heatmapTimer),
+      .cancel(id: CancelID.heartbeatTimer),
+      .cancel(id: CancelID.offerStream),
+      .cancel(id: CancelID.dispatchEvents),
+      .cancel(id: CancelID.offerFetch),
+      .cancel(id: CancelID.deliveriesTimer),
+      .cancel(id: CancelID.deliveryRoute),
+      .run { [locationClient, driverRealtime, sessionStore] _ in
+        await locationClient.endUpdates()
+        await driverRealtime.disconnect()
+        await sessionStore.clear()
+      }
+    )
+  }
+
   private func persistShiftSnapshot(shift: DriverShift, coordinate: Coordinate?) -> Effect<Action> {
     let snapshot = DriverSessionStore.Snapshot(
       shiftId: shift.id,
@@ -1081,7 +1182,7 @@ public struct ShiftErrorBox: Error, Equatable, Sendable {
     case endpointNotYetAvailable
     case malformed(String)
     case transport
-    case server(message: String)
+    case server(message: String, code: String?)
     case unauthorized
     case unimplemented(String)
     case other(String)
@@ -1105,7 +1206,8 @@ public struct ShiftErrorBox: Error, Equatable, Sendable {
     }
     if let apiError = error as? APIError {
       switch apiError {
-      case .server(_, let envelope): self.kind = .server(message: envelope.error.message)
+      case .server(_, let envelope):
+        self.kind = .server(message: envelope.error.message, code: envelope.error.code)
       case .transport: self.kind = .transport
       case .unauthorized, .noRefreshToken: self.kind = .unauthorized
       case .unexpectedStatus, .decoding, .configuration: self.kind = .other(String(describing: apiError))
@@ -1120,12 +1222,21 @@ public struct ShiftErrorBox: Error, Equatable, Sendable {
     return false
   }
 
+  /// The server reported an already-active shift. Drives the go-online
+  /// self-recovery: end the residual shift, then retry the start once. The
+  /// backend self-heals a stale shift on its own, so this only fires for a
+  /// genuinely live residual — where end-then-start is exactly the fix.
+  public var isShiftAlreadyActive: Bool {
+    if case .server(_, let code) = kind { return code == "DRIVER_SHIFT_ALREADY_ACTIVE" }
+    return false
+  }
+
   public func userFacingMessage() -> String {
     switch kind {
     case .endpointNotYetAvailable: ""
     case .malformed: "Couldn't read the response. We'll try again."
     case .transport: "Couldn't reach DankDash. Check your connection."
-    case .server(let message): message
+    case .server(let message, _): message
     case .unauthorized: "Sign in again to continue."
     case .unimplemented: "This is not available yet."
     case .other(let message): message
