@@ -13,7 +13,12 @@
  *                              endpoint is not an account-existence oracle
  *                              (L-6). The invitee accepts via
  *                              POST /v1/me/dispensaries/:id/accept-invite.
- *   patchRole(ctx, id, body) — change the role on a staff row.
+ *   patchRole(ctx, id, body) — change the role on a staff row. Raising an
+ *                              ACCEPTED member to a higher vendor tier also
+ *                              raises their global role in the same
+ *                              transaction (H-15, C-6), so the login MFA
+ *                              requirement and the realtime privileged-role
+ *                              gate follow the new staff role.
  *   remove(ctx, id)          — soft-remove (set removed_at = now) and evict the
  *                              member's live vendor sockets (M-6).
  *
@@ -27,7 +32,9 @@
  *   3. The dispensary keeps at least one ACCEPTED owner. Checked inside one
  *      transaction under row locks (DispensaryStaffRepository.
  *      mutateWithOwnerGuard), so two concurrent demotions cannot both pass
- *      (L-14).
+ *      (L-14). The owner-only rule of (2) is re-checked there against the
+ *      locked row, so a manager's change racing an owner's promotion of the
+ *      same member to `owner` is refused rather than applied to an owner.
  *
  * Re-invite of a previously removed member UPDATEs the existing row
  * (DispensaryStaffRepository.reinvite): the (dispensary_id, user_id) pair is
@@ -46,6 +53,7 @@ import {
 } from '@dankdash/db';
 import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from '@dankdash/types';
 import { Injectable, Logger } from '@nestjs/common';
+import { promotableFrom } from '../staff-roles.js';
 import type {
   InviteStaffRequest,
   InviteStaffResponse,
@@ -65,6 +73,19 @@ export interface StaffRepos {
  *  tests return an in-memory bundle. */
 export type StaffRepoFactory = () => StaffRepos;
 
+/**
+ * Runs `fn` inside one database transaction with repos bound to it.
+ * Production wraps `db.transaction`; tests run `fn` against the fakes.
+ */
+export type StaffTransaction = <T>(fn: (repos: StaffRepos) => Promise<T>) => Promise<T>;
+
+/**
+ * Stand-in user id for the membership lookup on unknown / ineligible invite
+ * emails, so those requests do the same reads as a real account (L-6). The
+ * nil UUID is never a user id (ids are UUIDv7).
+ */
+const SENTINEL_USER_ID = '00000000-0000-0000-0000-000000000000';
+
 /** Receives staff removals so realtime can drop the member's sockets. */
 export interface StaffEvents {
   staffRemoved(dispensaryId: string, userId: string): Promise<void>;
@@ -77,6 +98,7 @@ export class VendorStaffService {
   constructor(
     private readonly repoFor: StaffRepoFactory,
     private readonly events: StaffEvents,
+    private readonly transaction: StaffTransaction,
   ) {}
 
   async list(ctx: VendorContext): Promise<VendorStaffListResponse> {
@@ -94,12 +116,22 @@ export class VendorStaffService {
     if (user?.id === ctx.userId) {
       throw new ValidationError('Cannot invite yourself', {});
     }
+    const eligible =
+      user !== null &&
+      user.deletedAt === null &&
+      user.status !== 'banned' &&
+      user.status !== 'suspended';
+    // Same reads either way (L-6): an ineligible email is looked up against a
+    // sentinel id so the response time does not reveal account existence
+    // through a skipped query. The residual difference (the INSERT/UPDATE
+    // for a real account) is recorded in the remediation contracts doc.
+    const existing = await staff.findByDispensaryAndUser(
+      ctx.dispensaryId,
+      eligible ? user.id : SENTINEL_USER_ID,
+    );
     // Unknown, deleted, banned or suspended: same answer, nothing written.
-    if (user?.deletedAt !== null || user.status === 'banned' || user.status === 'suspended') {
-      return uniform;
-    }
+    if (!eligible) return uniform;
 
-    const existing = await staff.findByDispensaryAndUser(ctx.dispensaryId, user.id);
     if (existing === null) {
       await staff.invite({
         dispensaryId: ctx.dispensaryId,
@@ -138,14 +170,31 @@ export class VendorStaffService {
     const member =
       target.role === body.role
         ? target
-        : this.unwrap(
-            await staff.mutateWithOwnerGuard(ctx.dispensaryId, id, {
-              kind: 'role',
-              role: body.role,
-            }),
-            id,
-            'demote',
-          );
+        : await this.transaction(async (tx) => {
+            const changed = this.unwrap(
+              await tx.staff.mutateWithOwnerGuard(
+                ctx.dispensaryId,
+                id,
+                { kind: 'role', role: body.role },
+                { staffRole: ctx.staffRole },
+              ),
+              id,
+              'demote',
+            );
+            // An accepted member raised to a higher vendor tier gets the
+            // matching global role, atomically with the staff change, so the
+            // login MFA requirement and the realtime privileged gate follow
+            // it (H-15, C-6). Pending invites are promoted on accept.
+            // promoteRole never lowers and never touches driver / admin.
+            if (changed.acceptedAt !== null) {
+              await tx.users.promoteRole(
+                changed.userId,
+                changed.role,
+                promotableFrom(changed.role),
+              );
+            }
+            return changed;
+          });
     const user = await users.findById(member.userId);
     if (user === null) throw new NotFoundError('User', member.userId);
     return this.hydrate(member, user);
@@ -159,7 +208,12 @@ export class VendorStaffService {
     }
     this.assertCanManageTarget(ctx, target);
     this.unwrap(
-      await staff.mutateWithOwnerGuard(ctx.dispensaryId, id, { kind: 'remove', at: new Date() }),
+      await staff.mutateWithOwnerGuard(
+        ctx.dispensaryId,
+        id,
+        { kind: 'remove', at: new Date() },
+        { staffRole: ctx.staffRole },
+      ),
       id,
       'remove',
     );
@@ -195,6 +249,10 @@ export class VendorStaffService {
     verb: 'demote' | 'remove',
   ): DispensaryStaffMember {
     if (result.status === 'not_found') throw new NotFoundError('StaffMember', id);
+    if (result.status === 'forbidden') {
+      // The target became an owner after the pre-lock check (L-14).
+      throw new ForbiddenError('Only an owner can change or remove an owner');
+    }
     if (result.status === 'last_owner') {
       throw new ConflictError('STAFF_LAST_OWNER', `Cannot ${verb} the last remaining owner`, {
         staffId: id,

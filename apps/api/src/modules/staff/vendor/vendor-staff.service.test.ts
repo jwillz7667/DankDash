@@ -16,6 +16,7 @@ import {
   type DispensaryStaffMember,
   type DispensaryStaffRepository,
   type GuardedStaffMutation,
+  type GuardedStaffMutationActor,
   type GuardedStaffMutationResult,
   type StaffWithUserRow,
   type User,
@@ -118,6 +119,9 @@ class FakeStaffRepository {
   public inviteCalls: unknown[] = [];
   public reinviteCalls: Array<{ id: string; role: string }> = [];
   public guarded: Array<{ id: string; kind: 'role' | 'remove' }> = [];
+  public lookups: Array<{ dispensaryId: string; userId: string }> = [];
+  /** Simulates a concurrent promotion to owner landing before the lock. */
+  public promotedToOwnerBeforeLock = new Set<string>();
   /** Forces mutateWithOwnerGuard to answer `last_owner`. */
   public lastOwner = false;
 
@@ -135,8 +139,10 @@ class FakeStaffRepository {
   findByDispensaryAndUser = (
     dispensaryId: string,
     userId: string,
-  ): Promise<DispensaryStaffMember | null> =>
-    Promise.resolve(this.membersByDispAndUser.get(`${dispensaryId}:${userId}`) ?? null);
+  ): Promise<DispensaryStaffMember | null> => {
+    this.lookups.push({ dispensaryId, userId });
+    return Promise.resolve(this.membersByDispAndUser.get(`${dispensaryId}:${userId}`) ?? null);
+  };
 
   invite = (input: Record<string, unknown>): Promise<DispensaryStaffMember> => {
     this.inviteCalls.push(input);
@@ -155,10 +161,17 @@ class FakeStaffRepository {
     _dispensaryId: string,
     id: string,
     mutation: GuardedStaffMutation,
+    actor: GuardedStaffMutationActor,
   ): Promise<GuardedStaffMutationResult> => {
     this.guarded.push({ id, kind: mutation.kind });
-    const current = this.membersById.get(id);
-    if (current === undefined) return Promise.resolve({ status: 'not_found' });
+    const stored = this.membersById.get(id);
+    if (stored === undefined) return Promise.resolve({ status: 'not_found' });
+    const current = this.promotedToOwnerBeforeLock.has(id)
+      ? { ...stored, role: 'owner' as const }
+      : stored;
+    if (current.role === 'owner' && actor.staffRole !== 'owner') {
+      return Promise.resolve({ status: 'forbidden' });
+    }
     if (this.lastOwner) return Promise.resolve({ status: 'last_owner' });
     const member =
       mutation.kind === 'role'
@@ -178,6 +191,12 @@ class FakeUsersRepository {
   findByEmail = (email: string): Promise<User | null> =>
     Promise.resolve(this.byEmail.get(email) ?? null);
 
+  public promoteCalls: Array<{ id: string; to: string; from: readonly string[] }> = [];
+  promoteRole = (id: string, to: User['role'], from: readonly User['role'][]): Promise<null> => {
+    this.promoteCalls.push({ id, to, from });
+    return Promise.resolve(null);
+  };
+
   seed(user: User): void {
     this.byId.set(user.id, user);
     this.byEmail.set(user.email, user);
@@ -190,16 +209,19 @@ function makeService(): {
   users: FakeUsersRepository;
   removed: Array<{ dispensaryId: string; userId: string }>;
   failEvents: { on: boolean };
+  transactions: { count: number };
 } {
   const staff = new FakeStaffRepository();
   const users = new FakeUsersRepository();
   const removed: Array<{ dispensaryId: string; userId: string }> = [];
   const failEvents = { on: false };
+  const transactions = { count: 0 };
+  const repos = {
+    staff: staff as unknown as DispensaryStaffRepository,
+    users: users as unknown as UsersRepository,
+  };
   const service = new VendorStaffService(
-    () => ({
-      staff: staff as unknown as DispensaryStaffRepository,
-      users: users as unknown as UsersRepository,
-    }),
+    () => repos,
     {
       staffRemoved: (dispensaryId, userId) => {
         if (failEvents.on) return Promise.reject(new TypeError('redis down'));
@@ -207,8 +229,12 @@ function makeService(): {
         return Promise.resolve();
       },
     },
+    (fn) => {
+      transactions.count += 1;
+      return fn(repos);
+    },
   );
-  return { service, staff, users, removed, failEvents };
+  return { service, staff, users, removed, failEvents, transactions };
 }
 
 describe('VendorStaffService.list', () => {
@@ -299,6 +325,14 @@ describe('VendorStaffService.invite (L-6, M-29)', () => {
     }
     expect(staff.inviteCalls).toHaveLength(0);
     expect(staff.reinviteCalls).toHaveLength(0);
+    // Same reads for every email (L-6 timing): unknown, deleted and banned
+    // accounts are looked up against a sentinel id instead of skipping it.
+    expect(staff.lookups).toHaveLength(4);
+    expect(staff.lookups.slice(0, 3).map((l) => l.userId)).toEqual([
+      '00000000-0000-0000-0000-000000000000',
+      '00000000-0000-0000-0000-000000000000',
+      '00000000-0000-0000-0000-000000000000',
+    ]);
   });
 
   it('re-invites a removed member by updating the existing row (M-29)', async () => {
@@ -334,6 +368,50 @@ describe('VendorStaffService.patchRole', () => {
     const res = await service.patchRole(OWNER_CTX, BUDTENDER_STAFF_ID, { role: 'manager' });
     expect(res.role).toBe('manager');
     expect(staff.guarded).toEqual([{ id: BUDTENDER_STAFF_ID, kind: 'role' }]);
+  });
+
+  it('raises the global role of an accepted member in the same transaction (H-15, C-6)', async () => {
+    const { service, staff, users, transactions } = makeService();
+    users.seed(makeUser({ id: BUDTENDER_USER_ID, email: 'bud@example.com', role: 'budtender' }));
+    staff.seed(
+      makeMember({ id: BUDTENDER_STAFF_ID, userId: BUDTENDER_USER_ID, role: 'budtender' }),
+    );
+    await service.patchRole(OWNER_CTX, BUDTENDER_STAFF_ID, { role: 'manager' });
+    expect(transactions.count).toBe(1);
+    expect(users.promoteCalls).toEqual([
+      { id: BUDTENDER_USER_ID, to: 'manager', from: ['customer', 'budtender'] },
+    ]);
+  });
+
+  it('does not touch the global role of a pending invitee (promoted on accept)', async () => {
+    const { service, staff, users } = makeService();
+    users.seed(makeUser({ id: BUDTENDER_USER_ID, email: 'bud@example.com' }));
+    staff.seed(
+      makeMember({
+        id: BUDTENDER_STAFF_ID,
+        userId: BUDTENDER_USER_ID,
+        role: 'budtender',
+        acceptedAt: null,
+      }),
+    );
+    await service.patchRole(OWNER_CTX, BUDTENDER_STAFF_ID, { role: 'manager' });
+    expect(users.promoteCalls).toEqual([]);
+  });
+
+  it('refuses a manager whose target became an owner after the pre-lock check (L-14)', async () => {
+    const { service, staff, users } = makeService();
+    users.seed(makeUser({ id: BUDTENDER_USER_ID, email: 'bud@example.com' }));
+    staff.seed(
+      makeMember({ id: BUDTENDER_STAFF_ID, userId: BUDTENDER_USER_ID, role: 'budtender' }),
+    );
+    staff.promotedToOwnerBeforeLock.add(BUDTENDER_STAFF_ID);
+    await expect(
+      service.patchRole(MANAGER_CTX, BUDTENDER_STAFF_ID, { role: 'manager' }),
+    ).rejects.toBeInstanceOf(ForbiddenError);
+    await expect(service.remove(MANAGER_CTX, BUDTENDER_STAFF_ID)).rejects.toBeInstanceOf(
+      ForbiddenError,
+    );
+    expect(users.promoteCalls).toEqual([]);
   });
 
   it('skips the write when the role is unchanged', async () => {

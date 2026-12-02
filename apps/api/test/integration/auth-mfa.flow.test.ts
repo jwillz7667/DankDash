@@ -10,7 +10,11 @@
  *   - Logout kills the access token immediately (sid revocation).
  *   - Socket tickets are issued for the session and are not HTTP tokens.
  *   - Per-account lockout catches whitespace/case email variants.
+ *   - A staff promotion to manager raises the global role, so the next
+ *     login requires MFA enrollment and mints a manager-role pwd-only token,
+ *     which the realtime privileged gate refuses (H-15, C-6).
  */
+import { randomUUID } from 'node:crypto';
 import { type NestFastifyApplication } from '@nestjs/platform-fastify';
 import speakeasy from 'speakeasy';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
@@ -20,7 +24,7 @@ import {
   RATE_LIMIT_STORE,
 } from '../../src/common/rate-limit/rate-limit-store.js';
 import { PasswordService } from '../../src/modules/auth/password/password.service.js';
-import { getPool, resetRateLimit, SEED_IDS, seedFixtures } from './setup.js';
+import { getPool, resetRateLimit, SEED_IDS, seedFixtures, signTokenFor } from './setup.js';
 
 const PASSWORD = 'owner-flow-pass-4821';
 const OWNER_EMAIL = 'iris.mpls@example.com';
@@ -224,6 +228,52 @@ describe('auth hardening flow (H-15, H-16, L-5, M-6)', () => {
     expect((locked.body['error'] as { details: { policy: string } }).details.policy).toBe(
       'auth-login-account',
     );
+  });
+
+  it('promoting a budtender to manager makes the next login require MFA (H-15, C-6)', async () => {
+    const userId = randomUUID();
+    const email = `promoted.${randomUUID()}@example.com`;
+    const hash = await app.get(PasswordService).hash(PASSWORD);
+    await getPool().sql.unsafe(
+      `INSERT INTO users (id, email, password_hash, role, status)
+       VALUES ($1::uuid, $2, $3, 'budtender', 'active')`,
+      [userId, email, hash],
+    );
+    const staffId = randomUUID();
+    await getPool().sql.unsafe(
+      `INSERT INTO dispensary_staff (id, dispensary_id, user_id, role, accepted_at)
+       VALUES ($1::uuid, $2::uuid, $3::uuid, 'budtender', now())`,
+      [staffId, SEED_IDS.dispensary.mpls, userId],
+    );
+    const asBudtender = await login(email);
+    expect(asBudtender.body['mfaEnrollmentRequired']).toBe(false);
+
+    const owner = signTokenFor(app, { userId: SEED_IDS.user.mplsOwner, role: 'owner' });
+    const patch = await app.inject({
+      method: 'PATCH',
+      url: `/v1/vendor/staff/${staffId}`,
+      headers: { ...bearer(owner), 'x-dispensary-id': SEED_IDS.dispensary.mpls },
+      payload: { role: 'manager' },
+    });
+    expect(patch.statusCode, patch.body).toBe(200);
+    const rows = await getPool().sql.unsafe<{ role: string }[]>(
+      `SELECT role FROM users WHERE id = $1::uuid`,
+      [userId],
+    );
+    expect(rows[0]?.role).toBe('manager');
+
+    const asManager = await login(email);
+    expect(asManager.status).toBe(200);
+    expect(asManager.body['mfaEnrollmentRequired']).toBe(true);
+    // A manager-role, password-only token: exactly what the realtime
+    // privileged-role gate refuses on /vendor (apps/realtime
+    // session-lifecycle test 'refuses a privileged role without otp').
+    const claims = claimsOf((asManager.body['tokens'] as Tokens).accessToken);
+    expect(claims).toMatchObject({ role: 'manager', amr: ['pwd'] });
+    expect(await vendorProbe((asManager.body['tokens'] as Tokens).accessToken)).toEqual({
+      status: 403,
+      code: 'MFA_ENROLLMENT_REQUIRED',
+    });
   });
 
   /**
