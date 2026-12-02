@@ -141,7 +141,7 @@ import { Decimal } from 'decimal.js';
 import { ORDER_PLACED_EVENT, OrderPlacedEvent } from '../orders/order-placed.events.js';
 import { AEROPAY_CLIENT, type AeropayClientLike } from '../payments/tokens.js';
 import { promoErrorForReason, promoRowToDefinition } from '../promotions/promo.mapper.js';
-import { resolveScheduledFor } from './scheduled-window.js';
+import { assertScheduledDispatchWithinHours, resolveScheduledFor } from './scheduled-window.js';
 import type {
   CheckoutCapabilitiesResponse,
   CheckoutRequest,
@@ -268,6 +268,13 @@ export class CheckoutService {
       if (dispensary === null) {
         throw new RepositoryError(`dispensary ${cart.dispensaryId} not found during checkout`);
       }
+      // A scheduled order is released to dispatch ahead of its slot; that
+      // release must not land before the store's (state-capped) open time.
+      assertScheduledDispatchWithinHours(
+        scheduledFor,
+        dispensary.hoursJson as DispensaryHours,
+        MN_DEFAULT_TIMEZONE,
+      );
 
       // Step 5: empty cart guard. Pricing throws on zero lines and the
       // 500 from that would be misleading — surface the actual issue.
