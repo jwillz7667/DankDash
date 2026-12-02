@@ -551,6 +551,8 @@ audit_log                         -- everything sensitive
                                           id_scan_failed ──→ returned_to_store
 ```
 
+`id_scan_passed` and `id_scan_failed` both exit to `returned_to_store` via `DRIVER_RETURNED`: the scan can fail, and the delivery can be refused after a pass when the dispensary's sale window closes before the handoff is confirmed (audit 2026-12-02 H-4). Either way the driver brings the product back and is released.
+
 Implemented in code as XState machines that mirror the DB enum. Server is authoritative; clients can only request transitions. Every transition writes an `order_event`.
 
 ### 3.4 Partitioning & Performance
