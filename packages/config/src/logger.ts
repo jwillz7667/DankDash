@@ -39,7 +39,7 @@ export interface LoggerOptions {
  * Append-only: never remove a key. The list is crossed with depth prefixes
  * below to produce the actual redaction paths.
  */
-const SENSITIVE_LEAF_KEYS: readonly string[] = [
+export const SENSITIVE_LEAF_KEYS: readonly string[] = [
   // Credentials & session/auth tokens
   'password',
   'passwordHash',
@@ -55,6 +55,39 @@ const SENSITIVE_LEAF_KEYS: readonly string[] = [
   'refreshTokenHash',
   'access_token',
   'accessToken',
+  'token',
+  'tokens',
+  'session_token',
+  'sessionToken',
+  'id_token',
+  'idToken',
+  'ticket',
+  'secret',
+  'secret_base32',
+  'secretBase32',
+  'client_secret',
+  'clientSecret',
+  'api_key',
+  'apiKey',
+  'webhook_secret',
+  'webhookSecret',
+  'otpauth_url',
+  'otpauthUrl',
+  'mfa_code',
+  'mfaCode',
+  'otp',
+  'reset_code',
+  'resetCode',
+  'verification_code',
+  'verificationCode',
+  'current_password',
+  'currentPassword',
+  'new_password',
+  'newPassword',
+  'metrc_api_key_enc',
+  'metrcApiKeyEnc',
+  'pos_credentials_enc',
+  'posCredentialsEnc',
   // Identity — Restricted (§8.1)
   'date_of_birth',
   'dateOfBirth',
@@ -82,6 +115,48 @@ const SENSITIVE_LEAF_KEYS: readonly string[] = [
   'aeropayPaymentMethodRef',
   'bank_name',
   'bankName',
+  'aeropay_account_ref_enc',
+  'aeropayAccountRefEnc',
+  'aeropay_payment_method_ref_enc',
+  'aeropayPaymentMethodRefEnc',
+  'bank_name_enc',
+  'bankNameEnc',
+  'date_of_birth_enc',
+  'dateOfBirthEnc',
+  'document_dob_value_enc',
+  'documentDobValueEnc',
+  'kyc_provider_ref',
+  'kycProviderRef',
+];
+
+/**
+ * Keys that are only sensitive in a request/notification payload context.
+ * `code` is the MFA / password-reset code in a request body and in the
+ * password-reset notification payload, but on an error object it is the
+ * DomainError code (`MFA_NOT_ENROLLED`) that operators need. So it is
+ * redacted only beneath the containers that carry user-submitted or
+ * user-delivered secrets, never as a bare leaf.
+ */
+export const SENSITIVE_PAYLOAD_KEYS: readonly string[] = ['code'];
+const PAYLOAD_CONTAINERS: readonly string[] = ['body', 'payload', 'query'];
+
+/**
+ * HTTP header names whose values are credentials or signatures. Lower-case
+ * (Node normalises incoming header names). Shared with the Sentry scrubber in
+ * `@dankdash/observability` so the two surfaces cannot drift.
+ */
+export const SENSITIVE_HEADER_NAMES: readonly string[] = [
+  'authorization',
+  'cookie',
+  'set-cookie',
+  'proxy-authorization',
+  'x-api-key',
+  'x-hmac-signature',
+  'persona-signature',
+  'aeropay-signature',
+  'x-signature',
+  'x-veriff-signature',
+  'x-auth-client',
 ];
 
 /**
@@ -89,31 +164,52 @@ const SENSITIVE_LEAF_KEYS: readonly string[] = [
  * does not cover `context.user.dob` or the `err.details.dob` shape the
  * GlobalExceptionFilter logs (it logs the full error object, and a
  * DomainError carries its context bag under `.details`). We enumerate the
- * realistic nesting depths: root, one level deep (`user.dob`), and two
- * levels deep (`err.details.dob` / `context.user.dob`).
+ * realistic nesting depths from the root down to five levels — deep enough
+ * for `err.details.evaluation.results.details.dateOfBirth`-style compliance
+ * payloads (audit L-16 / data L3), where the old depth-2 limit leaked.
  */
-const DEPTH_PREFIXES: readonly string[] = ['', '*.', '*.*.'];
+const DEPTH_PREFIXES: readonly string[] = ['', '*.', '*.*.', '*.*.*.', '*.*.*.*.', '*.*.*.*.*.'];
 
-// Authorization / cookie live at well-known request paths; enumerate those
-// explicitly rather than as generic leaf keys so we don't redact unrelated
-// fields that happen to be named `authorization`.
+/** Bracket-quote a key when it is not a valid JS identifier (`set-cookie`). */
+function segment(key: string): string {
+  return /^[A-Za-z_$][\w$]*$/.test(key) ? `.${key}` : `["${key}"]`;
+}
+
+// Headers live at well-known request paths; enumerate those explicitly
+// rather than as generic leaf keys so we don't redact unrelated fields that
+// happen to be named `authorization`.
+const HEADER_CONTAINERS: readonly string[] = [
+  'req.headers',
+  'request.headers',
+  'headers',
+  'res.headers',
+  'response.headers',
+  'err.response.headers',
+  'err.request.headers',
+  'err.config.headers',
+];
+
 const HEADER_REDACT_PATHS: readonly string[] = [
   'authorization',
   'cookie',
-  'req.headers.authorization',
-  'req.headers.cookie',
-  'request.headers.authorization',
-  'request.headers.cookie',
-  'headers.authorization',
-  'headers.cookie',
+  ...HEADER_CONTAINERS.flatMap((container) =>
+    SENSITIVE_HEADER_NAMES.map((name) => `${container}${segment(name)}`),
+  ),
 ];
+
+const PAYLOAD_REDACT_PATHS: readonly string[] = ['', '*.', '*.*.'].flatMap((prefix) =>
+  PAYLOAD_CONTAINERS.flatMap((container) =>
+    SENSITIVE_PAYLOAD_KEYS.map((key) => `${prefix}${container}.${key}`),
+  ),
+);
 
 /**
  * Paths whose values must never leave the process in plaintext logs.
  * Sourced from DankDash-Technical-Spec.md §8 and PHASES doc 0.8.
  */
-const PII_REDACT_PATHS: readonly string[] = [
+export const PII_REDACT_PATHS: readonly string[] = [
   ...DEPTH_PREFIXES.flatMap((prefix) => SENSITIVE_LEAF_KEYS.map((key) => `${prefix}${key}`)),
+  ...PAYLOAD_REDACT_PATHS,
   ...HEADER_REDACT_PATHS,
 ];
 

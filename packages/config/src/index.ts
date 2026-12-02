@@ -1,5 +1,13 @@
 export { loadEnv, type Env, EnvSchema, EnvValidationError, partialKeepingDefaults } from './env.js';
-export { createLogger, type Logger, type LoggerOptions } from './logger.js';
+export {
+  createLogger,
+  PII_REDACT_PATHS,
+  SENSITIVE_HEADER_NAMES,
+  SENSITIVE_LEAF_KEYS,
+  SENSITIVE_PAYLOAD_KEYS,
+  type Logger,
+  type LoggerOptions,
+} from './logger.js';
 export {
   type EnvIssue,
   checkFeatureFlagCoherence,

@@ -8,15 +8,20 @@
  * (`tracesSampleRate` low — we already have OTel traces; Sentry only
  * needs the error path).
  *
- * The PII-scrubber hook reads from ALS to attach `requestId` /
- * `userId` / `dispensaryId` to every captured event. The hook
- * intentionally never reads the request body or response body —
- * those carry redacted log surfaces but Sentry events should not
- * include them at all (Sentry's own retention policy differs from
- * ours).
+ * `sendDefaultPii` is pinned to `false` explicitly (not left to the SDK
+ * default, which has flipped between majors) so cookies, IPs and user
+ * identifiers are never attached by integrations.
+ *
+ * `beforeSend` and `beforeSendTransaction` run every event through
+ * `scrubSentryEvent` (see ./scrub.ts) — request bodies, cookies and query
+ * strings are dropped, credential/signature headers and any extra/context key
+ * on the shared pino redaction list are censored — and then attach the
+ * ALS-bound `requestId` / `userId` / `dispensaryId` tags. `beforeBreadcrumb`
+ * scrubs breadcrumb data with the same list.
  */
 import * as Sentry from '@sentry/node';
 import { getRequestContext } from '../context/als.js';
+import { scrubBreadcrumb, scrubSentryEvent } from './scrub.js';
 
 export interface SentryInitConfig {
   readonly dsn?: string;
@@ -65,11 +70,21 @@ export function initSentry(config: SentryInitConfig): SentryHandle {
     release: `dankdash-${config.serviceName}@${config.serviceVersion}`,
     serverName: `dankdash-${config.serviceName}`,
     tracesSampleRate: config.tracesSampleRate ?? 0,
+    sendDefaultPii: false,
     ...(config.transport !== undefined ? { transport: config.transport } : {}),
-    beforeSend(event) {
+    beforeBreadcrumb(breadcrumb) {
+      return scrubBreadcrumb(breadcrumb);
+    },
+    beforeSendTransaction(event) {
+      return scrubSentryEvent(event);
+    },
+    beforeSend(rawEvent) {
+      const event = scrubSentryEvent(rawEvent);
       const ctx = getRequestContext();
       if (ctx === undefined) return event;
-      const tags = { ...(event.tags ?? {}) };
+      const tags: Record<string, string | number | boolean | bigint | symbol | null | undefined> = {
+        ...(event.tags ?? {}),
+      };
       tags['request_id'] = ctx.requestId;
       if (ctx.traceId !== undefined) tags['trace_id'] = ctx.traceId;
       if (ctx.userId !== undefined) tags['user_id'] = ctx.userId;

@@ -59,4 +59,5 @@ export { DANKDASH_ATTRS } from './otel/attributes.js';
 export type { DankDashAttrKey, DankDashAttrName } from './otel/attributes.js';
 
 export { initSentry } from './errors/sentry.js';
+export { isSensitiveKey, scrubSentryEvent, scrubValue, SENTRY_CENSOR } from './errors/scrub.js';
 export type { SentryHandle, SentryInitConfig } from './errors/sentry.js';
