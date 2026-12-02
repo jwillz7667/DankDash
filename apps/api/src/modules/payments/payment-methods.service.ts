@@ -425,6 +425,17 @@ export class PaymentMethodsService {
     });
   }
 
+  /**
+   * Public entry to the settlement handler for callers other than the
+   * webhook. Checkout uses it when `createPayment` reports `settled`
+   * synchronously, so that payment gets the same settlement ledger as one
+   * settled by the `payment.settled` webhook (audit M-5). Idempotent: an
+   * already-settled payment is a no-op.
+   */
+  async settleAeropayPayment(aeropayPaymentId: string, occurredAt: Date): Promise<void> {
+    await this.handlePaymentSettled(aeropayPaymentId, occurredAt);
+  }
+
   private async handlePaymentSettled(aeropayPaymentId: string, occurredAt: Date): Promise<void> {
     const tx = await this.findPaymentTransaction(aeropayPaymentId);
     if (tx === null) return;
