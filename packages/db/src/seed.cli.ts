@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 import { pino } from 'pino';
 import { createPool } from './client.js';
+import { assertSeedAllowed } from './seed-guard.js';
 import { seed } from './seed.js';
 
 interface CliEnv {
   readonly DATABASE_URL?: string;
+  readonly DANKDASH_ALLOW_SEED?: string;
   readonly DANKDASH_SEED_TRUNCATE?: string;
   readonly LOG_LEVEL?: string;
   readonly NODE_ENV?: string;
@@ -26,8 +28,12 @@ async function main(): Promise<number> {
       };
   const logger = pino(loggerOpts);
 
-  if (isProduction) {
-    logger.error('seed: refusing to run in production (NODE_ENV=production)');
+  // Allowlist, not denylist: NODE_ENV must be development/test AND the
+  // caller must opt in with DANKDASH_ALLOW_SEED=1 (audit L-2).
+  try {
+    assertSeedAllowed(env);
+  } catch (error) {
+    logger.error({ err: error }, 'seed: refusing to run');
     return 2;
   }
 

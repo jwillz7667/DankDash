@@ -12,7 +12,13 @@
  *   - 'minimal'        One dispensary, one customer, one product, one listing.
  *     For tests that need *just enough* state without the full catalog cost.
  */
-import { type Database, seed, type SeedSummary, stableUuid } from '@dankdash/db';
+import {
+  type Database,
+  seed,
+  type SeedSummary,
+  stableUuid,
+  truncateIncludingAppendOnlyDb,
+} from '@dankdash/db';
 import { pino } from 'pino';
 
 export type ScenarioName = 'default' | 'empty' | 'minimal';
@@ -41,7 +47,7 @@ const TRUNCATE_ALL_SQL = `
 const SILENT_LOGGER = pino({ level: 'silent' });
 
 async function truncateAll(db: Database): Promise<void> {
-  await db.execute(TRUNCATE_ALL_SQL);
+  await truncateIncludingAppendOnlyDb(db, TRUNCATE_ALL_SQL);
 }
 
 async function seedMinimal(db: Database): Promise<Partial<SeedSummary>> {

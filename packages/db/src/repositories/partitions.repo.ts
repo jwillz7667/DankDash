@@ -88,6 +88,10 @@ export class PartitionsRepository extends BaseRepository {
    */
   async rolloverMonthlyPartitions(): Promise<void> {
     await this.db.execute(sql`SELECT dankdash_rollover_monthly_partitions()`);
+    // A TRUNCATE of a child partition does not fire the parent's BEFORE
+    // TRUNCATE guard (migration 0034), so attach it to any partition the
+    // rollover just created. Idempotent.
+    await this.db.execute(sql`SELECT dankdash_protect_append_only_partitions()`);
   }
 
   /**

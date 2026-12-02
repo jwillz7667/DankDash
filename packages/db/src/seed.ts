@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { sql } from 'drizzle-orm';
 import { type Logger } from 'pino';
+import { truncateIncludingAppendOnlyDb } from './append-only.js';
 import { type Database } from './client.js';
 import { type GeoPoint, type GeoPolygon } from './schema/custom-types.js';
 import {
@@ -17,6 +17,7 @@ import {
 } from './schema/enums.js';
 import { pointToSql, polygonToSql } from './schema/geo.js';
 import * as schema from './schema/index.js';
+import { assertSeedNodeEnv } from './seed-guard.js';
 
 /**
  * Deterministic seed for development and integration tests. Re-running against
@@ -1344,7 +1345,11 @@ export async function seed(opts: SeedOptions): Promise<SeedSummary> {
     // RESTART IDENTITY resets driver_location_history's bigserial counter so
     // re-seeds produce identical ids on the partitioned write path.
     const quoted = TRUNCATE_TABLES.map((t) => `"${t}"`).join(', ');
-    await db.execute(sql.raw(`TRUNCATE TABLE ${quoted} RESTART IDENTITY CASCADE`));
+    // Defence in depth for programmatic callers that skip the CLI guard.
+    assertSeedNodeEnv({ NODE_ENV: process.env['NODE_ENV'] });
+    // order_events / audit_log / ledger_entries carry a BEFORE TRUNCATE
+    // guard (migration 0034); the seed is one of the two sanctioned callers.
+    await truncateIncludingAppendOnlyDb(db, `TRUNCATE TABLE ${quoted} RESTART IDENTITY CASCADE`);
   }
 
   // -------- Users (customers + drivers + staff) ----------------------------

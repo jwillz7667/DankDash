@@ -28,6 +28,7 @@ import {
   PayoutsRepository,
   createPool,
   stableUuid,
+  truncateIncludingAppendOnly,
   type Pool,
 } from '@dankdash/db';
 import { pino } from 'pino';
@@ -109,7 +110,10 @@ describe('runPayoutJob — Phase 6.8 integration', () => {
     // Wipe just the tables this suite touches — leave the rest of the
     // schema intact so concurrent suites don't trip over each other in CI.
     // RESTART IDENTITY isn't needed; all PKs are UUIDs.
-    await pool.sql.unsafe(`TRUNCATE TABLE payouts, ledger_entries, dispensaries CASCADE`);
+    await truncateIncludingAppendOnly(
+      pool.sql,
+      `TRUNCATE TABLE payouts, ledger_entries, dispensaries CASCADE`,
+    );
     dispensaryId = await insertDispensary({ withAeropayBank: true });
     aeropay.calls.length = 0;
   });

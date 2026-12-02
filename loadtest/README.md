@@ -36,11 +36,14 @@ echo "deb [signed-by=/usr/share/keyrings/k6-archive-keyring.gpg] https://dl.k6.i
 sudo apt-get update && sudo apt-get install k6
 ```
 
-Staging must be seeded with the load-test seed before running. From
-the repo root:
+The target database must be seeded with the deterministic seed before
+running. The seed TRUNCATEs every domain table, so it refuses to run unless
+`NODE_ENV` is `development` or `test` **and** `DANKDASH_ALLOW_SEED=1` is set
+(audit L-2). Point it at a disposable load-test database, never at shared
+staging data. From the repo root:
 
 ```bash
-DATABASE_URL=$STAGING_DATABASE_URL \
+NODE_ENV=test DANKDASH_ALLOW_SEED=1 DATABASE_URL=$LOADTEST_DATABASE_URL \
   pnpm --filter @dankdash/db seed
 ```
 

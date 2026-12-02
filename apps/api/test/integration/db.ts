@@ -14,7 +14,7 @@
  * The pool is process-shared (vitest runs apps/api with `singleFork`) so
  * connection churn between tests stays at zero.
  */
-import { createPool, seed, type Pool } from '@dankdash/db';
+import { createPool, seed, truncateIncludingAppendOnly, type Pool } from '@dankdash/db';
 import { pino } from 'pino';
 
 class TestEnvNotSetError extends Error {
@@ -62,7 +62,7 @@ const TRUNCATE_SQL = `
 
 export async function resetDb(): Promise<void> {
   const pool = getPool();
-  await pool.sql.unsafe(TRUNCATE_SQL);
+  await truncateIncludingAppendOnly(pool.sql, TRUNCATE_SQL);
 }
 
 export async function seedDefault(): Promise<void> {

@@ -12,7 +12,13 @@
  */
 import { randomUUID } from 'node:crypto';
 import { type AeropayPayout } from '@dankdash/aeropay';
-import { PayoutsRepository, createPool, stableUuid, type Pool } from '@dankdash/db';
+import {
+  PayoutsRepository,
+  createPool,
+  stableUuid,
+  truncateIncludingAppendOnly,
+  type Pool,
+} from '@dankdash/db';
 import { PaymentError } from '@dankdash/types';
 import { pino } from 'pino';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
@@ -78,7 +84,7 @@ describe('runPayoutReconciliationJob — integration', () => {
   });
 
   beforeEach(async () => {
-    await pool.sql.unsafe(`TRUNCATE TABLE payouts CASCADE`);
+    await truncateIncludingAppendOnly(pool.sql, `TRUNCATE TABLE payouts CASCADE`);
     aeropay = new FakeAeropayReadClient();
     deps = { payouts, aeropay, logger: LOGGER };
   });

@@ -155,6 +155,13 @@
       "when": 1751472000001,
       "tag": "0026_user_favorites",
       "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "7",
+      "when": 1751472000034,
+      "tag": "0034_data_protection",
+      "breakpoints": true
     }
   ]
 }
