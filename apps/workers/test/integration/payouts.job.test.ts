@@ -75,6 +75,7 @@ class TestEnvNotSetError extends Error {
 }
 
 let pool: Pool;
+let jobPool: Pool;
 let deps: PayoutJobDeps;
 let aeropay: FakeAeropayPayoutsClient;
 let dispensaryId: string;
@@ -90,18 +91,32 @@ describe('runPayoutJob — Phase 6.8 integration', () => {
       prepare: false,
       slowQueryThresholdMs: 10_000,
     });
+    // The job itself runs as the non-superuser app role in the workers'
+    // `system` RLS context, exactly as apps/workers/src/main.ts wires it;
+    // `pool` (superuser) only builds and inspects fixtures.
+    const appUrl = process.env['TEST_APP_DATABASE_URL'];
+    if (appUrl === undefined || appUrl.length === 0) throw new TestEnvNotSetError();
+    jobPool = createPool({
+      databaseUrl: appUrl,
+      logger: LOGGER,
+      maxConnections: 4,
+      prepare: false,
+      slowQueryThresholdMs: 10_000,
+      rlsContext: 'system',
+    });
     aeropay = new FakeAeropayPayoutsClient();
     deps = {
-      dispensaries: new DispensariesRepository(pool.db),
-      drivers: new DriversRepository(pool.db),
-      ledger: new LedgerEntriesRepository(pool.db),
-      payouts: new PayoutsRepository(pool.db),
+      dispensaries: new DispensariesRepository(jobPool.db),
+      drivers: new DriversRepository(jobPool.db),
+      ledger: new LedgerEntriesRepository(jobPool.db),
+      payouts: new PayoutsRepository(jobPool.db),
       aeropay,
       logger: LOGGER,
     };
   }, 120_000);
 
   afterAll(async () => {
+    await jobPool.close();
     await pool.close();
   });
 
