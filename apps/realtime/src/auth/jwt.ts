@@ -14,6 +14,13 @@
  * auth bypass, so the constants below mirror the API's defaults, both sides
  * derive the algorithm the same way from the same key, and the test asserts
  * that a token issued by the API verifies here.
+ *
+ * Two audiences are accepted (contracts doc, M-6): normal access tokens
+ * (`dankdash.app`, used by iOS) and 60s socket tickets (`dankdash.socket`,
+ * minted by POST /v1/auth/socket-ticket for the portal). A ticket must carry
+ * `aexp`, the expiry of the access token it was exchanged for; the socket is
+ * disconnected at that moment (`sessionExpiresAt`), never later than an
+ * access token would have allowed.
  */
 import { deriveJwsAlgorithm } from '@dankdash/config';
 import { AuthError, ConfigError } from '@dankdash/types';
@@ -29,14 +36,22 @@ export interface RealtimeAccessTokenClaims {
   readonly sub: string;
   readonly sid: string;
   readonly role: string;
+  /** Authentication methods (`pwd`, `otp`); absent claim parses as ['pwd']. */
+  readonly amr: readonly string[];
   readonly iss: string;
   readonly aud: string;
   readonly iat: number;
   readonly exp: number;
+  /**
+   * Epoch seconds after which the socket must be dropped: `exp` for an access
+   * token, `aexp` (the backing access token's expiry) for a socket ticket.
+   */
+  readonly sessionExpiresAt: number;
 }
 
 const DEFAULT_ISSUER = 'dankdash';
 const DEFAULT_AUDIENCE = 'dankdash.app';
+export const SOCKET_TICKET_AUDIENCE = 'dankdash.socket';
 const CLOCK_SKEW_SECONDS = 30;
 
 export class RealtimeJwtVerifier {
@@ -59,7 +74,7 @@ export class RealtimeJwtVerifier {
       const decoded = jwt.verify(token, this.publicKey, {
         algorithms: [this.algorithm],
         issuer: this.issuer,
-        audience: this.audience,
+        audience: [this.audience, SOCKET_TICKET_AUDIENCE],
         clockTolerance: CLOCK_SKEW_SECONDS,
         complete: false,
       });
@@ -81,14 +96,22 @@ export class RealtimeJwtVerifier {
       ) {
         throw new AuthError('TOKEN_INVALID', 'token claims are malformed');
       }
+      const aud = claims['aud'];
+      const isTicket = aud === SOCKET_TICKET_AUDIENCE;
+      const aexp = claims['aexp'];
+      if (isTicket && typeof aexp !== 'number') {
+        throw new AuthError('TOKEN_INVALID', 'socket ticket is missing aexp');
+      }
       return {
         sub,
         sid,
         role,
+        amr: parseAmr(claims['amr']),
         iss: this.issuer,
-        aud: this.audience,
+        aud: isTicket ? SOCKET_TICKET_AUDIENCE : this.audience,
         iat,
         exp,
+        sessionExpiresAt: isTicket && typeof aexp === 'number' ? Math.min(aexp, exp + 3600) : exp,
       };
     } catch (err) {
       if (err instanceof AuthError) throw err;
@@ -101,6 +124,12 @@ export class RealtimeJwtVerifier {
       throw new AuthError('TOKEN_INVALID', 'access token verification failed', {}, err);
     }
   }
+}
+
+function parseAmr(value: unknown): readonly string[] {
+  if (!Array.isArray(value)) return ['pwd'];
+  const out = (value as readonly unknown[]).filter((v): v is string => v === 'pwd' || v === 'otp');
+  return out.length === 0 ? ['pwd'] : [...new Set(out)];
 }
 
 /**

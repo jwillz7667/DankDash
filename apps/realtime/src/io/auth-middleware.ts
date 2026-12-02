@@ -19,8 +19,18 @@
  * authorization (which driver, which dispensary) is the responsibility
  * of the per-namespace join handlers, which consult the membership
  * repository.
+ *
+ * Session lifetime (M-6), applied on every namespace:
+ *   - a revoked session (logout, refresh reuse, password reset, MFA change)
+ *     cannot connect;
+ *   - a privileged role (manager / owner / admin / superadmin) without the
+ *     `otp` authentication method cannot connect (H-15, mirrors the API);
+ *   - the socket joins `session:<sid>` so a `session_revoked` control
+ *     message drops it, and it is disconnected when its token (or, for a
+ *     socket ticket, the backing access token) expires.
  */
 import { AuthError, ConfigError, ForbiddenError } from '@dankdash/types';
+import { sessionRoom } from './rooms.js';
 import type { RealtimeAccessTokenClaims, RealtimeJwtVerifier } from '../auth/jwt.js';
 import type { Logger } from '@dankdash/config';
 import type { Namespace, Socket } from 'socket.io';
@@ -45,51 +55,112 @@ export interface AuthenticatedSocketData {
 
 const VENDOR_ROLES = new Set(['budtender', 'manager', 'owner']);
 const DRIVER_ROLE = 'driver';
+const PRIVILEGED_ROLES = new Set(['manager', 'owner', 'admin', 'superadmin']);
+/** setTimeout's ceiling; tokens never live this long, but clamp anyway. */
+const MAX_TIMER_MS = 2_147_483_647;
+
+/** Session-revocation lookup (backed by the `sessions` table). */
+export interface SessionRevocationLookup {
+  isSessionRevoked(sessionId: string, userId: string): Promise<boolean>;
+}
 
 export interface AuthMiddlewareOptions {
   readonly verifier: RealtimeJwtVerifier;
   readonly allowedRole: AllowedRole;
   readonly logger: Logger;
+  readonly sessions: SessionRevocationLookup;
+  /** Clock injection for tests. */
+  readonly now?: () => number;
 }
 
 export function createAuthMiddleware(options: AuthMiddlewareOptions) {
+  const now = options.now ?? ((): number => Date.now());
   return (socket: Socket, next: (err?: ExtendedError) => void): void => {
-    try {
-      const token = extractToken(socket);
-      if (token === null) {
-        throw new AuthError('UNAUTHENTICATED', 'missing auth token');
-      }
-      const claims = options.verifier.verify(token);
-      enforceRole(options.allowedRole, claims.role);
-      const data: AuthenticatedSocketData = {
-        claims,
-        namespaceRole: options.allowedRole,
-      };
-      // socket.data is `Record<string, unknown>` at the framework level; we
-      // narrow on read through `getSocketData`. Assignment must merge so
-      // a subsequent middleware (rate-limit, audit) can hang its own keys.
-      Object.assign(socket.data, data);
-      next();
-    } catch (err) {
-      const failure =
-        err instanceof AuthError || err instanceof ForbiddenError
-          ? err
-          : new AuthError('TOKEN_INVALID', 'unauthenticated', {}, err);
-      // Log at info — auth failures are routine (expired tokens, dropped
-      // sessions). The detail goes into the structured fields so a real
-      // attack pattern still shows up under aggregation.
-      options.logger.info(
-        {
-          event: 'realtime.auth.rejected',
-          code: failure.code,
-          remoteAddress: socket.handshake.address,
-          namespace: socket.nsp.name,
-        },
-        'realtime: auth rejected',
-      );
-      next(toExtendedError(failure));
-    }
+    authenticate(socket, options)
+      .then((claims) => {
+        const data: AuthenticatedSocketData = {
+          claims,
+          namespaceRole: options.allowedRole,
+        };
+        // socket.data is `Record<string, unknown>` at the framework level; we
+        // narrow on read through `getSocketData`. Assignment must merge so
+        // a subsequent middleware (rate-limit, audit) can hang its own keys.
+        Object.assign(socket.data, data);
+        void socket.join(sessionRoom(claims.sid));
+        scheduleExpiry(socket, claims, now, options.logger);
+        next();
+      })
+      .catch((err: unknown) => {
+        rejectConnection(socket, err, options.logger, next);
+      });
   };
+}
+
+async function authenticate(
+  socket: Socket,
+  options: AuthMiddlewareOptions,
+): Promise<RealtimeAccessTokenClaims> {
+  const token = extractToken(socket);
+  if (token === null) {
+    throw new AuthError('UNAUTHENTICATED', 'missing auth token');
+  }
+  const claims = options.verifier.verify(token);
+  enforceRole(options.allowedRole, claims.role);
+  if (PRIVILEGED_ROLES.has(claims.role) && !claims.amr.includes('otp')) {
+    throw new ForbiddenError('multi-factor authentication is required for this role', {
+      reason: 'MFA_ENROLLMENT_REQUIRED',
+    });
+  }
+  if (await options.sessions.isSessionRevoked(claims.sid, claims.sub)) {
+    throw new AuthError('TOKEN_REVOKED', 'session has been revoked');
+  }
+  return claims;
+}
+
+/** Drops the socket when its credential lapses (M-6). */
+function scheduleExpiry(
+  socket: Socket,
+  claims: RealtimeAccessTokenClaims,
+  now: () => number,
+  logger: Logger,
+): void {
+  const ms = Math.min(Math.max(claims.sessionExpiresAt * 1000 - now(), 0), MAX_TIMER_MS);
+  const timer = setTimeout(() => {
+    logger.info(
+      { event: 'realtime.auth.expired', userId: claims.sub, socketId: socket.id },
+      'realtime: token expired; disconnecting socket',
+    );
+    socket.disconnect(true);
+  }, ms);
+  timer.unref();
+  socket.once('disconnect', () => {
+    clearTimeout(timer);
+  });
+}
+
+function rejectConnection(
+  socket: Socket,
+  err: unknown,
+  logger: Logger,
+  next: (err?: ExtendedError) => void,
+): void {
+  const failure =
+    err instanceof AuthError || err instanceof ForbiddenError
+      ? err
+      : new AuthError('TOKEN_INVALID', 'unauthenticated', {}, err);
+  // Log at info — auth failures are routine (expired tokens, dropped
+  // sessions). The detail goes into the structured fields so a real
+  // attack pattern still shows up under aggregation.
+  logger.info(
+    {
+      event: 'realtime.auth.rejected',
+      code: failure.code,
+      remoteAddress: socket.handshake.address,
+      namespace: socket.nsp.name,
+    },
+    'realtime: auth rejected',
+  );
+  next(toExtendedError(failure));
 }
 
 export function getSocketData(socket: Socket): AuthenticatedSocketData {
@@ -142,7 +213,10 @@ function enforceRole(allowed: AllowedRole, claimRole: string): void {
 function toExtendedError(err: AuthError | ForbiddenError): ExtendedError {
   const out = new Error(err.message) as ExtendedError;
   out.name = err.name;
-  out.data = { code: err.code };
+  // A ForbiddenError may carry a more specific machine code in
+  // details.reason (e.g. MFA_ENROLLMENT_REQUIRED); surface it to the client.
+  const reason = err.details['reason'];
+  out.data = { code: typeof reason === 'string' ? reason : err.code };
   return out;
 }
 

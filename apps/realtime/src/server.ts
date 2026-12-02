@@ -14,6 +14,7 @@ import { Redis } from 'ioredis';
 import { Server as IoServer } from 'socket.io';
 import { decodePublicKey, RealtimeJwtVerifier } from './auth/jwt.js';
 import { createHealthRouter } from './http/health.js';
+import { startControlSubscriber } from './io/control-subscriber.js';
 import { registerCustomerNamespace } from './io/namespaces/customer.js';
 import { registerDriverNamespace } from './io/namespaces/driver.js';
 import { registerVendorNamespace } from './io/namespaces/vendor.js';
@@ -107,16 +108,19 @@ export async function buildServer(options: BuildServerOptions): Promise<Realtime
   const membership = resolveMembership(options);
   registerCustomerNamespace(io.of('/customer'), {
     verifier,
+    sessions: membership,
     logger: options.logger,
   });
   registerVendorNamespace(io.of('/vendor'), {
     verifier,
     membership,
+    sessions: membership,
     logger: options.logger,
   });
   registerDriverNamespace(io.of('/driver'), {
     verifier,
     membership,
+    sessions: membership,
     redis: streamClient,
     logger: options.logger,
     rateLimit: {
@@ -139,6 +143,14 @@ export async function buildServer(options: BuildServerOptions): Promise<Realtime
   await consumer.ensureGroup();
   consumer.start();
 
+  // Eviction channel (session revoked / staff removed). Dedicated
+  // connection: a subscribed client cannot run other commands.
+  const control = await startControlSubscriber({
+    subscriber: streamClient.duplicate(),
+    io,
+    logger: options.logger,
+  });
+
   async function listen(port: number): Promise<void> {
     await new Promise<void>((resolve, reject) => {
       const onError = (err: Error): void => {
@@ -157,6 +169,7 @@ export async function buildServer(options: BuildServerOptions): Promise<Realtime
 
   async function close(): Promise<void> {
     await consumer.stop();
+    await control.stop();
     // io.close() also closes the underlying httpServer that engine.io
     // attached to, so calling httpServer.close() afterwards raises
     // ERR_SERVER_NOT_RUNNING. Only fall back to a direct close if the

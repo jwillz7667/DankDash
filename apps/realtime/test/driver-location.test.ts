@@ -66,6 +66,7 @@ function makeMembership(
 ): { membership: MembershipRepository; calls: () => number } {
   let count = 0;
   const membership: MembershipRepository = {
+    isSessionRevoked: () => Promise.resolve(false),
     isStaffOfDispensary: () => Promise.resolve(false),
     listStaffDispensariesForUser: () => Promise.resolve([]),
     isDriver: () => Promise.resolve(true),

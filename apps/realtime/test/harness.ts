@@ -41,6 +41,10 @@ export interface SignTokenInput {
   readonly issuer?: string;
   /** Override aud similarly. */
   readonly audience?: string;
+  /** Authentication methods; defaults to ['pwd','otp'] (passes the MFA gate). */
+  readonly amr?: readonly string[];
+  /** Extra claims (e.g. `aexp` for a socket ticket). */
+  readonly extraClaims?: Record<string, unknown>;
 }
 
 export interface ConnectOptions {
@@ -76,6 +80,19 @@ export class InMemoryMembershipRepository implements MembershipRepository {
   private readonly drivers = new Map<string, string>();
   // Keyed by the driver's *user* id, mirroring `orders.driver_id`.
   private readonly activeDeliveries = new Map<string, ActiveDelivery>();
+  private readonly revokedSessions = new Set<string>();
+
+  revokeSession(sessionId: string): void {
+    this.revokedSessions.add(sessionId);
+  }
+
+  removeStaff(userId: string, dispensaryId: string): void {
+    this.staff.get(userId)?.delete(dispensaryId);
+  }
+
+  isSessionRevoked(sessionId: string): Promise<boolean> {
+    return Promise.resolve(this.revokedSessions.has(sessionId));
+  }
 
   addStaff(userId: string, dispensaryId: string): void {
     const set = this.staff.get(userId) ?? new Set<string>();
@@ -188,14 +205,18 @@ export async function createTestHarness(): Promise<TestHarness> {
     signToken(input) {
       const sid = input.sid ?? uuidv7();
       const ttl = input.ttlSeconds ?? 600;
-      return jwt.sign({ sid, role: input.role }, privateKey, {
-        algorithm: 'RS256',
-        subject: input.sub,
-        issuer: input.issuer ?? TOKEN_ISSUER,
-        audience: input.audience ?? TOKEN_AUDIENCE,
-        keyid: 'test',
-        expiresIn: ttl,
-      });
+      return jwt.sign(
+        { sid, role: input.role, amr: [...(input.amr ?? ['pwd', 'otp'])], ...input.extraClaims },
+        privateKey,
+        {
+          algorithm: 'RS256',
+          subject: input.sub,
+          issuer: input.issuer ?? TOKEN_ISSUER,
+          audience: input.audience ?? TOKEN_AUDIENCE,
+          keyid: 'test',
+          expiresIn: ttl,
+        },
+      );
     },
     async connect(namespace, opts) {
       const url = `http://127.0.0.1:${String(port)}${namespace}`;
