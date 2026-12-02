@@ -311,17 +311,112 @@ describe('auth-platform repositories (migration 0033)', () => {
       });
 
       const results = await Promise.all([
-        staff.mutateWithOwnerGuard(dispensaryId, rowA.id, { kind: 'role', role: 'manager' }),
-        staff.mutateWithOwnerGuard(dispensaryId, rowB.id, { kind: 'remove', at: new Date() }),
+        staff.mutateWithOwnerGuard(
+          dispensaryId,
+          rowA.id,
+          { kind: 'role', role: 'manager' },
+          { staffRole: 'owner' },
+        ),
+        staff.mutateWithOwnerGuard(
+          dispensaryId,
+          rowB.id,
+          { kind: 'remove', at: new Date() },
+          { staffRole: 'owner' },
+        ),
       ]);
       expect(results.map((r) => r.status).sort()).toEqual(['last_owner', 'ok']);
       const owners = await staff.countActiveByRole(dispensaryId, 'owner');
       expect(owners).toBe(1);
 
       expect(
-        (await staff.mutateWithOwnerGuard(dispensaryId, newId(), { kind: 'role', role: 'manager' }))
-          .status,
+        (
+          await staff.mutateWithOwnerGuard(
+            dispensaryId,
+            newId(),
+            { kind: 'role', role: 'manager' },
+            { staffRole: 'owner' },
+          )
+        ).status,
       ).toBe('not_found');
+    });
+
+    it('mutateWithOwnerGuard re-checks the owner-only rule on the locked row (L-14)', async () => {
+      const pool = getPool();
+      const staff = new DispensaryStaffRepository(pool.db);
+      const dispensaryId = newId();
+      await pool.sql.unsafe(
+        `INSERT INTO dispensaries (id, legal_name, license_number, license_type, license_issued_at,
+           license_expires_at, address_line1, city, region, postal_code, location, delivery_polygon,
+           hours_json)
+         SELECT $1::uuid, legal_name || ' rule', license_number || '-rule-' || substr($1::text, 1, 8),
+           license_type, license_issued_at, license_expires_at, address_line1, city, region,
+           postal_code, location, delivery_polygon, hours_json
+         FROM dispensaries WHERE id = $2::uuid`,
+        [dispensaryId, STP],
+      );
+      await staff.upsertAcceptedOwner({
+        dispensaryId,
+        userId: await makeUser('rule-owner'),
+        invitedBy: null,
+        at: new Date(),
+      });
+      const member = await staff.invite({
+        dispensaryId,
+        userId: await makeUser('rule-member'),
+        role: 'budtender',
+      });
+
+      // An owner promotes the member to owner while a manager's demotion,
+      // checked against the stale 'budtender' role, is queued behind it.
+      const results = await Promise.all([
+        staff.mutateWithOwnerGuard(
+          dispensaryId,
+          member.id,
+          { kind: 'role', role: 'owner' },
+          { staffRole: 'owner' },
+        ),
+        staff.mutateWithOwnerGuard(
+          dispensaryId,
+          member.id,
+          { kind: 'remove', at: new Date() },
+          { staffRole: 'manager' },
+        ),
+      ]);
+      // The two serialize on the row lock. Either the manager's removal ran
+      // first (legitimately, on a budtender row; the promotion then finds no
+      // active row), or the promotion ran first and the removal, seeing an
+      // owner row under the lock, is refused. Never both 'ok'.
+      const [row] = await pool.sql.unsafe<{ role: string; removed_at: Date | null }[]>(
+        `SELECT role, removed_at FROM dispensary_staff WHERE id = $1::uuid`,
+        [member.id],
+      );
+      const statuses = results.map((r) => r.status);
+      if (statuses[0] === 'ok') {
+        expect(statuses[1]).toBe('forbidden');
+        expect(row).toMatchObject({ role: 'owner', removed_at: null });
+      } else {
+        expect(statuses).toEqual(['not_found', 'ok']);
+        expect(row?.removed_at).not.toBeNull();
+      }
+
+      // Deterministic: a manager can never touch an owner row.
+      const owner = await staff.invite({
+        dispensaryId,
+        userId: await makeUser('rule-owner-2'),
+        role: 'owner',
+      });
+      for (const mutation of [
+        { kind: 'role', role: 'budtender' } as const,
+        { kind: 'remove', at: new Date() } as const,
+      ]) {
+        expect(
+          (
+            await staff.mutateWithOwnerGuard(dispensaryId, owner.id, mutation, {
+              staffRole: 'manager',
+            })
+          ).status,
+        ).toBe('forbidden');
+      }
     });
   });
 });

@@ -102,7 +102,14 @@ function inflateDispensary(row: DispensaryRow): Dispensary {
 export type GuardedStaffMutationResult =
   | { readonly status: 'ok'; readonly member: DispensaryStaffMember }
   | { readonly status: 'not_found' }
-  | { readonly status: 'last_owner' };
+  | { readonly status: 'last_owner' }
+  | { readonly status: 'forbidden' };
+
+/** The staff member performing a guarded mutation (L-14). */
+export interface GuardedStaffMutationActor {
+  /** The actor's per-dispensary role at the time of the request. */
+  readonly staffRole: StaffRole;
+}
 
 export type GuardedStaffMutation =
   | { readonly kind: 'role'; readonly role: StaffRole }
@@ -471,11 +478,18 @@ export class DispensaryStaffRepository extends BaseRepository {
    * accepted owners other than the target. Two concurrent demotions of the
    * last two owners therefore serialize: the second sees the first one's
    * committed demotion and is refused with `last_owner`.
+   *
+   * The owner-only rule (only an owner may change or remove an owner row) is
+   * also re-checked here against the LOCKED target, so a manager's demotion
+   * or removal that races an owner's concurrent promotion of the same member
+   * to `owner` is refused with `forbidden` instead of applying to what is
+   * now an owner row.
    */
   async mutateWithOwnerGuard(
     dispensaryId: string,
     staffId: string,
     mutation: GuardedStaffMutation,
+    actor: GuardedStaffMutationActor,
   ): Promise<GuardedStaffMutationResult> {
     return this.db.transaction(async (tx) => {
       await tx
@@ -502,6 +516,9 @@ export class DispensaryStaffRepository extends BaseRepository {
         )
         .for('update');
       if (target === undefined) return { status: 'not_found' } as const;
+      if (target.role === 'owner' && actor.staffRole !== 'owner') {
+        return { status: 'forbidden' } as const;
+      }
 
       const losesOwner =
         target.role === 'owner' &&
