@@ -75,6 +75,7 @@ export {
   PaymentTransactionsRepository,
   PayoutsRepository,
   RefundsRepository,
+  accountTypesForRecipient,
 } from './payments.repo.js';
 export {
   type PromoCodePatch,

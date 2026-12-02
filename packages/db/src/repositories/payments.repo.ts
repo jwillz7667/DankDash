@@ -1,5 +1,9 @@
 import { RepositoryError } from '@dankdash/types';
-import { and, desc, eq, gte, isNull, lt, sql, sum } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, inArray, isNull, lt, or, sql, sum } from 'drizzle-orm';
+import {
+  FAILED_TERMINAL_ORDER_STATUSES,
+  PAYMENT_STATUS_PREDECESSORS,
+} from '../domain/payment-status.js';
 import {
   type LedgerAccountType,
   type PaymentStatus,
@@ -7,10 +11,12 @@ import {
   type PayoutStatus,
   type RefundStatus,
 } from '../schema/enums.js';
+import { orders } from '../schema/orders.js';
 import {
   ledgerEntries,
   paymentMethods,
   paymentTransactions,
+  payoutLedgerAllocations,
   payouts,
   refunds,
   type LedgerEntry,
@@ -200,6 +206,13 @@ export class PaymentTransactionsRepository extends BaseRepository {
     return row;
   }
 
+  /**
+   * Forward-only compare-and-set status write (M-9). The UPDATE applies only
+   * when the row currently holds one of `PAYMENT_STATUS_PREDECESSORS[status]`,
+   * so a late or duplicate webhook can never regress a row (e.g. `authorized`
+   * over `settled`). Returns null when the row is missing OR the transition
+   * lost the race; callers that need to tell the two apart re-read the row.
+   */
   async updateStatus(
     id: string,
     status: PaymentStatus,
@@ -216,12 +229,97 @@ export class PaymentTransactionsRepository extends BaseRepository {
       >
     > = {},
   ): Promise<PaymentTransaction | null> {
+    const from = PAYMENT_STATUS_PREDECESSORS[status];
+    if (from.length === 0) return null;
     const [row] = await this.db
       .update(paymentTransactions)
       .set({ ...patch, status, updatedAt: new Date() })
+      .where(and(eq(paymentTransactions.id, id), inArray(paymentTransactions.status, [...from])))
+      .returning();
+    return row ?? null;
+  }
+
+  /**
+   * `SELECT … FOR UPDATE` on one payment row. The per-payment money lock: the
+   * refund paths, the settlement path and the failed-order reversal all take
+   * it before reading refunded totals or writing ledger legs for the payment,
+   * so concurrent writers serialise. Must run inside a transaction.
+   */
+  async lockById(id: string): Promise<PaymentTransaction | null> {
+    const [row] = await this.db
+      .select()
+      .from(paymentTransactions)
+      .where(eq(paymentTransactions.id, id))
+      .for('update')
+      .limit(1);
+    return row ?? null;
+  }
+
+  /** Lock every payment row of an order (newest first). Must run inside a transaction. */
+  async lockForOrder(orderId: string): Promise<readonly PaymentTransaction[]> {
+    return this.db
+      .select()
+      .from(paymentTransactions)
+      .where(eq(paymentTransactions.orderId, orderId))
+      .orderBy(desc(paymentTransactions.initiatedAt), desc(paymentTransactions.id))
+      .for('update');
+  }
+
+  /**
+   * Raise the ops review flag (M-9). The first flag wins the timestamp; the
+   * reason is overwritten with the latest cause so the queue shows why the row
+   * was last touched.
+   */
+  async flagForReview(id: string, reason: string, at: Date): Promise<PaymentTransaction | null> {
+    const [row] = await this.db
+      .update(paymentTransactions)
+      .set({
+        reviewRequiredAt: sql`COALESCE(${paymentTransactions.reviewRequiredAt}, ${at.toISOString()}::timestamptz)`,
+        reviewReason: reason,
+        updatedAt: new Date(),
+      })
       .where(eq(paymentTransactions.id, id))
       .returning();
     return row ?? null;
+  }
+
+  /**
+   * Work list for the failed-order reversal sweeper (H-10): aeropay payments
+   * whose order ended in a failed terminal state at least `quietBefore` ago and
+   * that still hold money — an uncanceled `initiated` / `authorized` payment,
+   * or a `settled` / `partially_refunded` one whose pending + completed refunds
+   * do not yet cover the charge. Oldest order update first, keyset-paginated
+   * on (orders.updated_at, payment id).
+   */
+  async listFailedOrderPaymentsNeedingReversal(input: {
+    readonly quietBefore: Date;
+    readonly limit: number;
+  }): Promise<readonly { readonly paymentId: string; readonly orderId: string }[]> {
+    const outstanding = sql<number>`COALESCE((
+      SELECT SUM(${refunds.amountCents}) FROM ${refunds}
+      WHERE ${refunds.orderId} = ${paymentTransactions.orderId}
+        AND ${refunds.status} IN ('pending', 'completed')
+    ), 0)`;
+    return this.db
+      .select({ paymentId: paymentTransactions.id, orderId: paymentTransactions.orderId })
+      .from(paymentTransactions)
+      .innerJoin(orders, eq(orders.id, paymentTransactions.orderId))
+      .where(
+        and(
+          eq(paymentTransactions.provider, 'aeropay'),
+          inArray(orders.status, [...FAILED_TERMINAL_ORDER_STATUSES]),
+          lt(orders.updatedAt, input.quietBefore),
+          or(
+            inArray(paymentTransactions.status, ['initiated', 'authorized']),
+            and(
+              inArray(paymentTransactions.status, ['settled', 'partially_refunded']),
+              sql`${outstanding} < ${paymentTransactions.amountCents}`,
+            ),
+          ),
+        ),
+      )
+      .orderBy(asc(orders.updatedAt), asc(paymentTransactions.id))
+      .limit(input.limit);
   }
 }
 
@@ -297,47 +395,121 @@ export class LedgerEntriesRepository extends BaseRepository {
   }
 
   /**
-   * Aggregate credits − debits for every distinct accountRef of a given
-   * accountType whose entries fall in the [periodStartUtc, periodEndUtc)
-   * window. Used by the daily payout job to compute per-dispensary or
-   * per-driver net earnings for the period in a single round trip.
-   *
-   * The window is half-open intentionally — `periodEndUtc` is the next
-   * day's 00:00 Central converted to UTC, so an entry whose occurredAt
-   * lands exactly at the boundary belongs to the *next* period, not this
-   * one. This mirrors how the payouts row's `period_end` is the exclusive
-   * upper bound on the date axis.
-   *
-   * Rows where accountRef IS NULL (platform_revenue, taxes, clearing) are
-   * skipped — they have no recipient and don't roll up into a payout.
+   * Every ledger entry that counts toward a recipient's payable balance and
+   * has not been paid by a payout yet (no `payout_ledger_allocations` row).
+   * Dispensaries are paid their `dispensary` credits net of `refund_reserve`
+   * drawdowns; drivers their `driver` credits net of cashout debits and tip
+   * clawbacks. The payout job and the driver cashout both read this inside
+   * the recipient lock; the sum `credit - debit` over the result is what the
+   * recipient is still owed (H-14, C-2).
    */
-  async netByAccountRefInWindow(
-    accountType: LedgerAccountType,
-    periodStartUtc: Date,
-    periodEndUtc: Date,
-  ): Promise<readonly { readonly accountRef: string; readonly netCents: number }[]> {
+  async listUnpaidForRecipient(
+    recipientType: PayoutRecipient,
+    recipientId: string,
+  ): Promise<readonly LedgerEntry[]> {
+    return this.db
+      .select()
+      .from(ledgerEntries)
+      .where(
+        and(
+          inArray(ledgerEntries.accountType, [...accountTypesForRecipient(recipientType)]),
+          eq(ledgerEntries.accountRef, recipientId),
+          sql`NOT EXISTS (SELECT 1 FROM ${payoutLedgerAllocations} a WHERE a.ledger_entry_id = ${ledgerEntries.id})`,
+        ),
+      )
+      .orderBy(asc(ledgerEntries.occurredAt), asc(ledgerEntries.id));
+  }
+
+  /**
+   * Distinct recipients that have at least one unpaid ledger entry — the
+   * payout job's work list. A recipient whose unpaid entries net to <= 0 still
+   * appears; the job carries that balance forward without creating a payout.
+   */
+  async listRecipientsWithUnpaidEntries(): Promise<
+    readonly { readonly recipientType: PayoutRecipient; readonly recipientId: string }[]
+  > {
     const rows = await this.db
-      .select({
+      .selectDistinct({
+        accountType: ledgerEntries.accountType,
         accountRef: ledgerEntries.accountRef,
-        debits: sum(ledgerEntries.debitCents).mapWith(Number),
-        credits: sum(ledgerEntries.creditCents).mapWith(Number),
       })
       .from(ledgerEntries)
       .where(
         and(
-          eq(ledgerEntries.accountType, accountType),
-          gte(ledgerEntries.occurredAt, periodStartUtc),
-          lt(ledgerEntries.occurredAt, periodEndUtc),
+          inArray(ledgerEntries.accountType, ['dispensary', 'refund_reserve', 'driver']),
           sql`${ledgerEntries.accountRef} IS NOT NULL`,
+          sql`NOT EXISTS (SELECT 1 FROM ${payoutLedgerAllocations} a WHERE a.ledger_entry_id = ${ledgerEntries.id})`,
         ),
-      )
-      .groupBy(ledgerEntries.accountRef);
-    return rows.flatMap((row) =>
-      row.accountRef === null
-        ? []
-        : [{ accountRef: row.accountRef, netCents: row.credits - row.debits }],
+      );
+    const seen = new Set<string>();
+    const out: { recipientType: PayoutRecipient; recipientId: string }[] = [];
+    for (const row of rows) {
+      if (row.accountRef === null) continue;
+      const recipientType: PayoutRecipient = row.accountType === 'driver' ? 'driver' : 'dispensary';
+      const key = `${recipientType}:${row.accountRef}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ recipientType, recipientId: row.accountRef });
+    }
+    return out.sort((a, b) =>
+      a.recipientType === b.recipientType
+        ? a.recipientId.localeCompare(b.recipientId)
+        : a.recipientType.localeCompare(b.recipientType),
     );
   }
+
+  /**
+   * Driver earnings parked on the held driver account (`driver` with a null
+   * ref) for an order: the tip and delivery fee of an order that settled
+   * before a driver was assigned (Payments M9). Positive = still held.
+   */
+  async heldDriverCentsForOrder(orderId: string): Promise<number> {
+    const [row] = await this.db
+      .select({
+        net: sql<string>`COALESCE(SUM(${ledgerEntries.creditCents}) - SUM(${ledgerEntries.debitCents}), 0)`,
+      })
+      .from(ledgerEntries)
+      .where(
+        and(
+          eq(ledgerEntries.orderId, orderId),
+          eq(ledgerEntries.accountType, 'driver'),
+          isNull(ledgerEntries.accountRef),
+        ),
+      );
+    return Number(row?.net ?? '0');
+  }
+
+  /**
+   * Orders whose driver earnings are still parked on the held account although
+   * a driver has delivered them — the sweeper's backstop for a missed
+   * delivered-event assignment.
+   */
+  async listOrdersWithHeldDriverEarnings(
+    limit: number,
+  ): Promise<readonly { readonly orderId: string }[]> {
+    return this.db
+      .select({ orderId: orders.id })
+      .from(ledgerEntries)
+      .innerJoin(orders, eq(orders.id, ledgerEntries.orderId))
+      .where(
+        and(
+          eq(ledgerEntries.accountType, 'driver'),
+          isNull(ledgerEntries.accountRef),
+          sql`${orders.driverId} IS NOT NULL`,
+          inArray(orders.status, ['delivered', 'disputed']),
+        ),
+      )
+      .groupBy(orders.id)
+      .having(sql`SUM(${ledgerEntries.creditCents}) - SUM(${ledgerEntries.debitCents}) > 0`)
+      .limit(limit);
+  }
+}
+
+/** Ledger account types that roll up into a recipient's payable balance. */
+export function accountTypesForRecipient(
+  recipientType: PayoutRecipient,
+): readonly LedgerAccountType[] {
+  return recipientType === 'driver' ? ['driver'] : ['dispensary', 'refund_reserve'];
 }
 
 export class PayoutsRepository extends BaseRepository {
@@ -389,19 +561,49 @@ export class PayoutsRepository extends BaseRepository {
    * `processing` the moment dispatch stamps `initiated_at` + the upstream
    * `aeropay_payout_ref`, so the `initiated_at` predicate both bounds the
    * age and (by construction) selects only rows that carry a ref to poll
-   * Aeropay with. Ordered oldest-first so the longest-stranded payouts
-   * are reconciled first under the batch limit.
+   * Aeropay with.
    *
-   * Served by `payouts_status_idx` on `(status, scheduled_for)` for the
-   * status filter; the `initiated_at` comparison is a cheap residual on
-   * the small `processing` slice.
+   * Keyset-paginated on `(initiated_at, id)`: pass the last row of a page as
+   * `after` to read the next one. The reconciliation job walks every page in a
+   * tick, so a block of permanently failing rows at the head of the list can
+   * no longer starve the rows behind it (Workers L1).
    */
-  async listStuckProcessing(initiatedBefore: Date, limit = 200): Promise<readonly Payout[]> {
+  async listStuckProcessing(
+    initiatedBefore: Date,
+    limit = 200,
+    after: { readonly initiatedAt: Date; readonly id: string } | null = null,
+  ): Promise<readonly Payout[]> {
+    const cursor =
+      after === null
+        ? undefined
+        : or(
+            gt(payouts.initiatedAt, after.initiatedAt),
+            and(eq(payouts.initiatedAt, after.initiatedAt), gt(payouts.id, after.id)),
+          );
     return this.db
       .select()
       .from(payouts)
-      .where(and(eq(payouts.status, 'processing'), lt(payouts.initiatedAt, initiatedBefore)))
-      .orderBy(payouts.initiatedAt)
+      .where(
+        and(eq(payouts.status, 'processing'), lt(payouts.initiatedAt, initiatedBefore), cursor),
+      )
+      .orderBy(asc(payouts.initiatedAt), asc(payouts.id))
+      .limit(limit);
+  }
+
+  /**
+   * `pending` payouts created before `createdBefore`: rows whose dispatch never
+   * completed (the process died between insert and the Aeropay call, or
+   * between the call and the status write) and cashouts created while the
+   * recipient had no bank on file. The payout job's sweeper re-dispatches them
+   * with the same `payout:<id>` idempotency key, so a call that already
+   * reached Aeropay coalesces instead of paying twice (M-26).
+   */
+  async listStalePending(createdBefore: Date, limit = 200): Promise<readonly Payout[]> {
+    return this.db
+      .select()
+      .from(payouts)
+      .where(and(eq(payouts.status, 'pending'), lt(payouts.createdAt, createdBefore)))
+      .orderBy(asc(payouts.createdAt), asc(payouts.id))
       .limit(limit);
   }
 
@@ -415,114 +617,129 @@ export class PayoutsRepository extends BaseRepository {
   }
 
   /**
-   * Insert a payout row, or return the existing row that already covers
-   * the same (recipient_type, recipient_id, period_start, period_end).
-   * Backs the daily payout job's idempotency — a redeploy or worker
-   * restart re-firing the cron for the same calendar day is a no-op
-   * rather than a duplicate-row error.
-   *
-   * Returns `{ payout, created }` so the caller can decide whether to
-   * issue the upstream Aeropay payout (`created === true`) or skip it
-   * (the prior run already initiated and the upstream call has its own
-   * idempotency key — re-calling would be safe but wasteful).
+   * Serialise every balance read-then-write for one payout recipient: the
+   * nightly payout job and a driver cashout both read the recipient's unpaid
+   * ledger entries and then create a payout against them. Takes a
+   * transaction-scoped advisory lock keyed on the recipient, plus a row lock on
+   * the driver row for drivers (C-2). Must run inside a transaction.
    */
-  async createIfAbsent(
-    input: Omit<NewPayout, 'id'> & { readonly id?: string },
-  ): Promise<{ readonly payout: Payout; readonly created: boolean }> {
-    const candidate = { ...input, id: input.id ?? newId() };
-    const inserted = await this.db
-      .insert(payouts)
-      .values(candidate)
-      .onConflictDoNothing({
-        target: [
-          payouts.recipientType,
-          payouts.recipientId,
-          payouts.periodStart,
-          payouts.periodEnd,
-        ],
-      })
-      .returning();
-    if (inserted[0] !== undefined) {
-      return { payout: inserted[0], created: true };
+  async lockRecipient(recipientType: PayoutRecipient, recipientId: string): Promise<void> {
+    await this.db.execute(
+      sql`SELECT pg_advisory_xact_lock(hashtextextended(${`payout-recipient:${recipientType}:${recipientId}`}, 0))`,
+    );
+    if (recipientType === 'driver') {
+      await this.db.execute(sql`SELECT 1 FROM drivers WHERE user_id = ${recipientId} FOR UPDATE`);
     }
-    const [existing] = await this.db
-      .select()
-      .from(payouts)
-      .where(
-        and(
-          eq(payouts.recipientType, candidate.recipientType),
-          eq(payouts.recipientId, candidate.recipientId),
-          eq(payouts.periodStart, candidate.periodStart),
-          eq(payouts.periodEnd, candidate.periodEnd),
-        ),
-      )
-      .limit(1);
-    if (existing === undefined) {
-      throw new RepositoryError(
-        `payouts.createIfAbsent: conflict on insert but no existing row found for ${candidate.recipientType} ${candidate.recipientId} ${candidate.periodStart}..${candidate.periodEnd}`,
-      );
-    }
-    return { payout: existing, created: false };
   }
 
-  async updateStatus(
+  /**
+   * Mark `ledgerEntryIds` as paid by `payoutId`. Every id must be newly
+   * allocated: a conflict means another payout already claimed one of the
+   * entries, which the recipient lock is supposed to make impossible, so the
+   * caller's transaction is rolled back rather than paying a partial set.
+   */
+  async allocateEntries(payoutId: string, ledgerEntryIds: readonly string[]): Promise<void> {
+    if (ledgerEntryIds.length === 0) return;
+    const inserted = await this.db
+      .insert(payoutLedgerAllocations)
+      .values(ledgerEntryIds.map((ledgerEntryId) => ({ ledgerEntryId, payoutId })))
+      .onConflictDoNothing({ target: payoutLedgerAllocations.ledgerEntryId })
+      .returning({ ledgerEntryId: payoutLedgerAllocations.ledgerEntryId });
+    if (inserted.length !== ledgerEntryIds.length) {
+      throw new RepositoryError(
+        `payouts.allocateEntries: ${String(ledgerEntryIds.length - inserted.length)} ledger ` +
+          `entries were already allocated to another payout (payout ${payoutId})`,
+      );
+    }
+  }
+
+  /** Ledger entry ids a payout paid. */
+  async listAllocatedEntryIds(payoutId: string): Promise<readonly string[]> {
+    const rows = await this.db
+      .select({ id: payoutLedgerAllocations.ledgerEntryId })
+      .from(payoutLedgerAllocations)
+      .where(eq(payoutLedgerAllocations.payoutId, payoutId));
+    return rows.map((r) => r.id);
+  }
+
+  /**
+   * Compare-and-set status write: applies only while the row holds one of
+   * `from`. Returns the updated row, or null when the row is missing or
+   * another writer moved it first. Every payout status change goes through
+   * this (or `failAndRelease`) so the webhook, the reconciliation cron and the
+   * dispatch path can never clobber each other.
+   */
+  async transitionStatus(
     id: string,
-    status: PayoutStatus,
+    from: readonly PayoutStatus[],
+    to: PayoutStatus,
     patch: Partial<
       Pick<NewPayout, 'initiatedAt' | 'completedAt' | 'aeropayPayoutRef' | 'failureReason'>
     > = {},
   ): Promise<Payout | null> {
     const [row] = await this.db
       .update(payouts)
-      .set({ ...patch, status, updatedAt: new Date() })
-      .where(eq(payouts.id, id))
+      .set({ ...patch, status: to, updatedAt: new Date() })
+      .where(and(eq(payouts.id, id), inArray(payouts.status, [...from])))
       .returning();
     return row ?? null;
   }
 
   /**
-   * Total of `net_cents` already paid out (or in-flight) for a recipient.
-   * Used by the driver cashout flow to compute available balance =
-   * lifetime delivery earnings - paid-out / in-flight payouts. Failed +
-   * canceled rows are excluded so a previous failure doesn't double-lock
-   * the same funds.
+   * Fail a payout and give its money back to the recipient's unpaid balance,
+   * atomically:
+   *   1. compare-and-set the row to `failed` (only from `from`);
+   *   2. delete its allocation rows, so the entries it was paying become
+   *      unpaid again and the next payout run pays them;
+   *   3. reverse any ledger legs written against the payout itself (a driver
+   *      cashout's debit), so a failed cashout restores the driver's balance.
+   * Returns null (and changes nothing) when the CAS loses. Opens a savepoint
+   * when called inside an outer transaction.
    */
-  async sumOutstandingFor(recipientType: PayoutRecipient, recipientId: string): Promise<number> {
-    const [row] = await this.db
-      .select({
-        total: sql<string>`COALESCE(SUM(${payouts.netCents}), 0)`,
-      })
-      .from(payouts)
-      .where(
-        and(
-          eq(payouts.recipientType, recipientType),
-          eq(payouts.recipientId, recipientId),
-          sql`${payouts.status} NOT IN ('failed', 'canceled')`,
-        ),
-      );
-    return Number(row?.total ?? '0');
-  }
-
-  /**
-   * Number of payout rows persisted for a recipient. Used by the
-   * driver cashout flow to derive a per-row `period_start` offset so
-   * the `(recipient_type, recipient_id, period_start, period_end)`
-   * unique constraint — designed for the daily payout job's
-   * idempotency — does not block legitimate ad-hoc cashout requests
-   * from the driver app.
-   *
-   * A future windowed payout job will own the period_* columns
-   * outright; this counter is the Phase 20 shim while ad-hoc cashout
-   * is the only writer.
-   */
-  async countForRecipient(recipientType: PayoutRecipient, recipientId: string): Promise<number> {
-    const [row] = await this.db
-      .select({
-        total: sql<string>`COUNT(*)`,
-      })
-      .from(payouts)
-      .where(and(eq(payouts.recipientType, recipientType), eq(payouts.recipientId, recipientId)));
-    return Number(row?.total ?? '0');
+  async failAndRelease(
+    id: string,
+    from: readonly PayoutStatus[],
+    failureReason: string,
+  ): Promise<Payout | null> {
+    return this.db.transaction(async (tx) => {
+      const [row] = await tx
+        .update(payouts)
+        .set({ status: 'failed', failureReason, updatedAt: new Date() })
+        .where(and(eq(payouts.id, id), inArray(payouts.status, [...from])))
+        .returning();
+      if (row === undefined) return null;
+      await tx.delete(payoutLedgerAllocations).where(eq(payoutLedgerAllocations.payoutId, id));
+      const legs = await tx
+        .select({
+          accountType: ledgerEntries.accountType,
+          accountRef: ledgerEntries.accountRef,
+          net: sql<string>`SUM(${ledgerEntries.debitCents}) - SUM(${ledgerEntries.creditCents})`,
+        })
+        .from(ledgerEntries)
+        .where(eq(ledgerEntries.payoutId, id))
+        .groupBy(ledgerEntries.accountType, ledgerEntries.accountRef);
+      const now = new Date();
+      const reversal = legs.flatMap((leg) => {
+        const net = Number(leg.net);
+        if (net === 0) return [];
+        return [
+          {
+            id: newId(),
+            payoutId: id,
+            accountType: leg.accountType,
+            accountRef: leg.accountRef,
+            debitCents: net < 0 ? -net : 0,
+            creditCents: net > 0 ? net : 0,
+            description: `Payout ${id} failed (${failureReason}) — reversal`,
+            occurredAt: now,
+          },
+        ];
+      });
+      if (reversal.length > 0) {
+        await tx.insert(ledgerEntries).values(reversal);
+      }
+      return row;
+    });
   }
 }
 
@@ -550,11 +767,15 @@ export class RefundsRepository extends BaseRepository {
   }
 
   /**
-   * Approval enforces separation of duties — the same user cannot both
-   * initiate and approve. The DB-level CHECK is the ultimate guard; this
-   * pre-flight prevents a needless round trip.
+   * Record an admin approval with a compare-and-set (M-7): only a `pending`
+   * refund that nobody has approved yet can be approved, so two admins racing
+   * on the same refund produce exactly one approval (and one finalize). The
+   * same user cannot both initiate and approve — the DB-level CHECK is the
+   * ultimate guard; the pre-flight here avoids a raw constraint error.
+   * Returns null when the row is missing, no longer pending, or already
+   * approved.
    */
-  async approve(id: string, approverUserId: string): Promise<Refund | null> {
+  async approveIfPending(id: string, approverUserId: string): Promise<Refund | null> {
     const existing = await this.findById(id);
     if (existing === null) return null;
     if (existing.initiatedBy === approverUserId) {
@@ -565,27 +786,32 @@ export class RefundsRepository extends BaseRepository {
     const [row] = await this.db
       .update(refunds)
       .set({ approvedBy: approverUserId })
-      .where(eq(refunds.id, id))
-      .returning();
-    return row ?? null;
-  }
-
-  async updateStatus(
-    id: string,
-    status: RefundStatus,
-    patch: Partial<Pick<NewRefund, 'providerRef' | 'completedAt'>> = {},
-  ): Promise<Refund | null> {
-    const [row] = await this.db
-      .update(refunds)
-      .set({ ...patch, status })
-      .where(eq(refunds.id, id))
+      .where(and(eq(refunds.id, id), eq(refunds.status, 'pending'), isNull(refunds.approvedBy)))
       .returning();
     return row ?? null;
   }
 
   /**
-   * Total refunded for an order across all completed refunds. Used by the
-   * payments service to enforce "total refunds ≤ original charge".
+   * Compare-and-set status write: applies only while the row holds `from`.
+   * Finalize moves `pending → completed` (or `pending → failed`) through this,
+   * so two concurrent finalizers of one refund write the ledger legs once.
+   */
+  async transitionStatus(
+    id: string,
+    from: RefundStatus,
+    to: RefundStatus,
+    patch: Partial<Pick<NewRefund, 'providerRef' | 'completedAt'>> = {},
+  ): Promise<Refund | null> {
+    const [row] = await this.db
+      .update(refunds)
+      .set({ ...patch, status: to })
+      .where(and(eq(refunds.id, id), eq(refunds.status, from)))
+      .returning();
+    return row ?? null;
+  }
+
+  /**
+   * Total refunded for an order across all completed refunds.
    */
   async totalRefundedCents(orderId: string): Promise<number> {
     const [row] = await this.db
@@ -593,5 +819,20 @@ export class RefundsRepository extends BaseRepository {
       .from(refunds)
       .where(and(eq(refunds.orderId, orderId), eq(refunds.status, 'completed')));
     return row?.total ?? 0;
+  }
+
+  /**
+   * Refund budget already spoken for on an order: completed refunds plus
+   * pending ones still waiting for approval or finalization (M-7). New refunds
+   * are validated against `charge - committed`, under the payment row lock, so
+   * parallel requests cannot together exceed the charge and splitting a large
+   * refund into many small ones still counts toward the auto-approve limit.
+   */
+  async committedCents(orderId: string): Promise<number> {
+    const [row] = await this.db
+      .select({ total: sql<string>`COALESCE(SUM(${refunds.amountCents}), 0)` })
+      .from(refunds)
+      .where(and(eq(refunds.orderId, orderId), inArray(refunds.status, ['pending', 'completed'])));
+    return Number(row?.total ?? '0');
   }
 }

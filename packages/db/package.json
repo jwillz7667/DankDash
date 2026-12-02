@@ -42,6 +42,7 @@
   },
   "dependencies": {
     "@dankdash/config": "workspace:^",
+    "@dankdash/pricing": "workspace:^",
     "@dankdash/types": "workspace:^",
     "@testcontainers/postgresql": "^11.14.0",
     "decimal.js": "^10.6.0",

@@ -19,6 +19,7 @@
  * Kept framework-free (no Drizzle, no NestJS) so both the API and the
  * worker — which share no runtime, only `@dankdash/db` — can consume it.
  */
+import { PaymentError } from '@dankdash/types';
 import { type PayoutStatus } from '../schema/enums.js';
 
 /** The two terminal states a processing payout can settle into. */
@@ -48,4 +49,40 @@ export function resolvePayoutTerminalTransition(
   if (current === 'processing') return { kind: 'apply' };
   if (current === target) return { kind: 'replay' };
   return { kind: 'conflict' };
+}
+
+/**
+ * The `period_start` / `period_end` instants sent to Aeropay with a payout.
+ * Derived only from the persisted row so every dispatch of the same payout —
+ * the first attempt, the cashout gateway, and the stale-pending sweeper's
+ * retry — sends an identical body under the same `payout:<id>` idempotency
+ * key (M-26). The values are informational upstream; UTC midnight of each
+ * stored date keeps them deterministic without a timezone dependency here.
+ */
+export function payoutUpstreamWindow(payout: {
+  readonly periodStart: string;
+  readonly periodEnd: string;
+}): { readonly periodStart: Date; readonly periodEnd: Date } {
+  return {
+    periodStart: new Date(`${payout.periodStart}T00:00:00.000Z`),
+    periodEnd: new Date(`${payout.periodEnd}T00:00:00.000Z`),
+  };
+}
+
+const DEFINITIVE_REJECTION_CODES: ReadonlySet<string> = new Set([
+  'PAYMENT_DECLINED',
+  'PAYMENT_METHOD_INVALID',
+  'PAYMENT_AMOUNT_MISMATCH',
+]);
+
+/**
+ * True when a payout dispatch error proves the provider did NOT create the
+ * payout (a 402/404/422-class rejection). Anything else — a timeout, a 5xx, a
+ * malformed response — is indeterminate: the payout may exist upstream, so
+ * the row must stay `pending` and be retried with the same idempotency key,
+ * never failed-and-released (which would let the next run pay the same money
+ * under a new key; Workers M-26 / Payments L1).
+ */
+export function isDefinitivePayoutRejection(err: unknown): boolean {
+  return err instanceof PaymentError && DEFINITIVE_REJECTION_CODES.has(err.code);
 }

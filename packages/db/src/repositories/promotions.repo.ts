@@ -140,6 +140,21 @@ export class PromoRedemptionsRepository extends BaseRepository {
     return row;
   }
 
+  /**
+   * Release the redemption an order consumed. Called when the order ends in a
+   * state the customer never received goods for (canceled, rejected,
+   * payment_failed, dispatch_failed), so the global and per-user caps count
+   * only redemptions that actually bought something (L-7). Idempotent: a
+   * second call finds no row and returns null.
+   */
+  async releaseForOrder(orderId: string): Promise<PromoRedemption | null> {
+    const [row] = await this.db
+      .delete(promoRedemptions)
+      .where(eq(promoRedemptions.orderId, orderId))
+      .returning();
+    return row ?? null;
+  }
+
   /** Total redemptions of a promo across all users. */
   async countForPromo(promoId: string): Promise<number> {
     const [row] = await this.db
