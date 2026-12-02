@@ -105,3 +105,32 @@ Privileged roles = `manager`, `owner`, `admin`, `superadmin` (budtender, custome
   post-commit and marks the row dispatched; a drain loop emits anything left undispatched.
   Listeners must therefore be idempotent per `(orderId, toStatus, eventId)`.
 - `OrderTransitionedEvent` gains `eventId` (the `order_events` row id).
+
+## Row-level security (owner: rls, migration 0035)
+
+- Every pool states its RLS default. `createPoolFromEnv(env, logger, { rlsContext })` now takes a
+  required third argument; API, workers, realtime, seed and the migration runner pass
+  `rlsContext: 'system'`. `createPool({ rlsContext })` defaults to `'none'`, and a session with no
+  context sees **no** rows of the RLS tables (fail closed). Any new process or script that reads
+  tenant tables must pass `'system'` or run its work inside `withRlsScope(...)`.
+- RLS tables (all `FORCE ROW LEVEL SECURITY`, policies apply to every role): `orders`,
+  `order_items`, `cart_items`, `dispensary_listings`, `dispensary_staff`, `payouts`,
+  `payment_transactions`, `promo_codes`, `promo_redemptions`. A migration adding tenant data
+  adds its own policy using `public.dankdash_rls_dispensary_row(<dispensary uuid>)` or
+  `public.dankdash_rls_order_row(<order uuid>)` and FORCEs RLS.
+- GUCs (transaction-local, written only by `@dankdash/db`): `app.rls_context` in
+  `system | vendor | user`; `app.current_dispensary_id` (when set, binds every dispensary-owned
+  row whatever the context); `app.current_user_id` (when set, binds `cart_items`).
+- The API sets the scope per request in `DbRlsScopeInterceptor` (global, registered by
+  `DrizzleModule`): vendor routes run in `vendor` scope for the `X-Dispensary-Id` dispensary,
+  other authenticated non-admin principals in `user` scope, admins/public on the `system`
+  default. Services do not set GUCs themselves.
+- Deviation from the work-package brief (request-scoped transaction): scopes are request-scoped
+  but transactions are not. Inside a scope each statement, or each `db.transaction`, runs in its
+  own transaction that starts with `SET LOCAL`. One transaction per request would move existing
+  commit points (e.g. a refund marked `failed` before a `PaymentError` would roll back with the
+  error, and `OrderTransitionedEvent` would fire before its order commits).
+- Production and staging refuse to boot as a SUPERUSER or BYPASSRLS role
+  (`DATABASE_ROLE_UNSAFE`). Role setup: `docs/runbooks/database-roles.md`. The integration suites
+  of `apps/api` (whole suite) and `apps/workers` (payout job) run app code as a non-superuser
+  role created by `TestDatabase.createAppRole()`; fixtures keep the superuser `TEST_DATABASE_URL`.

@@ -98,6 +98,29 @@ Socket.io server reflects any request origin, so set it to the portal's
 production origin(s) before launch; the JWT handshake is the primary
 gate but the origin allow-list is defense in depth.
 
+### Database roles (row-level security)
+
+The `${{postgis.DATABASE_URL}}` reference above connects as Railway's
+`postgres` **superuser**, and a superuser skips every row-level security
+policy. Since migration `0035_rls_enforcement` the services must connect as
+dedicated roles instead, and the API, realtime and workers **refuse to boot
+in production or staging** as a SUPERUSER or BYPASSRLS role:
+
+| Service    | Role             | Why                                                                         |
+| ---------- | ---------------- | --------------------------------------------------------------------------- |
+| `api`      | `dankdash_app`   | DML only, not the owner, NOSUPERUSER NOBYPASSRLS: RLS always applies        |
+| `realtime` | `dankdash_app`   | same                                                                        |
+| `workers`  | `dankdash_owner` | owns the schema; partition maintenance runs DDL. Still bound by RLS (FORCE) |
+| migrations | `dankdash_owner` | creates and alters schema objects                                           |
+
+Creating the roles, transferring ownership and building the per-service
+URLs is a one-time procedure: `docs/runbooks/database-roles.md`. Do it
+before the first production deploy that includes migration 0035. For these
+services `DATABASE_URL` is therefore a literal URL with the role's
+credentials (host, port and database from the `postgis` service), stored in
+the Railway secret manager, not the bare `${{postgis.DATABASE_URL}}`
+reference.
+
 ### Application secrets
 
 Secrets owned by the user (not derivable from Railway's own services):
