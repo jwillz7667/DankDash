@@ -90,7 +90,9 @@ export type PromoRejectionReason =
   | 'wrong_dispensary'
   | 'min_subtotal'
   | 'exhausted'
-  | 'already_used';
+  | 'already_used'
+  /** The code exists and is live but cannot discount this cart (e.g. free delivery at a $0 fee). */
+  | 'not_applicable';
 
 export type PromoEvaluation =
   | {

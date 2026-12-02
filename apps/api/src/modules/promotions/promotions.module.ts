@@ -19,6 +19,7 @@ import { DispensariesModule } from '../dispensaries/dispensaries.module.js';
 import { VendorContextGuard } from '../listings/vendor/vendor-context.guard.js';
 import { AdminPromotionsController } from './admin/admin-promotions.controller.js';
 import { AdminPromotionsService } from './admin/admin-promotions.service.js';
+import { PromoRedemptionReleaseListener } from './promo-redemption-release.listener.js';
 import { VendorPromotionsController } from './vendor/vendor-promotions.controller.js';
 import { VendorPromotionsService } from './vendor/vendor-promotions.service.js';
 import type { PromotionsScopedRepos } from './promotions-repos.js';
@@ -42,10 +43,22 @@ const adminPromotionsServiceProvider: FactoryProvider<AdminPromotionsService> = 
     new AdminPromotionsService(db, promotionsReposFactory),
 };
 
+const promoRedemptionReleaseListenerProvider: FactoryProvider<PromoRedemptionReleaseListener> = {
+  provide: PromoRedemptionReleaseListener,
+  inject: [DRIZZLE_DB],
+  useFactory: (db: Database): PromoRedemptionReleaseListener =>
+    new PromoRedemptionReleaseListener(new PromoRedemptionsRepository(db)),
+};
+
 @Module({
   imports: [AuthModule, DispensariesModule],
   controllers: [VendorPromotionsController, AdminPromotionsController],
-  providers: [vendorPromotionsServiceProvider, adminPromotionsServiceProvider, VendorContextGuard],
+  providers: [
+    vendorPromotionsServiceProvider,
+    adminPromotionsServiceProvider,
+    promoRedemptionReleaseListenerProvider,
+    VendorContextGuard,
+  ],
   exports: [VendorPromotionsService, AdminPromotionsService],
 })
 export class PromotionsModule {}

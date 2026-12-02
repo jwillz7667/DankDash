@@ -620,14 +620,25 @@ describe('CartService — promo codes', () => {
     });
   });
 
-  it('rejects a dispensary-scoped promo for a different dispensary', async () => {
+  it('rejects another dispensary’s promo exactly like an unknown code (no existence oracle)', async () => {
     const rig = makeRig();
     rig.carts.seed(makeCart());
     seedItem(rig, 5000, 1);
     rig.promoCodes.seed(makePromo({ scope: 'dispensary', dispensaryId: 'other-disp' }));
 
-    await expect(rig.service.applyPromo(USER_ID, CART_ID, 'SAVE10')).rejects.toMatchObject({
-      code: 'PROMO_WRONG_DISPENSARY',
+    const wrongStore = await rig.service
+      .applyPromo(USER_ID, CART_ID, 'SAVE10')
+      .catch((e: unknown) => e);
+    const unknown = await rig.service
+      .applyPromo(USER_ID, CART_ID, 'NOPE99')
+      .catch((e: unknown) => e);
+    expect(wrongStore).toMatchObject({
+      code: 'PROMO_NOT_FOUND',
+      message: 'This promo code is not valid',
+    });
+    expect(unknown).toMatchObject({
+      code: 'PROMO_NOT_FOUND',
+      message: 'This promo code is not valid',
     });
   });
 

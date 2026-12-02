@@ -9,7 +9,7 @@
  * violation:
  *   - percent:       value in [1, 100]
  *   - fixed_amount:  value > 0 (cents)
- *   - free_delivery: value = 0
+ *   - free_delivery: refused while the delivery fee is fixed at 0
  *   - maxDiscountCents may only be set for a percent code (it caps the % cut)
  *   - endsAt, when present, must be after startsAt
  *
@@ -56,11 +56,15 @@ export const CreatePromoRequestSchema = z
         message: 'fixed_amount value must be a positive number of cents',
       });
     }
-    if (data.type === 'free_delivery' && data.value !== 0) {
+    if (data.type === 'free_delivery') {
+      // Delivery fees are structurally 0 in this build, so a free_delivery
+      // code could only ever discount $0 while still consuming a redemption
+      // (L-7). Refused until delivery fees exist; evaluation also rejects
+      // any legacy free_delivery code while the fee is 0.
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
-        path: ['value'],
-        message: 'free_delivery value must be 0',
+        path: ['type'],
+        message: 'free_delivery promos are unavailable while delivery is free',
       });
     }
     if (data.maxDiscountCents != null && data.type !== 'percent') {

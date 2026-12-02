@@ -123,3 +123,52 @@ describe('evaluatePromo — acceptance', () => {
     expect(result.ok).toBe(true);
   });
 });
+
+describe('evaluatePromo — dispensary-funded cap (H-13)', () => {
+  it('caps a 90% dispensary promo at subtotal minus the platform fee', () => {
+    // 5000 subtotal, 15% fee = 750 → the dispensary can fund at most 4250.
+    expect(
+      evaluatePromo(
+        promo({ scope: 'dispensary', dispensaryId: 'disp-1', value: 90 }),
+        ctx({ subtotalCents: 5000 }),
+      ),
+    ).toEqual({ ok: true, promoId: 'promo-1', discountCents: 4250, fundedBy: 'dispensary' });
+  });
+
+  it('caps a fixed dispensary promo larger than the cap', () => {
+    const result = evaluatePromo(
+      promo({ scope: 'dispensary', dispensaryId: 'disp-1', type: 'fixed_amount', value: 4900 }),
+      ctx({ subtotalCents: 5000 }),
+    );
+    expect(result).toEqual({
+      ok: true,
+      promoId: 'promo-1',
+      discountCents: 4250,
+      fundedBy: 'dispensary',
+    });
+  });
+
+  it('does not cap a platform-funded promo (the platform absorbs it)', () => {
+    const result = evaluatePromo(promo({ value: 90 }), ctx({ subtotalCents: 5000 }));
+    expect(result).toEqual({
+      ok: true,
+      promoId: 'promo-1',
+      discountCents: 4500,
+      fundedBy: 'platform',
+    });
+  });
+});
+
+describe('evaluatePromo — free_delivery at a $0 fee (L-7)', () => {
+  it('rejects free_delivery as not_applicable while the delivery fee is 0', () => {
+    expect(
+      evaluatePromo(promo({ type: 'free_delivery', value: 0 }), ctx({ deliveryFeeCents: 0 })),
+    ).toEqual({ ok: false, reason: 'not_applicable' });
+  });
+
+  it('accepts free_delivery once a delivery fee exists', () => {
+    expect(
+      evaluatePromo(promo({ type: 'free_delivery', value: 0 }), ctx({ deliveryFeeCents: 700 })),
+    ).toEqual({ ok: true, promoId: 'promo-1', discountCents: 700, fundedBy: 'platform' });
+  });
+});
