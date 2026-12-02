@@ -337,7 +337,10 @@ export class AuthService {
    * `JwtAuthGuard` verifies the JWT without a DB session lookup, so an
    * unbacked session id is correct here.
    */
-  async issueCheckoutSession(userId: string): Promise<CheckoutSession> {
+  async issueCheckoutSession(
+    userId: string,
+    amr: readonly AuthMethod[] = AMR_PASSWORD,
+  ): Promise<CheckoutSession> {
     const user = await this.users.findById(userId);
     if (user === null) {
       throw new AuthError(
@@ -352,7 +355,9 @@ export class AuthService {
       userId: user.id,
       sessionId: uuidv7(),
       role: user.role,
-      amr: AMR_PASSWORD,
+      // The issuing session's methods, carried in the hand-off claims (H-15):
+      // an MFA session's privileged user keeps passing the MFA gate.
+      amr,
     });
     return {
       accessToken,

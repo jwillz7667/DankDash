@@ -38,6 +38,7 @@
 import { Body, Controller, HttpCode, HttpStatus, Post, Req, UseGuards } from '@nestjs/common';
 import { Public } from '../../common/decorators/public.decorator.js';
 import { RateLimit } from '../../common/decorators/rate-limit.decorator.js';
+import { AMR_PASSWORD } from './auth-methods.js';
 import { AuthService, type AuthRequestContext } from './auth.service.js';
 import { AllowWithoutMfa } from './decorators/allow-without-mfa.decorator.js';
 import { CurrentUser } from './decorators/current-user.decorator.js';
@@ -188,7 +189,13 @@ export class AuthController {
     @CurrentUser() user: AuthenticatedUser,
     @Body() body: CheckoutHandoffRequestDto,
   ): Promise<CheckoutHandoffResponse> {
-    return this.checkoutHandoff.issue(user.userId, body.cartId, body.deliveryAddressId);
+    // The checkout session inherits this session's amr (H-15).
+    return this.checkoutHandoff.issue(
+      user.userId,
+      body.cartId,
+      body.deliveryAddressId,
+      user.amr ?? AMR_PASSWORD,
+    );
   }
 
   /**
@@ -206,7 +213,7 @@ export class AuthController {
     @Body() body: CheckoutHandoffExchangeRequestDto,
   ): Promise<CheckoutHandoffExchangeResponse> {
     const claims = await this.checkoutHandoff.consume(body.handoff);
-    const session = await this.auth.issueCheckoutSession(claims.userId);
+    const session = await this.auth.issueCheckoutSession(claims.userId, claims.amr);
     return {
       accessToken: session.accessToken,
       tokenType: 'Bearer',

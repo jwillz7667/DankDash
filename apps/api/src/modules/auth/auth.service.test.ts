@@ -513,6 +513,13 @@ describe('AuthService.issueCheckoutSession', () => {
     expect(claims.amr).toEqual(['pwd']);
   });
 
+  it('carries the issuing session amr so an MFA admin passes the gate (H-15)', async () => {
+    const rig = makeRig();
+    rig.users.put(makeTestUser({ id: 'admin_co', role: 'admin', status: 'active' }));
+    const session = await rig.service.issueCheckoutSession('admin_co', ['pwd', 'otp']);
+    expect(rig.jwt.verifyAccessToken(session.accessToken).amr).toEqual(['pwd', 'otp']);
+  });
+
   it('rejects missing, banned, suspended or deleted users', async () => {
     const rig = makeRig();
     rig.users.put(makeTestUser({ id: 'b', status: 'banned' }));
