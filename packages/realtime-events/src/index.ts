@@ -30,3 +30,11 @@ export {
   type PublishRealtimeEventInput,
   type DecodedStreamEntry,
 } from './stream.js';
+
+export {
+  LOCATION_BOUNDS,
+  boundLocationField,
+  lenientLocationField,
+  strictLocationField,
+  type LocationBoundedField,
+} from './location-bounds.js';
