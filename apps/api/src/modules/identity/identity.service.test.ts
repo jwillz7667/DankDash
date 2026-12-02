@@ -50,6 +50,9 @@ function makeUser(overrides: Partial<User> = {}): User {
     kycProviderRef: null,
     mfaEnabled: false,
     mfaSecretEnc: null,
+    mfaPendingSecretEnc: null,
+    mfaPendingExpiresAt: null,
+    mfaLastUsedStep: null,
     lastLoginAt: null,
     createdAt: now,
     updatedAt: now,
@@ -60,7 +63,7 @@ function makeUser(overrides: Partial<User> = {}): User {
 
 class FakeUsers implements Pick<
   UsersRepository,
-  'findById' | 'create' | 'update' | 'markKycVerified' | 'recordLogin'
+  'findById' | 'create' | 'update' | 'markKycVerified' | 'recordLogin' | 'promoteRole'
 > {
   public readonly rows = new Map<string, User>();
 
@@ -87,13 +90,27 @@ class FakeUsers implements Pick<
     return Promise.resolve(next);
   }
 
-  markKycVerified(id: string, provider: string, providerRef: string): Promise<User | null> {
+  /** Mirrors the repository's conditional UPDATE (ref match, status rule). */
+  markKycVerified(
+    id: string,
+    input: { provider: string; providerRef: string; dateOfBirth: string },
+  ): Promise<User | null> {
+    const existing = this.rows.get(id);
+    if (existing?.kycProviderRef !== input.providerRef || existing.deletedAt !== null) {
+      return Promise.resolve(null);
+    }
     return this.update(id, {
       kycVerifiedAt: new Date('2026-05-18T12:00:00.000Z'),
-      kycProvider: provider,
-      kycProviderRef: providerRef,
-      status: 'active',
+      kycProvider: input.provider,
+      dateOfBirth: input.dateOfBirth,
+      status: existing.status === 'pending_kyc' ? 'active' : existing.status,
     });
+  }
+
+  promoteRole(id: string, to: User['role'], from: readonly User['role'][]): Promise<User | null> {
+    const existing = this.rows.get(id);
+    if (existing === undefined || !from.includes(existing.role)) return Promise.resolve(null);
+    return this.update(id, { role: to });
   }
 
   recordLogin(_id: string, _at: Date): Promise<void> {
@@ -116,8 +133,23 @@ class FakePersona implements Pick<PersonaService, 'createInquiry'> {
   }
 }
 
-class FakeStaff implements Pick<DispensaryStaffRepository, 'listActiveForUser'> {
+class FakeStaff implements Pick<DispensaryStaffRepository, 'listActiveForUser' | 'acceptInvite'> {
   public readonly byUser = new Map<string, DispensaryStaffMember[]>();
+
+  acceptInvite(
+    dispensaryId: string,
+    userId: string,
+    at: Date,
+  ): Promise<DispensaryStaffMember | null> {
+    const rows = this.byUser.get(userId) ?? [];
+    const idx = rows.findIndex(
+      (r) => r.dispensaryId === dispensaryId && r.removedAt === null && r.acceptedAt === null,
+    );
+    if (idx < 0) return Promise.resolve(null);
+    const next = { ...rows[idx]!, acceptedAt: at };
+    rows[idx] = next;
+    return Promise.resolve(next);
+  }
 
   seed(userId: string, ...rows: DispensaryStaffMember[]): void {
     this.byUser.set(userId, [...(this.byUser.get(userId) ?? []), ...rows]);
@@ -128,11 +160,20 @@ class FakeStaff implements Pick<DispensaryStaffRepository, 'listActiveForUser'> 
   }
 }
 
-class FakeDispensaries implements Pick<DispensariesRepository, 'findById'> {
+class FakeDispensaries implements Pick<DispensariesRepository, 'findById' | 'findAccessState'> {
   public readonly rows = new Map<string, Dispensary>();
 
   seed(row: Dispensary): void {
     this.rows.set(row.id, row);
+  }
+
+  findAccessState(
+    id: string,
+  ): Promise<{ status: Dispensary['status']; deletedAt: Date | null } | null> {
+    const row = this.rows.get(id);
+    return Promise.resolve(
+      row === undefined ? null : { status: row.status, deletedAt: row.deletedAt },
+    );
   }
 
   findById(id: string): Promise<Dispensary | null> {
@@ -283,6 +324,15 @@ describe('IdentityService.startKyc', () => {
     expect(rig.persona.lastUserId).toBeNull();
   });
 
+  it('refuses to open another paid inquiry for an already verified user (L-7)', async () => {
+    const rig = makeRig();
+    rig.users.seed(makeUser({ id: 'u1', kycVerifiedAt: new Date() }));
+    await expect(rig.service.startKyc('u1')).rejects.toMatchObject({
+      code: 'KYC_ALREADY_VERIFIED',
+    });
+    expect(rig.persona.lastUserId).toBeNull();
+  });
+
   it('propagates Persona errors unchanged', async () => {
     const rig = makeRig();
     rig.users.seed(makeUser({ id: 'u1' }));
@@ -327,6 +377,34 @@ describe('IdentityService.applyKycOutcome', () => {
     expect(row?.kycProvider).toBe('persona');
     expect(row?.kycProviderRef).toBe('inq_abc123');
     expect(row?.dateOfBirth).toBe('1989-06-15');
+  });
+
+  it('on kyc.completed for a stale inquiry: changes nothing (L-4)', async () => {
+    await rig.service.applyKycOutcome({
+      type: 'kyc.completed',
+      eventId: 'evt_stale',
+      userId: 'u1',
+      inquiryId: 'inq_OLD',
+      dateOfBirth: '1970-01-01',
+    });
+    const row = rig.users.rows.get('u1');
+    expect(row?.status).toBe('pending_kyc');
+    expect(row?.kycVerifiedAt).toBeNull();
+    expect(row?.dateOfBirth).toBe('1990-01-01');
+  });
+
+  it('on kyc.completed for a suspended or banned user: never reactivates (L-4)', async () => {
+    for (const status of ['suspended', 'banned'] as const) {
+      rig.users.seed(makeUser({ id: 'u2', status, kycProviderRef: 'inq_x' }));
+      await rig.service.applyKycOutcome({
+        type: 'kyc.completed',
+        eventId: 'evt_x',
+        userId: 'u2',
+        inquiryId: 'inq_x',
+        dateOfBirth: '1989-06-15',
+      });
+      expect(rig.users.rows.get('u2')?.status).toBe(status);
+    }
   });
 
   it('on kyc.failed: leaves the user row untouched so they can retry', async () => {
@@ -460,6 +538,8 @@ describe('IdentityService.listDispensaries', () => {
     expect(res).toEqual({
       memberships: [
         {
+          dispensaryId: 'd1',
+          dispensaryName: 'North Loop',
           id: 'd1',
           displayName: 'North Loop',
           staffRole: 'manager',
@@ -540,19 +620,23 @@ describe('IdentityService.listDispensaries', () => {
     expect(res.memberships.map((m) => m.id)).toEqual(['d_live']);
   });
 
-  it('filters out memberships whose dispensary is not in status=active', async () => {
+  it('keeps onboarding and active dispensaries, drops paused and terminated ones', async () => {
     const rig = makeRig();
     rig.dispensaries.seed(makeDispensary({ id: 'd_onb', dba: 'Onboarding', status: 'onboarding' }));
     rig.dispensaries.seed(makeDispensary({ id: 'd_live', dba: 'Live', status: 'active' }));
+    rig.dispensaries.seed(makeDispensary({ id: 'd_paused', dba: 'Paused', status: 'paused' }));
+    rig.dispensaries.seed(makeDispensary({ id: 'd_term', dba: 'Term', status: 'terminated' }));
     rig.staff.seed(
       'u1',
       makeStaff({ id: 's1', dispensaryId: 'd_onb', userId: 'u1' }),
       makeStaff({ id: 's2', dispensaryId: 'd_live', userId: 'u1' }),
+      makeStaff({ id: 's3', dispensaryId: 'd_paused', userId: 'u1' }),
+      makeStaff({ id: 's4', dispensaryId: 'd_term', userId: 'u1' }),
     );
 
     const res = await rig.service.listDispensaries('u1');
 
-    expect(res.memberships.map((m) => m.id)).toEqual(['d_live']);
+    expect(res.memberships.map((m) => m.id).sort()).toEqual(['d_live', 'd_onb']);
   });
 
   it('returns an empty list when the user has no memberships at all', async () => {
@@ -570,5 +654,59 @@ describe('IdentityService.listDispensaries', () => {
     const res = await rig.service.listDispensaries('u1');
 
     expect(res.memberships).toEqual([]);
+  });
+});
+
+describe('IdentityService.acceptInvite (C-6)', () => {
+  function seedInvite(
+    rig: TestRig,
+    role: DispensaryStaffMember['role'],
+    userRole: User['role'],
+  ): void {
+    rig.users.seed(makeUser({ id: 'u1', role: userRole }));
+    rig.dispensaries.seed(makeDispensary({ id: 'd1', status: 'onboarding' }));
+    rig.staff.seed(
+      'u1',
+      makeStaff({ id: 's1', dispensaryId: 'd1', userId: 'u1', role, acceptedAt: null }),
+    );
+  }
+
+  it('accepts the pending invite and promotes a customer to the staff role', async () => {
+    const rig = makeRig();
+    seedInvite(rig, 'manager', 'customer');
+    const res = await rig.service.acceptInvite('u1', 'd1');
+    expect(res.dispensaryId).toBe('d1');
+    expect(res.staffRole).toBe('manager');
+    expect(res.acceptedAt).toMatch(/Z$/u);
+    expect(rig.users.rows.get('u1')?.role).toBe('manager');
+  });
+
+  it('raises a lower vendor role but never demotes or touches admin roles', async () => {
+    const up = makeRig();
+    seedInvite(up, 'owner', 'budtender');
+    await up.service.acceptInvite('u1', 'd1');
+    expect(up.users.rows.get('u1')?.role).toBe('owner');
+
+    const down = makeRig();
+    seedInvite(down, 'budtender', 'owner');
+    await down.service.acceptInvite('u1', 'd1');
+    expect(down.users.rows.get('u1')?.role).toBe('owner');
+
+    const admin = makeRig();
+    seedInvite(admin, 'owner', 'admin');
+    await admin.service.acceptInvite('u1', 'd1');
+    expect(admin.users.rows.get('u1')?.role).toBe('admin');
+  });
+
+  it('404s when there is no pending invite, it was already accepted, or the store is closed', async () => {
+    const rig = makeRig();
+    seedInvite(rig, 'budtender', 'customer');
+    await rig.service.acceptInvite('u1', 'd1');
+    await expect(rig.service.acceptInvite('u1', 'd1')).rejects.toBeInstanceOf(NotFoundError);
+    await expect(rig.service.acceptInvite('u1', 'd_missing')).rejects.toBeInstanceOf(NotFoundError);
+    const paused = makeRig();
+    seedInvite(paused, 'budtender', 'customer');
+    paused.dispensaries.seed(makeDispensary({ id: 'd1', status: 'paused' }));
+    await expect(paused.service.acceptInvite('u1', 'd1')).rejects.toBeInstanceOf(NotFoundError);
   });
 });

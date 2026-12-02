@@ -52,6 +52,8 @@ class FakeIdentityService {
   nextDispensaries: DispensaryMembershipsResponse = {
     memberships: [
       {
+        dispensaryId: '01935f3d-0000-7000-8000-0000000000d1',
+        dispensaryName: 'North Loop',
         id: '01935f3d-0000-7000-8000-0000000000d1',
         displayName: 'North Loop',
         staffRole: 'manager',

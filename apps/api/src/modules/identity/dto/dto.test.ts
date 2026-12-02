@@ -92,6 +92,8 @@ describe('MeResponseSchema', () => {
 
 describe('DispensaryMembershipSchema', () => {
   const sample = {
+    dispensaryId: '01906c93-7ad0-7c5e-be19-9a8e0f37c4f8',
+    dispensaryName: 'North Loop',
     id: '01906c93-7ad0-7c5e-be19-9a8e0f37c4f8',
     displayName: 'North Loop',
     staffRole: 'manager' as const,
@@ -133,6 +135,8 @@ describe('DispensaryMembershipsResponseSchema', () => {
     const sample = {
       memberships: [
         {
+          dispensaryId: '01906c93-7ad0-7c5e-be19-9a8e0f37c4f8',
+          dispensaryName: 'A',
           id: '01906c93-7ad0-7c5e-be19-9a8e0f37c4f8',
           displayName: 'A',
           staffRole: 'owner' as const,
@@ -140,6 +144,8 @@ describe('DispensaryMembershipsResponseSchema', () => {
           joinedAt: '2026-04-02T00:00:00.000Z',
         },
         {
+          dispensaryId: '01906c93-7ad0-7c5e-be19-9a8e0f37c4f9',
+          dispensaryName: 'B',
           id: '01906c93-7ad0-7c5e-be19-9a8e0f37c4f9',
           displayName: 'B',
           staffRole: 'budtender' as const,
