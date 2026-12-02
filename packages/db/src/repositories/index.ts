@@ -11,10 +11,14 @@ export {
 export { AuditLogRepository } from './audit.repo.js';
 export { CartItemsRepository, CartsRepository, CART_TTL_MS } from './cart.repo.js';
 export {
+  DISPENSARY_LISTING_ACTIVE_SKU_UNIQUE,
   DispensaryListingsRepository,
+  GOVERNED_PRODUCT_COLUMNS,
   ProductCategoriesRepository,
   ProductLabResultsRepository,
   ProductsRepository,
+  type AdminProductOwnership,
+  type GovernedProductColumn,
 } from './catalog.repo.js';
 export {
   AgeVerificationsRepository,
