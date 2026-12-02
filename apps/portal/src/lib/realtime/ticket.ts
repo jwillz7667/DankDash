@@ -48,7 +48,13 @@ export async function fetchSocketTicket(fetchImpl: typeof fetch = fetch): Promis
   if (!response.ok) {
     throw new RealtimeTicketError(response.status);
   }
-  const parsed = TicketResponseSchema.safeParse(await response.json());
+  let body: unknown;
+  try {
+    body = await response.json();
+  } catch (error) {
+    throw new RealtimeTicketError(502, { reason: 'ticket response is not JSON' }, error);
+  }
+  const parsed = TicketResponseSchema.safeParse(body);
   if (!parsed.success) {
     throw new RealtimeTicketError(502, { reason: 'malformed ticket response' });
   }

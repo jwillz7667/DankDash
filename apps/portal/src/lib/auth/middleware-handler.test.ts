@@ -156,4 +156,21 @@ describe('createPortalMiddleware (L-8 refresh persistence)', () => {
     const cleared = res.headers.getSetCookie().find((c) => c.startsWith(`${COOKIE}=;`));
     expect(cleared).toBeDefined();
   });
+
+  it('answers portal API calls with JSON 401/403 instead of an HTML redirect', async () => {
+    const middleware = middlewareWith(refreshFetch());
+    const anon = await middleware(await requestWithSession('/api/portal/realtime/ticket', null));
+    expect(anon.status).toBe(401);
+    expect(anon.headers.get('location')).toBeNull();
+    expect(await anon.json()).toMatchObject({ error: { code: 'UNAUTHENTICATED' } });
+
+    const pending = await middleware(
+      await requestWithSession(
+        '/api/portal/realtime/ticket',
+        sessionToken({ mfaRequired: true, accessTokenExpiresAt: '2099-01-01T00:00:00Z' }),
+      ),
+    );
+    expect(pending.status).toBe(403);
+    expect(await pending.json()).toMatchObject({ error: { code: 'SESSION_STEP_REQUIRED' } });
+  });
 });

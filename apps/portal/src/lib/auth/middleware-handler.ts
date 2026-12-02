@@ -29,6 +29,7 @@ import { NextResponse, type NextRequest } from 'next/server';
 import { createLogger } from '../log.js';
 import { buildContentSecurityPolicy, generateNonce, type CspOptions } from '../security/csp.js';
 import {
+  LOGIN_PATH,
   routeRequest,
   SESSION_COOKIE_NAMES,
   type MiddlewareSession,
@@ -167,6 +168,23 @@ export function createPortalMiddleware(
         );
       }
       response = NextResponse.next({ request: { headers: forwarded } });
+    } else if (path.startsWith('/api/')) {
+      // A fetch() to a portal route handler must get a machine-readable
+      // refusal, not a redirect to an HTML page it would follow and then
+      // fail to parse.
+      const unauthenticated = decision.to === LOGIN_PATH;
+      response = NextResponse.json(
+        {
+          error: unauthenticated
+            ? { code: 'UNAUTHENTICATED', message: 'sign in required', details: {} }
+            : {
+                code: 'SESSION_STEP_REQUIRED',
+                message: 'finish the pending sign-in step first',
+                details: { next: decision.to },
+              },
+        },
+        { status: unauthenticated ? 401 : 403, headers: { 'Cache-Control': 'no-store' } },
+      );
     } else {
       const target = new URL(decision.to, req.nextUrl);
       if (decision.callbackUrl !== undefined) {
