@@ -267,7 +267,15 @@ public struct DriverShiftFeature: Sendable {
   public static let idleLocationPublishInterval: TimeInterval = 30
   public static let idleLocationPublishDistanceMeters: Double = 150
 
-  public init() {}
+  /// Demand heatmap overlay. Off by default: the backend has no
+  /// `GET /v1/driver/heatmap` route, so polling it every 60s only burned a
+  /// request (and a 404) per minute per online driver. Flip on once the
+  /// endpoint ships.
+  public let isDemandHeatmapEnabled: Bool
+
+  public init(isDemandHeatmapEnabled: Bool = false) {
+    self.isDemandHeatmapEnabled = isDemandHeatmapEnabled
+  }
 
   public var body: some ReducerOf<Self> {
     Reduce { state, action in
@@ -606,10 +614,20 @@ public struct DriverShiftFeature: Sendable {
         return .none
 
       case .batterySnapshotChanged(let snapshot):
+        let wasThrottling = state.batterySnapshot.shouldThrottleForBattery
         state.batterySnapshot = snapshot
-        let nextMode: LocationUpdateMode = snapshot.shouldThrottleForBattery
+        // Significant-change monitoring only delivers fixes with Always
+        // authorization. Under While-Using it goes silent, so a low-battery
+        // driver would stop reporting position entirely; keep standard
+        // updates instead and tell the driver how to get the power saving.
+        let canUseSignificantChange = Self.allowsSignificantChange(state.locationAuth)
+        let wantsThrottle = snapshot.shouldThrottleForBattery
+        let nextMode: LocationUpdateMode = wantsThrottle && canUseSignificantChange
           ? .significantChange
           : .standard(accuracy: .balanced)
+        if wantsThrottle, !wasThrottling, !canUseSignificantChange, state.isOnline {
+          state.errorBanner = Self.batterySaverNeedsAlwaysMessage
+        }
         guard nextMode != state.locationMode, state.isOnline else {
           state.locationMode = nextMode
           return .none
@@ -620,7 +638,7 @@ public struct DriverShiftFeature: Sendable {
         }
 
       case .heatmapTick:
-        guard let coord = state.currentCoordinate else { return .none }
+        guard isDemandHeatmapEnabled, let coord = state.currentCoordinate else { return .none }
         return .run { [heatmapAPI] send in
           do {
             let cells = try await heatmapAPI.getHeatmap(near: coord)
@@ -925,6 +943,21 @@ public struct DriverShiftFeature: Sendable {
     }
   }
 
+  // MARK: - Battery saver
+
+  static let batterySaverNeedsAlwaysMessage =
+    "Battery is low. Allow \"Always\" location access in Settings so DankDasher can save power while you're online."
+
+  /// `startMonitoringSignificantLocationChanges` requires Always
+  /// authorization. The collapsed `.authorized` case may be While-Using,
+  /// so it does not qualify.
+  static func allowsSignificantChange(_ status: LocationAuthorizationStatus) -> Bool {
+    switch status {
+    case .authorizedAlways: true
+    case .authorized, .authorizedWhenInUse, .denied, .restricted, .notDetermined: false
+    }
+  }
+
   // MARK: - Idle location publish gate
 
   /// Decide whether an incoming fix warrants an online-idle publish.
@@ -1088,7 +1121,7 @@ public struct DriverShiftFeature: Sendable {
   private func startSideEffects(currentCoordinate: Coordinate?) -> Effect<Action> {
     .merge(
       observeLocationStream(),
-      startHeatmapTimer(seededCoordinate: currentCoordinate),
+      isDemandHeatmapEnabled ? startHeatmapTimer(seededCoordinate: currentCoordinate) : .none,
       startHeartbeatTimer(),
       observeOfferStream(),
       observeDispatchEvents(),

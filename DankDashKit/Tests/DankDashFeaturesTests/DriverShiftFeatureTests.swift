@@ -642,6 +642,38 @@ final class DriverShiftFeatureTests: XCTestCase {
 
   // MARK: - Battery-aware mode switch
 
+  /// L-6: significant-change monitoring delivers nothing under While-Using
+  /// authorization, so a low battery keeps standard updates and warns.
+  func test_batterySnapshot_lowLevel_whenInUse_keepsStandardAndWarns() async {
+    let lowBattery = BatterySnapshot(level: 0.15, state: .unplugged, isLowPowerModeEnabled: false)
+    let setModes = LockIsolated<[LocationUpdateMode]>([])
+    let store = TestStore(
+      initialState: DriverShiftFeature.State(
+        driver: Self.passedDriver(currentStatus: .online),
+        activeShift: Self.openShift(),
+        locationAuth: .authorizedWhenInUse,
+        locationMode: .standard(accuracy: .balanced)
+      )
+    ) {
+      DriverShiftFeature()
+    } withDependencies: {
+      Self.disableDependencies(&$0)
+      $0.backgroundLocationClient.setUpdateMode = { mode in setModes.withValue { $0.append(mode) } }
+    }
+
+    await store.send(.batterySnapshotChanged(lowBattery)) {
+      $0.batterySnapshot = lowBattery
+      $0.errorBanner = DriverShiftFeature.batterySaverNeedsAlwaysMessage
+    }
+    await store.finish()
+    XCTAssertEqual(setModes.value, [], "standard updates stay on; no switch to significant-change")
+
+    // A further low-battery tick does not re-raise the banner.
+    await store.send(.errorBannerDismissed) { $0.errorBanner = nil }
+    let lower = BatterySnapshot(level: 0.10, state: .unplugged, isLowPowerModeEnabled: false)
+    await store.send(.batterySnapshotChanged(lower)) { $0.batterySnapshot = lower }
+  }
+
   func test_batterySnapshot_lowLevel_flipsToSignificantChange() async {
     let lowBattery = BatterySnapshot(level: 0.15, state: .unplugged, isLowPowerModeEnabled: false)
     let setModes = Locker<[LocationUpdateMode]>(value: [])
@@ -649,6 +681,7 @@ final class DriverShiftFeatureTests: XCTestCase {
       initialState: DriverShiftFeature.State(
         driver: Self.passedDriver(currentStatus: .online),
         activeShift: Self.openShift(),
+        locationAuth: .authorizedAlways,
         locationMode: .standard(accuracy: .balanced)
       )
     ) {
@@ -718,7 +751,7 @@ final class DriverShiftFeatureTests: XCTestCase {
         currentCoordinate: Coordinate(latitude: 44.97, longitude: -93.26)
       )
     ) {
-      DriverShiftFeature()
+      DriverShiftFeature(isDemandHeatmapEnabled: true)
     } withDependencies: {
       Self.disableDependencies(&$0)
       $0.driverHeatmapAPIClient = DriverHeatmapAPIClient(
@@ -745,7 +778,7 @@ final class DriverShiftFeatureTests: XCTestCase {
         currentCoordinate: Coordinate(latitude: 44.97, longitude: -93.26)
       )
     ) {
-      DriverShiftFeature()
+      DriverShiftFeature(isDemandHeatmapEnabled: true)
     } withDependencies: {
       Self.disableDependencies(&$0)
       // The convenience overload wraps the closure; throwing an APIError
@@ -767,11 +800,35 @@ final class DriverShiftFeatureTests: XCTestCase {
 
   func test_heatmapTick_noCoordinate_isNoOp() async {
     let store = TestStore(initialState: DriverShiftFeature.State()) {
-      DriverShiftFeature()
+      DriverShiftFeature(isDemandHeatmapEnabled: true)
     } withDependencies: {
       Self.disableDependencies(&$0)
     }
     await store.send(.heatmapTick)
+  }
+
+  /// I-2: the backend has no heatmap route, so the overlay is off by
+  /// default and a tick never reaches the network.
+  func test_heatmapTick_flagOffByDefault_neverCallsAPI() async {
+    let calls = LockIsolated(0)
+    let store = TestStore(
+      initialState: DriverShiftFeature.State(
+        currentCoordinate: Coordinate(latitude: 44.97, longitude: -93.26)
+      )
+    ) {
+      DriverShiftFeature()
+    } withDependencies: {
+      Self.disableDependencies(&$0)
+      $0.driverHeatmapAPIClient = DriverHeatmapAPIClient(
+        getHeatmap: { _, _ in
+          calls.withValue { $0 += 1 }
+          return []
+        }
+      )
+    }
+    await store.send(.heatmapTick)
+    XCTAssertEqual(calls.value, 0)
+    XCTAssertFalse(DriverShiftFeature().isDemandHeatmapEnabled)
   }
 
   // MARK: - Heartbeat tick
