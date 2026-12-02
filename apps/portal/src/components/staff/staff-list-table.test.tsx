@@ -126,7 +126,7 @@ describe('StaffListTable role gating', () => {
 });
 
 describe('StaffListTable invite flow', () => {
-  it('invites a new member and merges them into the roster', async () => {
+  it('invites (202, no row) and re-lists the roster to show the pending invitee', async () => {
     const newMember = member({
       id: 'new-1',
       userId: 'u-new',
@@ -134,8 +134,13 @@ describe('StaffListTable invite flow', () => {
       acceptedAt: null,
       role: 'manager',
     });
-    const invite = vi.fn(async (_input: InviteStaffInput) => newMember);
-    renderTable([], makeActions({ invite }));
+    const invite = vi.fn(async (input: InviteStaffInput) => ({
+      status: 'invited' as const,
+      email: input.email,
+      role: input.role,
+    }));
+    const list = vi.fn(async () => [newMember]);
+    renderTable([], makeActions({ invite, list }));
 
     fireEvent.change(screen.getByLabelText('Email'), {
       target: { value: 'invitee@example.com' },

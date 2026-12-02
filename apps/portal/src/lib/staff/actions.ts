@@ -23,6 +23,7 @@ import {
   patchVendorStaffRole,
   removeVendorStaff,
   type InviteStaffInput,
+  type InviteStaffResult,
   type PatchStaffInput,
   type VendorStaffMember,
 } from '../api/vendor-staff.js';
@@ -42,7 +43,7 @@ export async function listVendorStaffAction(): Promise<readonly VendorStaffMembe
   return result.staff;
 }
 
-export async function inviteVendorStaffAction(input: InviteStaffInput): Promise<VendorStaffMember> {
+export async function inviteVendorStaffAction(input: InviteStaffInput): Promise<InviteStaffResult> {
   return inviteVendorStaff(await authedClient(), input);
 }
 

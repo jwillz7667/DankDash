@@ -1,6 +1,7 @@
 'use client';
 
-import { Bell, ChevronDown, LogOut, Search, Store } from 'lucide-react';
+import { Bell, ChevronDown, LogOut, MailPlus, Search, Store } from 'lucide-react';
+import Link from 'next/link';
 import { signOut } from 'next-auth/react';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { cn } from '../../lib/cn.js';
@@ -16,6 +17,11 @@ export interface TopBarProps {
    * so the layout matches what the switcher will replace.
    */
   readonly dispensaryName?: string;
+  /**
+   * Staff invites not yet accepted (C-6). When positive the bar links to
+   * `/invitations`, which lists every membership with its status.
+   */
+  readonly pendingInviteCount?: number;
 }
 
 /**
@@ -28,7 +34,13 @@ export interface TopBarProps {
  *   3. Notifications bell + user menu. The bell is a presentational
  *      affordance until Phase 17 wires it to the realtime feed.
  */
-export function TopBar({ email, displayName, role, dispensaryName }: TopBarProps): ReactNode {
+export function TopBar({
+  email,
+  displayName,
+  role,
+  dispensaryName,
+  pendingInviteCount = 0,
+}: TopBarProps): ReactNode {
   const [open, setOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
   const initials = computeInitials(displayName, email);
@@ -61,6 +73,17 @@ export function TopBar({ email, displayName, role, dispensaryName }: TopBarProps
           </span>
         ) : (
           <span className="text-muted">No dispensary selected</span>
+        )}
+        {pendingInviteCount > 0 && (
+          <Link
+            href="/invitations"
+            className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium text-moss-700 hover:bg-moss-50"
+          >
+            <MailPlus aria-hidden="true" className="h-3.5 w-3.5" />
+            {pendingInviteCount === 1
+              ? '1 pending invitation'
+              : `${String(pendingInviteCount)} pending invitations`}
+          </Link>
         )}
       </div>
       <div className="hidden flex-1 justify-center md:flex">
