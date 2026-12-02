@@ -105,3 +105,28 @@ Privileged roles = `manager`, `owner`, `admin`, `superadmin` (budtender, custome
   post-commit and marks the row dispatched; a drain loop emits anything left undispatched.
   Listeners must therefore be idempotent per `(orderId, toStatus, eventId)`.
 - `OrderTransitionedEvent` gains `eventId` (the `order_events` row id).
+
+## Payments (owner: payments)
+
+- `PaymentMethodsService.handlePaymentSettled(aeropayPaymentId: string, occurredAt: Date): Promise<void>`
+  is public. Payment status writes are forward-only compare-and-set (`initiated → authorized →
+settled → partially_refunded → refunded`; `initiated|authorized → failed|canceled`), so a row
+  inserted as `settled` can never be settled again. **Checkout must insert a sync-settled payment
+  as `authorized`** (with `authorizedAt`), commit, then call `handlePaymentSettled` so the
+  settlement ledger (distribution) is written under the payment row lock.
+- `POST /v1/vendor/orders/:id/refund` requires per-dispensary `staffRole` `manager` or `owner`
+  (budtenders get `403`). Response shape unchanged. The auto-approve limit applies to the order's
+  cumulative pending + completed refunds; pending refunds reserve budget.
+- Promo apply / checkout rejections for inactive, not-started, expired, other-dispensary and
+  not-applicable codes all return `422 PROMO_NOT_FOUND` "This promo code is not valid" (same as an
+  unknown code). `PROMO_MIN_SUBTOTAL`, `PROMO_EXHAUSTED`, `PROMO_ALREADY_USED` are unchanged.
+  `free_delivery` promos are rejected at creation (`422`) while the delivery fee is 0; vendor
+  percent promos are capped at 85 % and fixed promos at `minSubtotal − platform fee`.
+- `OrderTransitionedEvent` listeners owned by payments: failed terminal states (`canceled`,
+  `rejected`, `payment_failed`, `dispatch_failed`, `returned_to_store`) void or refund the payment;
+  `delivered` moves held driver earnings to the driver. Promo redemptions are released for
+  `canceled`, `rejected`, `payment_failed`, `dispatch_failed`. All idempotent; a workers sweeper
+  (every 15 min) backstops missed events.
+- `payment_transactions.review_required_at` / `review_reason` (0031) flag payments needing ops
+  review (`payment_failed_after_accept`, `settlement_amount_mismatch`), and the API logs an
+  `ALERT payment.<reason>` line for each.

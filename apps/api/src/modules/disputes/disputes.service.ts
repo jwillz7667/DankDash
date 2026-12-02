@@ -18,16 +18,19 @@
  *     • no_action  → records a `resolved_no_action` decision; a note is
  *       required.
  *
- * Refund ordering: the refund is created BEFORE the resolve tx on purpose.
- * `RefundsService.initiate` validates the settled payment and refundable
- * budget and can reject (no payment / amount exceeds charge) — failing there
- * leaves the dispute open and nothing half-done. The alternative (transition
- * first, refund after) risks a dispute marked `resolved_refund` with no money
- * actually sent, which is worse for a support flow. Double-refund under a
- * concurrent resolve is bounded by the refund service's own over-refund guard
- * (a full-amount refund exhausts the charge, so a second is rejected) plus the
- * per-user rate limit; pre-locking the dispute row would fully close the
- * partial-refund window and is noted as a follow-up.
+ * Refund ordering (M-7): the refund row is created INSIDE the resolve
+ * transaction, after the order transition (which locks the order row) and
+ * before the dispute row is resolved. A concurrent second resolve blocks on
+ * the order lock and then fails the machine guard (the order is back to
+ * `delivered`), so its transaction — and the refund row it would have
+ * created — rolls back: a lost race leaves no orphan refund. Refund
+ * validation (settled payment, refund budget, manager+ role) runs under the
+ * payment row lock in the same transaction, so a rejected refund leaves the
+ * dispute open. The provider call happens after commit, through the same
+ * finalize path as every other refund; refunds above the auto-approve limit
+ * wait for an admin exactly like vendor-initiated ones. If the provider call
+ * fails, the dispute stays resolved, the refund row is marked `failed`, and
+ * the error is returned to the caller so the vendor can re-issue it.
  */
 import {
   type Database,
@@ -43,7 +46,7 @@ import {
   OrderTransitionService,
   type OrderTransitionActor,
 } from '../orders/order-transition.service.js';
-import { RefundsService } from '../payments/refunds.service.js';
+import { RefundsService, type PendingRefund } from '../payments/refunds.service.js';
 import {
   DISPUTE_OPENED_EVENT,
   DISPUTE_RESOLVED_EVENT,
@@ -241,7 +244,6 @@ export class DisputesService {
       const resolved = await this.applyResolution(orderId, actor, {
         status: 'resolved_no_action',
         resolutionNote: note,
-        resolutionRefundId: null,
         resolvedByUserId: ctx.userId,
         resolvedAt: now,
       });
@@ -254,30 +256,37 @@ export class DisputesService {
       return projectDispute(resolved.dispute);
     }
 
-    // Refund path — validate + create the refund through the existing flow
-    // first (see the file header for the ordering rationale), then resolve.
+    // Refund path — the refund row is created inside the resolve transaction
+    // (see the file header for the ordering rationale), finalized after.
     const order = await this.orders.findById(orderId);
     if (order === null) {
       throw new RepositoryError(`DisputesService.resolveDispute: order ${orderId} missing`);
     }
     const amountCents = body.refundAmountCents ?? order.totalCents;
-    const refund = await this.refunds.initiate(ctx, orderId, {
-      amountCents,
-      reasonCode: `dispute_${dispute.category}`,
-      reasonNotes:
-        body.resolutionNote ?? `Order dispute (${dispute.category}) resolved with refund.`,
-    });
-
-    const resolved = await this.applyResolution(orderId, actor, {
-      status: 'resolved_refund',
-      resolutionNote: body.resolutionNote ?? null,
-      resolutionRefundId: refund.id,
-      resolvedByUserId: ctx.userId,
-      resolvedAt: now,
-    });
+    const resolved = await this.applyResolution(
+      orderId,
+      actor,
+      {
+        status: 'resolved_refund',
+        resolutionNote: body.resolutionNote ?? null,
+        resolvedByUserId: ctx.userId,
+        resolvedAt: now,
+      },
+      (tx) =>
+        this.refunds.createPendingRefundInTx(tx, ctx, order, {
+          amountCents,
+          reasonCode: `dispute_${dispute.category}`,
+          reasonNotes:
+            body.resolutionNote ?? `Order dispute (${dispute.category}) resolved with refund.`,
+        }),
+    );
+    const pending = resolved.pendingRefund;
+    if (pending !== null && !pending.requiresAdminApproval) {
+      await this.refunds.finalizeAndNotify(pending.refund.id);
+    }
     this.emitResolved(resolved.orderId, dispute.id, resolved.userIdForOrder, {
       resolution: 'refund',
-      refundAmountCents: refund.amountCents,
+      refundAmountCents: amountCents,
       note: body.resolutionNote ?? null,
       occurredAt: now,
     });
@@ -295,14 +304,15 @@ export class DisputesService {
     patch: {
       readonly status: 'resolved_refund' | 'resolved_no_action';
       readonly resolutionNote: string | null;
-      readonly resolutionRefundId: string | null;
       readonly resolvedByUserId: string;
       readonly resolvedAt: Date;
     },
+    createRefund?: (tx: Database) => Promise<PendingRefund>,
   ): Promise<{
     readonly dispute: OrderDispute;
     readonly orderId: string;
     readonly userIdForOrder: string;
+    readonly pendingRefund: PendingRefund | null;
   }> {
     const outcome = await this.db.transaction(async (tx) => {
       const scoped = this.scopedReposFor(tx);
@@ -319,7 +329,11 @@ export class DisputesService {
         },
         tx,
       );
-      const resolved = await scoped.disputes.resolve(orderId, patch);
+      const pendingRefund = createRefund === undefined ? null : await createRefund(tx);
+      const resolved = await scoped.disputes.resolve(orderId, {
+        ...patch,
+        resolutionRefundId: pendingRefund?.refund.id ?? null,
+      });
       if (resolved === null) {
         // The order transition succeeded (order was `disputed`) but the
         // dispute row was not `open` — the two are written together, so this
@@ -328,14 +342,19 @@ export class DisputesService {
           orderId,
         });
       }
-      return { resolved, deferredEvent, result };
+      return { resolved, deferredEvent, result, pendingRefund };
     });
 
     this.transitions.emitDeferred(outcome.deferredEvent);
     // The order's owning customer is the dispute-resolved notification target.
     const order = await this.orders.findById(orderId);
     const userIdForOrder = order?.userId ?? outcome.resolved.openedByUserId;
-    return { dispute: outcome.resolved, orderId, userIdForOrder };
+    return {
+      dispute: outcome.resolved,
+      orderId,
+      userIdForOrder,
+      pendingRefund: outcome.pendingRefund,
+    };
   }
 
   private emitResolved(

@@ -9,9 +9,10 @@
  *     outside the 48h window (422), already disputed (409).
  *   - resolveDispute (no_action): note required (422); happy path fires
  *     DISPUTE_RESOLVED with stampTimestamp:false and records resolved_no_action.
- *   - resolveDispute (refund): delegates to RefundsService.initiate with the
- *     order total pre-filled and a derived reason code, links the refund id,
- *     records resolved_refund.
+ *   - resolveDispute (refund): creates the refund through RefundsService
+ *     inside the resolve tx with the order total pre-filled and a derived
+ *     reason code, links the refund id, records resolved_refund, and only
+ *     finalizes after commit (a lost race leaves no orphan refund).
  *   - resolveDispute refusals: unknown/cross-tenant dispute (404), already
  *     resolved (409).
  *   - read + list paths, including cursor pagination.
@@ -29,8 +30,7 @@ import { DisputeError, NotFoundError } from '@dankdash/types';
 import { describe, expect, it } from 'vitest';
 import { DISPUTE_OPENED_EVENT, DISPUTE_RESOLVED_EVENT } from './dispute.events.js';
 import { DisputesService, type DisputeScopedReposFactory } from './disputes.service.js';
-import type { RefundResponse } from '../payments/dto/index.js';
-import type { RefundsService } from '../payments/refunds.service.js';
+import type { PendingRefund, RefundsService } from '../payments/refunds.service.js';
 import type {
   OrderTransitionService,
   TransitionRequest,
@@ -167,26 +167,38 @@ class FakeTransitions {
 
 class FakeRefunds {
   public calls: Array<{ orderId: string; amountCents: number; reasonCode: string }> = [];
-  initiate = async (
+  public finalized: string[] = [];
+  public requiresAdminApproval = false;
+  createPendingRefundInTx = async (
+    _tx: unknown,
     _ctx: VendorContext,
-    orderId: string,
+    order: { readonly id: string },
     body: { amountCents: number; reasonCode: string; reasonNotes?: string },
-  ): Promise<RefundResponse> => {
-    this.calls.push({ orderId, amountCents: body.amountCents, reasonCode: body.reasonCode });
-    return {
-      id: REFUND_ID,
-      orderId,
+  ): Promise<PendingRefund> => {
+    this.calls.push({
+      orderId: order.id,
       amountCents: body.amountCents,
       reasonCode: body.reasonCode,
-      reasonNotes: body.reasonNotes ?? null,
-      initiatedBy: VENDOR_USER_ID,
-      approvedBy: null,
-      providerRef: 'pay_x',
-      status: 'completed',
-      createdAt: NOW.toISOString(),
-      completedAt: NOW.toISOString(),
-      requiresAdminApproval: false,
+    });
+    return {
+      refund: {
+        id: REFUND_ID,
+        orderId: order.id,
+        amountCents: body.amountCents,
+        reasonCode: body.reasonCode,
+        reasonNotes: body.reasonNotes ?? null,
+        initiatedBy: VENDOR_USER_ID,
+        approvedBy: null,
+        providerRef: null,
+        status: 'pending',
+        createdAt: NOW,
+        completedAt: null,
+      },
+      requiresAdminApproval: this.requiresAdminApproval,
     };
+  };
+  finalizeAndNotify = async (refundId: string): Promise<void> => {
+    this.finalized.push(refundId);
   };
 }
 
@@ -327,6 +339,35 @@ describe('DisputesService.resolveDispute', () => {
     expect(dispute.status).toBe('resolved_refund');
     expect(dispute.resolutionRefundId).toBe(REFUND_ID);
     expect(h.transitions.requests[0]?.event).toBe('DISPUTE_RESOLVED');
+    // Created inside the resolve tx, finalized after commit.
+    expect(h.refunds.finalized).toEqual([REFUND_ID]);
+  });
+
+  it('leaves a refund above the auto-approve limit pending for an admin', async () => {
+    const h = buildHarness({ disputes: [makeDispute()] });
+    h.refunds.requiresAdminApproval = true;
+
+    const dispute = await h.service.resolveDispute(
+      VENDOR_CTX,
+      ORDER_ID,
+      { resolution: 'refund' },
+      NOW,
+    );
+
+    expect(dispute.resolutionRefundId).toBe(REFUND_ID);
+    expect(h.refunds.finalized).toHaveLength(0);
+  });
+
+  it('a lost resolve race rolls back before finalizing, so no orphan refund is paid (M-7)', async () => {
+    // The dispute row was resolved by a concurrent request between our read
+    // and our transaction: resolve() matches nothing and the tx throws.
+    const h = buildHarness({ disputes: [makeDispute()] });
+    h.disputes.resolve = async () => null;
+
+    await expect(
+      h.service.resolveDispute(VENDOR_CTX, ORDER_ID, { resolution: 'refund' }, NOW),
+    ).rejects.toMatchObject({ code: 'DISPUTE_ALREADY_RESOLVED' });
+    expect(h.refunds.finalized).toHaveLength(0);
   });
 
   it('refund resolution honours an explicit partial amount', async () => {
