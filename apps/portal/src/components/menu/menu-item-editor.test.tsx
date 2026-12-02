@@ -120,6 +120,7 @@ describe('MenuItemEditor — create', () => {
       target: { value: 'Pineapple Express 3.5g' },
     });
     fireEvent.change(screen.getByLabelText('THC (mg/unit)'), { target: { value: '875.000' } });
+    fireEvent.change(screen.getByLabelText('Weight (g/unit)'), { target: { value: '3.500' } });
     fireEvent.change(screen.getByLabelText('SKU'), { target: { value: 'NS-PE-3.5G' } });
     fireEvent.change(screen.getByLabelText('Price'), { target: { value: '45.00' } });
     fireEvent.click(screen.getByTestId('menu-item-editor-save'));
@@ -158,12 +159,64 @@ describe('MenuItemEditor — create', () => {
     fireEvent.change(screen.getByLabelText('Brand'), { target: { value: 'North Star' } });
     fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'PE' } });
     fireEvent.change(screen.getByLabelText('THC (mg/unit)'), { target: { value: '10' } });
+    fireEvent.change(screen.getByLabelText('Weight (g/unit)'), { target: { value: '1' } });
     fireEvent.change(screen.getByLabelText('Price'), { target: { value: '45.00' } });
     fireEvent.click(screen.getByTestId('menu-item-editor-save'));
 
     expect(await screen.findByTestId('menu-item-editor-error')).toHaveTextContent(
       /SKU is required/i,
     );
+    expect(createItem).not.toHaveBeenCalled();
+  });
+
+  it('blocks a flower product without a weight client-side (it would escape the gram cap)', async () => {
+    const createItem = vi.fn(async () => makeListing());
+    render(
+      <MenuItemEditor
+        mode={{ kind: 'create' }}
+        categories={CATEGORIES}
+        actions={makeActions({ createItem })}
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText('Brand'), { target: { value: 'North Star' } });
+    fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'PE' } });
+    fireEvent.change(screen.getByLabelText('THC (mg/unit)'), { target: { value: '875' } });
+    fireEvent.change(screen.getByLabelText('SKU'), { target: { value: 'NS-PE' } });
+    fireEvent.change(screen.getByLabelText('Price'), { target: { value: '45.00' } });
+    fireEvent.click(screen.getByTestId('menu-item-editor-save'));
+
+    expect(await screen.findByTestId('menu-item-editor-error')).toHaveTextContent(
+      /weight per unit must be greater than 0/i,
+    );
+    expect(createItem).not.toHaveBeenCalled();
+  });
+
+  it('blocks a beverage whose per-unit THC does not match serving x count', async () => {
+    const createItem = vi.fn(async () => makeListing());
+    render(
+      <MenuItemEditor
+        mode={{ kind: 'create' }}
+        categories={CATEGORIES}
+        actions={makeActions({ createItem })}
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText('Brand'), { target: { value: 'Fizz Co' } });
+    fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Cola' } });
+    fireEvent.change(screen.getByTestId('product-fields-type'), { target: { value: 'beverage' } });
+    fireEvent.change(screen.getByLabelText('THC (mg/unit)'), { target: { value: '5' } });
+    fireEvent.change(screen.getByLabelText('THC (mg/serving)'), { target: { value: '10' } });
+    fireEvent.change(screen.getByLabelText('Servings / container'), { target: { value: '2' } });
+    fireEvent.change(screen.getByLabelText('SKU'), { target: { value: 'FZ-2' } });
+    fireEvent.change(screen.getByLabelText('Price'), { target: { value: '5.00' } });
+    fireEvent.click(screen.getByTestId('menu-item-editor-save'));
+
+    expect(await screen.findByTestId('menu-item-editor-error')).toHaveTextContent(/\(20mg\)/);
     expect(createItem).not.toHaveBeenCalled();
   });
 
