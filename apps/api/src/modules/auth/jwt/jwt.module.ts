@@ -8,8 +8,10 @@ import { ConfigError } from '@dankdash/types';
 import { Module, type FactoryProvider } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { DRIZZLE_DB } from '../../../infrastructure/drizzle.module.js';
+import { REDIS_CLIENT, type RedisClient } from '../../../infrastructure/redis.module.js';
 import { JwtService, type JwtServiceConfig } from './jwt.service.js';
 import { RefreshTokenService } from './refresh-token.service.js';
+import { SessionRevocationService } from './session-revocation.service.js';
 
 function decodeBase64Pem(value: string, name: string): string {
   const decoded = Buffer.from(value, 'base64').toString('utf8');
@@ -50,17 +52,43 @@ const sessionsRepoProvider: FactoryProvider<SessionsRepository> = {
   useFactory: (db: Database): SessionsRepository => new SessionsRepository(db),
 };
 
-const refreshTokenServiceProvider: FactoryProvider<RefreshTokenService> = {
-  provide: RefreshTokenService,
-  inject: [ConfigService, SessionsRepository],
-  useFactory: (config: ConfigService, sessions: SessionsRepository): RefreshTokenService =>
-    new RefreshTokenService(sessions, {
-      refreshTtlSeconds: Number(config.getOrThrow<string | number>('JWT_REFRESH_TTL_SECONDS')),
+const sessionRevocationProvider: FactoryProvider<SessionRevocationService> = {
+  provide: SessionRevocationService,
+  inject: [ConfigService, SessionsRepository, REDIS_CLIENT],
+  useFactory: (
+    config: ConfigService,
+    sessions: SessionsRepository,
+    redis: RedisClient,
+  ): SessionRevocationService =>
+    new SessionRevocationService(sessions, redis, {
+      accessTtlSeconds: Number(config.getOrThrow<string | number>('JWT_ACCESS_TTL_SECONDS')),
     }),
 };
 
+const refreshTokenServiceProvider: FactoryProvider<RefreshTokenService> = {
+  provide: RefreshTokenService,
+  inject: [ConfigService, SessionsRepository, SessionRevocationService],
+  useFactory: (
+    config: ConfigService,
+    sessions: SessionsRepository,
+    revocation: SessionRevocationService,
+  ): RefreshTokenService =>
+    new RefreshTokenService(
+      sessions,
+      {
+        refreshTtlSeconds: Number(config.getOrThrow<string | number>('JWT_REFRESH_TTL_SECONDS')),
+      },
+      revocation,
+    ),
+};
+
 @Module({
-  providers: [sessionsRepoProvider, jwtServiceProvider, refreshTokenServiceProvider],
-  exports: [JwtService, RefreshTokenService, SessionsRepository],
+  providers: [
+    sessionsRepoProvider,
+    jwtServiceProvider,
+    sessionRevocationProvider,
+    refreshTokenServiceProvider,
+  ],
+  exports: [JwtService, RefreshTokenService, SessionsRepository, SessionRevocationService],
 })
 export class AuthJwtModule {}

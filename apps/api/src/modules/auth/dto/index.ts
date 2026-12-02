@@ -20,12 +20,18 @@ export { LogoutRequestDto, LogoutRequestSchema } from './logout.dto.js';
 export {
   MfaConfirmRequestDto,
   MfaConfirmRequestSchema,
+  MfaConfirmResponseSchema,
   MfaDisableRequestDto,
   MfaDisableRequestSchema,
+  MfaSetupRequestDto,
+  MfaSetupRequestSchema,
   MfaSetupResponseSchema,
   MfaVerifyRequestDto,
   MfaVerifyRequestSchema,
+  SocketTicketResponseSchema,
+  type MfaConfirmResponse,
   type MfaSetupResponse,
+  type SocketTicketResponse,
 } from './mfa.dto.js';
 export {
   RefreshRequestDto,

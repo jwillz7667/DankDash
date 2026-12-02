@@ -47,6 +47,15 @@ export interface RateLimitHit {
 
 export interface RateLimitStore {
   hit(key: string, windowMs: number): Promise<RateLimitHit>;
+  /**
+   * Current count + remaining window for `key` WITHOUT incrementing. A key
+   * with no live window reads as `{ count: 0, resetMs: 0 }`. Used by the
+   * per-account auth lockout, which must check before it spends an argon2
+   * verify and only count failures.
+   */
+  peek(key: string): Promise<RateLimitHit>;
+  /** Drops the window for `key` (successful login clears its failures). */
+  clear(key: string): Promise<void>;
 }
 
 @Injectable()
@@ -78,6 +87,26 @@ export class RedisRateLimitStore implements RateLimitStore {
     const resetMs = resetMsRaw < 0 ? windowMs : resetMsRaw;
     return { count, resetMs };
   }
+
+  async peek(key: string): Promise<RateLimitHit> {
+    const pipeline = this.redis.pipeline();
+    pipeline.get(key);
+    pipeline.pttl(key);
+    const results = await pipeline.exec();
+    assert(results !== null, 'redis pipeline.exec returned null');
+    const [get, pttl] = results;
+    assert(get !== undefined && pttl !== undefined, 'redis pipeline missing expected result');
+    const [getErr, raw] = get;
+    if (getErr !== null) throw getErr;
+    if (raw === null || raw === undefined) return { count: 0, resetMs: 0 };
+    const count = typeof raw === 'string' ? Number.parseInt(raw, 10) : readNumber(get);
+    const resetMsRaw = readNumber(pttl);
+    return { count, resetMs: resetMsRaw < 0 ? 0 : resetMsRaw };
+  }
+
+  async clear(key: string): Promise<void> {
+    await this.redis.del(key);
+  }
 }
 
 interface MemoryEntry {
@@ -105,6 +134,20 @@ export class MemoryRateLimitStore implements RateLimitStore {
     }
     existing.count += 1;
     return Promise.resolve({ count: existing.count, resetMs: existing.expiresAt - now });
+  }
+
+  peek(key: string): Promise<RateLimitHit> {
+    const now = this.now();
+    const existing = this.entries.get(key);
+    if (existing === undefined || existing.expiresAt <= now) {
+      return Promise.resolve({ count: 0, resetMs: 0 });
+    }
+    return Promise.resolve({ count: existing.count, resetMs: existing.expiresAt - now });
+  }
+
+  clear(key: string): Promise<void> {
+    this.entries.delete(key);
+    return Promise.resolve();
   }
 
   reset(): void {

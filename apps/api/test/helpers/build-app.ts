@@ -41,6 +41,7 @@ import {
 import { apiAdapterOptions } from '../../src/infrastructure/http-adapter.js';
 import { JwtAuthGuard } from '../../src/modules/auth/guards/jwt-auth.guard.js';
 import { JwtService } from '../../src/modules/auth/jwt/jwt.service.js';
+import { SessionRevocationService } from '../../src/modules/auth/jwt/session-revocation.service.js';
 import type { ExceptionCounters, HttpHistograms, SentryHandle } from '@dankdash/observability';
 
 /**
@@ -125,7 +126,7 @@ export async function buildTestApp(
     new LoggingInterceptor(logger, httpHistograms),
   );
   app.useGlobalGuards(
-    new JwtAuthGuard(reflector, jwtService),
+    new JwtAuthGuard(reflector, jwtService, app.get(SessionRevocationService)),
     new RateLimitGuard(reflector, rateLimitStore),
   );
 

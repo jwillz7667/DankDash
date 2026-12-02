@@ -47,6 +47,7 @@ import {
 } from './infrastructure/observability.module.js';
 import { JwtAuthGuard } from './modules/auth/guards/jwt-auth.guard.js';
 import { JwtService } from './modules/auth/jwt/jwt.service.js';
+import { SessionRevocationService } from './modules/auth/jwt/session-revocation.service.js';
 import type { ExceptionCounters, HttpHistograms, SentryHandle } from '@dankdash/observability';
 /* eslint-enable import/order */
 
@@ -146,7 +147,7 @@ async function bootstrap(): Promise<void> {
   // runs AFTER JwtAuthGuard so the 'user' tracker can read req.user; guards
   // execute in declaration order.
   app.useGlobalGuards(
-    new JwtAuthGuard(reflector, jwtService),
+    new JwtAuthGuard(reflector, jwtService, app.get(SessionRevocationService)),
     new RateLimitGuard(reflector, rateLimitStore),
   );
 

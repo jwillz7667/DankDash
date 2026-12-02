@@ -1,70 +1,76 @@
 /**
- * /v1/auth/mfa/* DTOs.
+ * /v1/auth/mfa/* and /v1/auth/socket-ticket DTOs (contracts doc
+ * "Auth and MFA", audit L-5 / H-15 / M-6).
  *
- * Three concrete endpoints map onto the four-method MfaService lifecycle:
+ *   POST /v1/auth/mfa/setup     body { currentPassword }
+ *                               → 200 { otpauthUrl, secretBase32, expiresAt }
+ *                               The SERVER generates the secret and stores it
+ *                               encrypted as a pending secret for 10 minutes.
  *
- *   POST /v1/auth/mfa/setup     → MfaService.beginEnrollment (no body in,
- *                                  secret + otpauth URL out — NOT yet
- *                                  persisted; the client holds the secret
- *                                  in memory until /confirm).
+ *   POST /v1/auth/mfa/confirm   body { code }
+ *                               → 200 { user, tokens } — a new session whose
+ *                               tokens carry amr ['pwd','otp']. The calling
+ *                               session is revoked.
  *
- *   POST /v1/auth/mfa/confirm   → MfaService.confirmEnrollment (body =
- *                                  the secret the client was shown plus a
- *                                  fresh TOTP code; server verifies the
- *                                  code matches the secret, then encrypts
- *                                  and persists).
+ *   POST /v1/auth/mfa/verify    body { code } → 204. Stateless step-up
+ *                               check; consumes the code (no replay). Not a
+ *                               login path: login re-POSTs /v1/auth/login
+ *                               with mfaCode.
  *
- *   POST /v1/auth/mfa/verify    → MfaService.verifyCode (used by step-up
- *                                  flows or as the second factor in
- *                                  /auth/login when the user already
- *                                  enrolled).
+ *   POST /v1/auth/mfa/disable   body { code, currentPassword } → 204. Both
+ *                               factors are required, so a stolen access
+ *                               token alone cannot strip MFA. Every session
+ *                               of the user is revoked.
  *
- *   POST /v1/auth/mfa/disable   → MfaService.disable (gated on a current
- *                                  code so a stolen access token alone
- *                                  cannot strip the second factor).
- *
- * `disable` is a deliberate extension to the spec — leaving an enrolled
- * user with no way to recover would itself be a security problem if a
- * device was lost. Backup codes (Phase 5+) will live behind the same
- * disable / regenerate semantics.
+ *   POST /v1/auth/socket-ticket → 200 { ticket, expiresAt }. 60s JWT with
+ *                               aud 'dankdash.socket' for the realtime
+ *                               handshake.
  */
 import { createZodDto } from 'nestjs-zod';
 import { z } from 'zod';
+import { TokenPairSchema } from './tokens.dto.js';
+import { UserSummarySchema } from './user-summary.dto.js';
 
 const TOTP_CODE = /^\d{6}$/u;
 // RFC 4648 base32 alphabet — uppercase letters + digits 2-7, optional padding.
 const BASE32 = /^[A-Z2-7]+=*$/u;
 
+const CurrentPassword = z.string().min(1).max(256);
+const Code = z.string().regex(TOTP_CODE, { message: 'code must be exactly 6 digits' });
+
+export const MfaSetupRequestSchema = z.object({ currentPassword: CurrentPassword }).strict();
+export class MfaSetupRequestDto extends createZodDto(MfaSetupRequestSchema) {}
+
 export const MfaSetupResponseSchema = z
   .object({
     secretBase32: z.string().regex(BASE32),
     otpauthUrl: z.string().url(),
+    expiresAt: z.string().datetime({ offset: true }),
   })
   .strict();
 
 export type MfaSetupResponse = z.infer<typeof MfaSetupResponseSchema>;
 
-export const MfaConfirmRequestSchema = z
-  .object({
-    secretBase32: z.string().regex(BASE32),
-    code: z.string().regex(TOTP_CODE, { message: 'code must be exactly 6 digits' }),
-  })
-  .strict();
-
+export const MfaConfirmRequestSchema = z.object({ code: Code }).strict();
 export class MfaConfirmRequestDto extends createZodDto(MfaConfirmRequestSchema) {}
 
-export const MfaVerifyRequestSchema = z
-  .object({
-    code: z.string().regex(TOTP_CODE, { message: 'code must be exactly 6 digits' }),
-  })
+export const MfaConfirmResponseSchema = z
+  .object({ user: UserSummarySchema, tokens: TokenPairSchema })
   .strict();
+export type MfaConfirmResponse = z.infer<typeof MfaConfirmResponseSchema>;
 
+export const MfaVerifyRequestSchema = z.object({ code: Code }).strict();
 export class MfaVerifyRequestDto extends createZodDto(MfaVerifyRequestSchema) {}
 
 export const MfaDisableRequestSchema = z
+  .object({ code: Code, currentPassword: CurrentPassword })
+  .strict();
+export class MfaDisableRequestDto extends createZodDto(MfaDisableRequestSchema) {}
+
+export const SocketTicketResponseSchema = z
   .object({
-    code: z.string().regex(TOTP_CODE, { message: 'code must be exactly 6 digits' }),
+    ticket: z.string().min(1),
+    expiresAt: z.string().datetime({ offset: true }),
   })
   .strict();
-
-export class MfaDisableRequestDto extends createZodDto(MfaDisableRequestSchema) {}
+export type SocketTicketResponse = z.infer<typeof SocketTicketResponseSchema>;

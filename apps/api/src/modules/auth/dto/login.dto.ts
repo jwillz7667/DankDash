@@ -37,6 +37,13 @@ const LoginSuccessResponseSchema = z
     status: z.literal('authenticated'),
     user: UserSummarySchema,
     tokens: TokenPairSchema,
+    /**
+     * True when the user holds a privileged role (manager / owner / admin /
+     * superadmin) and has not enrolled in MFA. The tokens then carry
+     * amr ['pwd'] and only the enrollment allowlist works until the user
+     * completes /v1/auth/mfa/setup + /confirm (H-15, contracts doc).
+     */
+    mfaEnrollmentRequired: z.boolean(),
   })
   .strict();
 

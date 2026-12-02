@@ -53,6 +53,9 @@ function makeUser(overrides: Partial<User> = {}): User {
     kycProviderRef: null,
     mfaEnabled: false,
     mfaSecretEnc: null,
+    mfaPendingSecretEnc: null,
+    mfaPendingExpiresAt: null,
+    mfaLastUsedStep: null,
     lastLoginAt: null,
     createdAt: now,
     updatedAt: now,
@@ -152,9 +155,9 @@ class FakeResetTokens implements Pick<
 class FakeSessions implements Pick<SessionsRepository, 'revokeAllForUser'> {
   public readonly revokedUserIds: string[] = [];
 
-  revokeAllForUser(userId: string): Promise<void> {
+  revokeAllForUser(userId: string): Promise<readonly string[]> {
     this.revokedUserIds.push(userId);
-    return Promise.resolve();
+    return Promise.resolve([`session-of-${userId}`]);
   }
 }
 
@@ -182,6 +185,7 @@ interface Rig {
   readonly dispatcher: FakeDispatcher;
   readonly password: PasswordService;
   readonly clockRef: { now: Date };
+  readonly markedRevoked: string[];
 }
 
 function makeRig(dispatcher: FakeDispatcher = makeDispatcher()): Rig {
@@ -193,15 +197,22 @@ function makeRig(dispatcher: FakeDispatcher = makeDispatcher()): Rig {
     hashOptions: { memoryCost: 8, timeCost: 1, parallelism: 1, hashLength: 32 },
   });
   const clockRef = { now: FIXED_NOW };
+  const markedRevoked: string[] = [];
   const service = new PasswordResetService({
     users: users as unknown as UsersRepository,
     tokens: tokens as unknown as PasswordResetTokensRepository,
     sessions: sessions as unknown as SessionsRepository,
     password,
     dispatcher: dispatcher as unknown as NotificationDispatcher,
+    revocation: {
+      markRevoked: (ids) => {
+        markedRevoked.push(...ids);
+        return Promise.resolve();
+      },
+    },
     config: { tokenTtlMinutes: TTL_MINUTES, clock: (): Date => clockRef.now },
   });
-  return { service, users, tokens, sessions, dispatcher, password, clockRef };
+  return { service, users, tokens, sessions, dispatcher, password, clockRef, markedRevoked };
 }
 
 describe('PasswordResetService.requestReset', () => {
@@ -320,6 +331,8 @@ describe('PasswordResetService.resetPassword', () => {
 
     // Sessions revoked, and the token is burned (no longer active).
     expect(rig.sessions.revokedUserIds).toEqual(['user_reset_1']);
+    // Access tokens of the revoked sessions are killed immediately (M-6).
+    expect(rig.markedRevoked).toEqual(['session-of-user_reset_1']);
     expect(rig.tokens.activeFor('user_reset_1')).toHaveLength(0);
   });
 

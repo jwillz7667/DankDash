@@ -34,6 +34,7 @@ import { AuthError } from '@dankdash/types';
 import { Injectable, Logger } from '@nestjs/common';
 import { generateResetCode, hashResetCode, normalizeResetCode } from './reset-code.js';
 import type { NotificationDispatcher } from '../../notifications/notification-dispatcher.service.js';
+import type { SessionRevocationService } from '../jwt/session-revocation.service.js';
 import type { PasswordService } from '../password/password.service.js';
 import type {
   PasswordResetTokensRepository,
@@ -54,8 +55,10 @@ export interface PasswordResetServiceConfig {
 export interface PasswordResetServiceDeps {
   readonly users: UsersRepository;
   readonly tokens: PasswordResetTokensRepository;
-  readonly sessions: SessionsRepository;
+  readonly sessions: Pick<SessionsRepository, 'revokeAllForUser'>;
   readonly password: PasswordService;
+  /** Told about every revoked session so access tokens die at once (M-6). */
+  readonly revocation?: Pick<SessionRevocationService, 'markRevoked'>;
   readonly dispatcher: NotificationDispatcher;
   readonly config: PasswordResetServiceConfig;
 }
@@ -146,7 +149,8 @@ export class PasswordResetService {
 
     // A reset is the canonical "lock out everyone else" action: revoke all
     // sessions and sweep any sibling reset tokens.
-    await this.deps.sessions.revokeAllForUser(user.id);
+    const revoked = await this.deps.sessions.revokeAllForUser(user.id);
+    await this.deps.revocation?.markRevoked(revoked);
     await this.deps.tokens.invalidateAllActiveForUser(user.id, this.clock());
   }
 }

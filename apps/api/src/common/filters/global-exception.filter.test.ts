@@ -22,7 +22,13 @@
  * call, and response header without round-tripping through HTTP.
  */
 import { createExceptionCounters, type SentryHandle } from '@dankdash/observability';
-import { ComplianceError, DomainError, RateLimitError, type ErrorEnvelope } from '@dankdash/types';
+import {
+  AuthError,
+  ComplianceError,
+  DomainError,
+  RateLimitError,
+  type ErrorEnvelope,
+} from '@dankdash/types';
 import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { Registry } from 'prom-client';
 import { describe, expect, it, vi } from 'vitest';
@@ -128,6 +134,27 @@ describe('GlobalExceptionFilter', () => {
     expect(sentry.captured).toHaveLength(0);
     const lines = await metricLines(registry, 'http_exceptions_total');
     expect(lines.some((l) => l.includes('kind="domain"') && l.endsWith(' 1'))).toBe(true);
+  });
+
+  it('strips internal identifiers from DomainError details but keeps the rest', () => {
+    const filter = new GlobalExceptionFilter(
+      fakeLogger(),
+      fakeSentry(),
+      createExceptionCounters(new Registry()),
+    );
+    const { host, response } = fakeHost();
+    filter.catch(
+      new AuthError('TOKEN_REVOKED', 'refresh token reused', {
+        reuse_detected: true,
+        family_id: 'fam-1',
+        revoked_count: 3,
+        userId: 'u-1',
+        actorRole: 'owner',
+        callerStaffRole: 'manager',
+      }),
+      host,
+    );
+    expect(response.payload?.error.details).toEqual({ reuse_detected: true });
   });
 
   it('maps a RateLimitError to 429 with a rounded-up Retry-After header', () => {

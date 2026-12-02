@@ -17,7 +17,7 @@ import {
   type Session,
   type SessionsRepository,
 } from '@dankdash/db';
-import { AuthError, RepositoryError } from '@dankdash/types';
+import { AuthError } from '@dankdash/types';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { RefreshTokenService, hashToken } from './refresh-token.service.js';
 
@@ -47,6 +47,7 @@ class FakeSessions {
       rotatedAt: input.rotatedAt ?? null,
       rotatedTo: input.rotatedTo ?? null,
       revokedAt: input.revokedAt ?? null,
+      amr: input.amr ?? ['pwd'],
       createdAt: input.createdAt ?? new Date(),
       lastUsedAt: input.lastUsedAt ?? new Date(),
     };
@@ -59,21 +60,33 @@ class FakeSessions {
     return Promise.resolve(found ?? null);
   };
 
-  rotate = async (input: RotateSessionInput): Promise<Session> => {
-    // Mirrors the real repo's `WHERE rotated_at IS NULL` clause — a
-    // predecessor that's already been rotated must fail loudly. Throwing
-    // `RepositoryError` matches what the production repo would surface.
+  /** When set, the next rotate() behaves as if a concurrent rotation won. */
+  loseNextRotation = false;
+
+  rotate = async (input: RotateSessionInput): Promise<Session | null> => {
+    // Mirrors the real repo: the predecessor is locked with
+    // `rotated_at IS NULL AND revoked_at IS NULL`; a loser gets null.
     const predecessor = this.rows.find((r) => r.id === input.predecessorId);
-    if (predecessor?.rotatedAt !== null) {
-      throw new RepositoryError('predecessor session unavailable for rotation', {
-        predecessorId: input.predecessorId,
-      });
+    if (this.loseNextRotation) {
+      this.loseNextRotation = false;
+      if (predecessor !== undefined) {
+        predecessor.rotatedAt = new Date();
+        predecessor.rotatedTo = randomUUID();
+      }
+      return null;
     }
+    if (predecessor?.rotatedAt !== null || predecessor.revokedAt !== null) return null;
     const successor = await this.create(input.successor);
     predecessor.rotatedAt = new Date();
     predecessor.rotatedTo = successor.id;
     return successor;
   };
+
+  findById = (id: string): Promise<Session | null> =>
+    Promise.resolve(this.rows.find((r) => r.id === id) ?? null);
+
+  listIdsForFamily = (familyId: string): Promise<readonly string[]> =>
+    Promise.resolve(this.rows.filter((r) => r.familyId === familyId).map((r) => r.id));
 
   revoke = (id: string): Promise<void> => {
     this.calls.revoke.push(id);
@@ -96,14 +109,16 @@ class FakeSessions {
     return Promise.resolve(n);
   };
 
-  revokeAllForUser = (userId: string): Promise<void> => {
+  revokeAllForUser = (userId: string): Promise<readonly string[]> => {
     this.calls.revokeAllForUser.push(userId);
+    const ids: string[] = [];
     for (const r of this.rows) {
       if (r.userId === userId && r.revokedAt === null) {
         r.revokedAt = new Date();
+        ids.push(r.id);
       }
     }
-    return Promise.resolve();
+    return Promise.resolve(ids);
   };
 }
 
@@ -119,14 +134,25 @@ describe('RefreshTokenService', () => {
   let fake: FakeSessions;
   let clock: { now: Date };
   let service: RefreshTokenService;
+  let marked: string[][];
 
   beforeEach(() => {
     fake = new FakeSessions();
     clock = { now: new Date('2026-05-18T12:00:00Z') };
-    service = new RefreshTokenService(asRepo(fake), {
-      refreshTtlSeconds: SEVEN_DAYS_SECONDS,
-      clock: () => clock.now,
-    });
+    marked = [];
+    service = new RefreshTokenService(
+      asRepo(fake),
+      {
+        refreshTtlSeconds: SEVEN_DAYS_SECONDS,
+        clock: () => clock.now,
+      },
+      {
+        markRevoked: (ids) => {
+          marked.push([...ids]);
+          return Promise.resolve();
+        },
+      },
+    );
   });
 
   describe('issueOnLogin', () => {
@@ -268,11 +294,8 @@ describe('RefreshTokenService', () => {
         expect(err).toBeInstanceOf(AuthError);
         const authErr = err as AuthError;
         expect(authErr.code).toBe('TOKEN_REVOKED');
-        expect(authErr.details).toMatchObject({
-          reuse_detected: true,
-          family_id: issued.familyId,
-          revoked_count: 2,
-        });
+        // Internal identifiers never reach the client-facing details.
+        expect(authErr.details).toEqual({ reuse_detected: true });
       }
 
       const familyRows = fake.rows.filter((r) => r.familyId === issued.familyId);
@@ -281,6 +304,8 @@ describe('RefreshTokenService', () => {
         expect(r.revokedAt).not.toBeNull();
       }
       expect(fake.calls.revokeFamily).toEqual([issued.familyId]);
+      // Access tokens bound to every session in the family are revoked too.
+      expect(marked).toEqual([[issued.sessionId, rotated.sessionId]]);
 
       // The "freshest" token in the chain is now revoked too — the user is
       // forced through a full re-login. This is the whole point.
@@ -311,6 +336,26 @@ describe('RefreshTokenService', () => {
       expect(successor?.deviceId).toBe('sticky-device');
     });
 
+    it('a lost concurrent rotation is treated as reuse: family revoked, TOKEN_REVOKED (L-6)', async () => {
+      const issued = await service.issueOnLogin({ userId: USER_ID });
+      fake.loseNextRotation = true;
+      const err = await service.rotate({ rawToken: issued.rawToken }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(AuthError);
+      expect((err as AuthError).code).toBe('TOKEN_REVOKED');
+      expect(fake.calls.revokeFamily).toEqual([issued.familyId]);
+      expect(fake.rows.every((r) => r.revokedAt !== null)).toBe(true);
+    });
+
+    it('carries the session amr onto every successor (refresh never upgrades it)', async () => {
+      const pwdOnly = await service.issueOnLogin({ userId: USER_ID });
+      expect(pwdOnly.amr).toEqual(['pwd']);
+      expect((await service.rotate({ rawToken: pwdOnly.rawToken })).amr).toEqual(['pwd']);
+      const mfa = await service.issueOnLogin({ userId: USER_ID, amr: ['pwd', 'otp'] });
+      const next = await service.rotate({ rawToken: mfa.rawToken });
+      expect(next.amr).toEqual(['pwd', 'otp']);
+      expect(fake.rows.find((r) => r.id === next.sessionId)?.amr).toEqual(['pwd', 'otp']);
+    });
+
     it('survives multiple sequential rotations within one family', async () => {
       let current = await service.issueOnLogin({ userId: USER_ID });
       const familyId = current.familyId;
@@ -328,31 +373,41 @@ describe('RefreshTokenService', () => {
   });
 
   describe('revoke', () => {
-    it('marks the session revoked', async () => {
+    it('revokes the whole family of the presented token and reports the ids', async () => {
       const issued = await service.issueOnLogin({ userId: USER_ID });
-      await service.revoke(issued.rawToken);
-      const row = fake.rows.find((r) => r.id === issued.sessionId);
-      expect(row?.revokedAt).not.toBeNull();
+      const rotated = await service.rotate({ rawToken: issued.rawToken });
+      await service.revoke(rotated.rawToken);
+      expect(fake.rows.every((r) => r.revokedAt !== null)).toBe(true);
+      expect(marked).toEqual([[issued.sessionId, rotated.sessionId]]);
     });
 
     it('is silently a no-op for an unknown token (no enumeration oracle)', async () => {
       await expect(service.revoke('this-token-was-never-issued')).resolves.toBeUndefined();
-      expect(fake.calls.revoke).toHaveLength(0);
+      expect(fake.calls.revokeFamily).toHaveLength(0);
+      expect(marked).toHaveLength(0);
     });
 
-    it('is a no-op when the session is already revoked', async () => {
+    it('is idempotent when the session is already revoked', async () => {
       const issued = await service.issueOnLogin({ userId: USER_ID });
       await service.revoke(issued.rawToken);
-      fake.calls.revoke.length = 0;
-      await service.revoke(issued.rawToken);
-      expect(fake.calls.revoke).toHaveLength(0);
+      await expect(service.revoke(issued.rawToken)).resolves.toBeUndefined();
+    });
+
+    it('revokeFamilyOfSession revokes by session id and ignores unknown ids', async () => {
+      const issued = await service.issueOnLogin({ userId: USER_ID });
+      await service.revokeFamilyOfSession('missing');
+      expect(fake.calls.revokeFamily).toHaveLength(0);
+      await service.revokeFamilyOfSession(issued.sessionId);
+      expect(fake.calls.revokeFamily).toEqual([issued.familyId]);
     });
   });
 
   describe('revokeAllForUser', () => {
-    it('delegates to the repository', async () => {
+    it('delegates to the repository and reports the revoked ids', async () => {
+      const a = await service.issueOnLogin({ userId: USER_ID });
       await service.revokeAllForUser(USER_ID);
       expect(fake.calls.revokeAllForUser).toEqual([USER_ID]);
+      expect(marked).toEqual([[a.sessionId]]);
     });
   });
 });
