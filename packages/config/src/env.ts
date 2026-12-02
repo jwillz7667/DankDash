@@ -78,6 +78,21 @@ export const EnvSchema = z
 
     MAPBOX_ACCESS_TOKEN: z.string().min(1),
 
+    /**
+     * Server-side address geocoding (audit H-2). Every saved delivery address
+     * is geocoded by the API; the client's coordinates are only a drift
+     * check. `google` calls the Google Geocoding API with
+     * `GOOGLE_MAPS_API_KEY`. `fake` is a deterministic local/test stand-in
+     * and is refused at boot when NODE_ENV=production (and by env-check).
+     */
+    GEOCODING_PROVIDER: z.enum(['google', 'fake']).default('fake'),
+    GOOGLE_MAPS_API_KEY: z.string().min(1).optional(),
+    /**
+     * Maximum distance (meters) between the client-submitted coordinates and
+     * the server geocode before an address is rejected as inconsistent.
+     */
+    GEOCODING_MAX_DRIFT_METERS: z.coerce.number().positive().default(300),
+
     TWILIO_ACCOUNT_SID: z.string().min(1),
     TWILIO_AUTH_TOKEN: z.string().min(1),
     // Used by the masked-number Proxy product for driver↔customer calls
