@@ -30,3 +30,11 @@ export {
   type PublishRealtimeEventInput,
   type DecodedStreamEntry,
 } from './stream.js';
+
+export {
+  REALTIME_CONTROL_CHANNEL,
+  realtimeControlMessageSchema,
+  publishRealtimeControl,
+  decodeRealtimeControl,
+  type RealtimeControlMessage,
+} from './control.js';
