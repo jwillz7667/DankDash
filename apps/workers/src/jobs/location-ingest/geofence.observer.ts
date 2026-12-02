@@ -35,7 +35,8 @@
  */
 import { type Logger } from '@dankdash/config';
 import { type OrdersRepository } from '@dankdash/db';
-import { OrderError, nextOrderState } from '@dankdash/orders';
+import { OrderError } from '@dankdash/orders';
+import { transitionOrderFromWorker } from '../../shared/order-transition.js';
 import {
   ARRIVAL_THRESHOLD_METERS,
   extractDropoffPoint,
@@ -105,11 +106,15 @@ export function createGeofenceObserver(deps: GeofenceObserverDeps): GeofenceObse
     if (!isWithinArrivalThreshold({ lat, lng }, dropoff, threshold)) return;
 
     try {
-      await deps.orders.applyTransition(orderId, (locked) => ({
-        toStatus: nextOrderState(locked.status, 'DRIVER_ARRIVED'),
-        eventType: 'DRIVER_ARRIVED',
-        actorUserId: locked.driverId ?? undefined,
-        actorRole: 'driver',
+      // The arrival is attested on behalf of the order's assigned driver
+      // (the user id on `orders.driver_id`). The shared helper re-checks
+      // that under the row lock: if dispatch reassigned the order since
+      // our read, the `assignedDriver` rule refuses with an OrderError and
+      // we skip, same as any other lost race.
+      await transitionOrderFromWorker(deps.orders, {
+        orderId,
+        event: 'DRIVER_ARRIVED',
+        actor: { role: 'driver', userId: order.driverId },
         payload: {
           trigger: 'geofence',
           lat,
@@ -117,7 +122,7 @@ export function createGeofenceObserver(deps: GeofenceObserverDeps): GeofenceObse
           recordedAt,
           thresholdMeters: threshold,
         },
-      }));
+      });
       log.info(
         { orderId, driverId, recordedAt },
         'geofence: driver inside arrival threshold — order transitioned to arrived_at_dropoff',

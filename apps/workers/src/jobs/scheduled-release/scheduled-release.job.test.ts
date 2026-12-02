@@ -20,7 +20,7 @@ import { type Order, type OrdersRepository, type TransitionResolver } from '@dan
 import { SCHEDULED_DISPATCH_LEAD_MS } from '@dankdash/orders';
 import { RepositoryError } from '@dankdash/types';
 import { describe, expect, it, vi } from 'vitest';
-import { runScheduledReleaseJob } from './scheduled-release.job.js';
+import { ASAP_READY_STALE_AFTER_MS, runScheduledReleaseJob } from './scheduled-release.job.js';
 
 const NOW = new Date('2026-05-19T18:00:00.000Z');
 const SCHEDULED_FOR = new Date(NOW.getTime() + 10 * 60 * 1000);
@@ -103,6 +103,7 @@ function makeOrder(overrides: Partial<Order> = {}): Order {
 interface Fakes {
   readonly orders: OrdersRepository;
   readonly listScheduledReadyDue: ReturnType<typeof vi.fn>;
+  readonly listAsapReadyStale: ReturnType<typeof vi.fn>;
   readonly applyTransition: ReturnType<typeof vi.fn>;
 }
 
@@ -113,10 +114,12 @@ interface Fakes {
  */
 function makeFakes(args: {
   due?: readonly Order[];
+  asapStale?: readonly Order[];
   lockedStatus?: Order['status'];
   applyTransitionImpl?: (orderId: string, resolver: TransitionResolver) => Promise<Order>;
 }): Fakes {
   const listScheduledReadyDue = vi.fn().mockResolvedValue(args.due ?? []);
+  const listAsapReadyStale = vi.fn().mockResolvedValue(args.asapStale ?? []);
   const applyTransition =
     args.applyTransitionImpl !== undefined
       ? vi.fn(args.applyTransitionImpl)
@@ -135,9 +138,10 @@ function makeFakes(args: {
         );
   const orders = {
     listScheduledReadyDue,
+    listAsapReadyStale,
     applyTransition,
   } as unknown as OrdersRepository;
-  return { orders, listScheduledReadyDue, applyTransition };
+  return { orders, listScheduledReadyDue, listAsapReadyStale, applyTransition };
 }
 
 describe('runScheduledReleaseJob', () => {
@@ -167,7 +171,13 @@ describe('runScheduledReleaseJob', () => {
       deps: { orders: fakes.orders, logger: makeLogger() },
     });
 
-    expect(summary).toEqual({ considered: 3, released: 3, skipped: 0, errors: 0 });
+    expect(summary).toEqual({
+      considered: 3,
+      asapConsidered: 0,
+      released: 3,
+      skipped: 0,
+      errors: 0,
+    });
     expect(fakes.applyTransition).toHaveBeenCalledTimes(3);
 
     const [, resolver] = fakes.applyTransition.mock.calls[0] as [string, TransitionResolver];
@@ -197,7 +207,13 @@ describe('runScheduledReleaseJob', () => {
       deps: { orders: fakes.orders, logger: makeLogger() },
     });
 
-    expect(summary).toEqual({ considered: 1, released: 0, skipped: 1, errors: 0 });
+    expect(summary).toEqual({
+      considered: 1,
+      asapConsidered: 0,
+      released: 0,
+      skipped: 1,
+      errors: 0,
+    });
   });
 
   it('counts a DB fault as an error without aborting the rest of the batch', async () => {
@@ -230,6 +246,48 @@ describe('runScheduledReleaseJob', () => {
       deps: { orders: fakes.orders, logger: makeLogger() },
     });
 
-    expect(summary).toEqual({ considered: 2, released: 1, skipped: 0, errors: 1 });
+    expect(summary).toEqual({
+      considered: 2,
+      asapConsidered: 0,
+      released: 1,
+      skipped: 0,
+      errors: 1,
+    });
+  });
+
+  it('re-queues ASAP orders stuck in ready_for_pickup past the grace period (audit M-16)', async () => {
+    const stuck = makeOrder({ id: 'asap-1', scheduledFor: null });
+    const fakes = makeFakes({ asapStale: [stuck] });
+
+    const summary = await runScheduledReleaseJob({
+      now: NOW,
+      deps: { orders: fakes.orders, logger: makeLogger() },
+    });
+
+    expect(fakes.listAsapReadyStale).toHaveBeenCalledWith(
+      new Date(NOW.getTime() - ASAP_READY_STALE_AFTER_MS),
+    );
+    expect(summary).toEqual({
+      considered: 0,
+      asapConsidered: 1,
+      released: 1,
+      skipped: 0,
+      errors: 0,
+    });
+    const [orderId, resolver] = fakes.applyTransition.mock.calls[0] as [string, TransitionResolver];
+    expect(orderId).toBe('asap-1');
+    const decision = resolver({
+      id: 'asap-1',
+      status: 'ready_for_pickup',
+      userId: 'user-1',
+      dispensaryId: 'disp-1',
+      driverId: null,
+    });
+    expect(decision).toMatchObject({
+      toStatus: 'awaiting_driver',
+      eventType: 'DISPATCH_QUEUE',
+      actorRole: 'system',
+      payload: { trigger: 'asap_ready_sweep' },
+    });
   });
 });
