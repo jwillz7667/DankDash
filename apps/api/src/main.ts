@@ -24,7 +24,7 @@
 // is enforced here intentionally over the lint rule.
 /* eslint-disable import/order */
 import { apiOtelHandle } from './infrastructure/tracing.js';
-import { loadEnv } from '@dankdash/config';
+import { assertBootEnv, loadEnv } from '@dankdash/config';
 import { registerGracefulShutdown } from '@dankdash/observability';
 import helmet from '@fastify/helmet';
 import { Logger } from '@nestjs/common';
@@ -56,6 +56,11 @@ async function bootstrap(): Promise<void> {
   const env = loadEnv({
     allowPartial: process.env['ALLOW_PARTIAL_ENV'] === '1',
   });
+  // Semantic env gate (feature-flag coherence, JWT key pair, and in
+  // production the refusal of PAYMENTS_BYPASS_ENABLED / unacknowledged
+  // ENABLE_METRC=false / unacknowledged ENABLE_API_DOCS). Throws before
+  // anything listens, so a dangerous flag stops the deploy.
+  assertBootEnv(env);
   const logger = resolveLogger(env);
 
   if (env.PAYMENTS_BYPASS_ENABLED) {
@@ -150,7 +155,8 @@ async function bootstrap(): Promise<void> {
   // production that is reconnaissance handed to an attacker, so mount it
   // only outside production, or when an operator explicitly opts in via
   // ENABLE_API_DOCS (e.g. a locked-down internal prod). A default
-  // production deploy never exposes it.
+  // production deploy never exposes it, and assertBootEnv refuses
+  // ENABLE_API_DOCS in production unless ALLOW_API_DOCS_IN_PRODUCTION=true.
   if (env.NODE_ENV !== 'production' || env.ENABLE_API_DOCS) {
     const swagger = new DocumentBuilder()
       .setTitle('DankDash API')
