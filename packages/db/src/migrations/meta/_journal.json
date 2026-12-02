@@ -155,6 +155,13 @@
       "when": 1751472000001,
       "tag": "0026_user_favorites",
       "breakpoints": true
+    },
+    {
+      "idx": 35,
+      "version": "7",
+      "when": 1751480000035,
+      "tag": "0035_rls_enforcement",
+      "breakpoints": true
     }
   ]
 }

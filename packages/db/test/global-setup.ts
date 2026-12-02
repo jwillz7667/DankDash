@@ -17,6 +17,10 @@ let testDb: TestDatabase | undefined;
 export default async function (): Promise<() => Promise<void>> {
   testDb = await setupTestDb();
   process.env['TEST_DATABASE_URL'] = testDb.connectionString;
+  // Non-superuser, non-owner role with the production app privileges, so
+  // row-level-security tests run with the policies actually enforced.
+  const appRole = await testDb.createAppRole();
+  process.env['TEST_APP_DATABASE_URL'] = appRole.connectionString;
   return async () => {
     if (testDb !== undefined) {
       await testDb.stop();
