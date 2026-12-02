@@ -1849,15 +1849,22 @@ describe('repository coverage', () => {
 
       const reclaimed = await metrc.claimNextDue(new Date(retryAt1.getTime() + 1), leaseMs);
       expect(reclaimed?.id).toBe(tB.id);
+      const tokenB2 = reclaimed?.leaseToken ?? '';
+      // The write-ahead marker keeps the earliest ambiguous attempt.
+      expect(await metrc.markAttemptStarted(tB.id, tokenB2, new Date())).toBe(true);
+      expect((await metrc.findById(tB.id))?.outcomeUnknownSince?.getTime()).toBe(
+        unknownSince.getTime(),
+      );
+      expect(await metrc.markAttemptStarted(tB.id, tokenA, new Date())).toBe(false);
       const retryAt2 = new Date(claimNow.getTime() + 300_000);
-      const retried2 = await metrc.scheduleRetry(tB.id, reclaimed?.leaseToken ?? '', {
+      const retried2 = await metrc.scheduleRetry(tB.id, tokenB2, {
         nextRetryAt: retryAt2,
-        failureReason: 'timeout',
-        outcomeUnknownSince: new Date(claimNow.getTime() + 5_000),
+        failureReason: 'connect refused',
+        outcomeUnknownSince: null,
       });
       expect(retried2?.status).toBe('pending');
       expect(retried2?.retryCount).toBe(2);
-      expect(retried2?.outcomeUnknownSince?.getTime()).toBe(unknownSince.getTime());
+      expect(retried2?.outcomeUnknownSince).toBeNull();
 
       // Terminal failure on tC (e.g. 422) — status flips to failed,
       // retry_count still increments so the alert payload shows the
@@ -2101,6 +2108,61 @@ describe('repository coverage', () => {
         (n) => n.id === failure.id,
       );
       expect(failureAfter?.error).toBe('provider rejected');
+    });
+
+    it('PushTokens.registerExclusive: one active row per APNs token across users (audit M-20)', async () => {
+      const pool = getPool();
+      const tokens = new PushTokensRepository(pool.db);
+      const shared = `apns-shared-${String(Math.floor(Math.random() * 1_000_000))}`;
+      const [bob] = await pool.sql<{ id: string }[]>`
+        INSERT INTO users (email, password_hash, role, status, first_name, last_name, date_of_birth)
+        VALUES (${`push.${shared}@example.com`}, 'x', 'customer', 'active', 'Bob', 'B', '1990-01-01')
+        RETURNING id
+      `;
+      const aliceRow = await tokens.registerExclusive({
+        userId: ALICE,
+        deviceId: 'shared-phone',
+        apnsToken: shared,
+        platform: 'ios',
+        appVariant: 'consumer',
+      });
+      expect(aliceRow.deactivatedOthers).toBe(0);
+      const bobRow = await tokens.registerExclusive({
+        userId: bob!.id,
+        deviceId: 'shared-phone',
+        apnsToken: shared,
+        platform: 'ios',
+        appVariant: 'consumer',
+      });
+      expect(bobRow.deactivatedOthers).toBe(1);
+      expect((await tokens.findById(aliceRow.row.id))?.isActive).toBe(false);
+      expect((await tokens.listActiveForUser(ALICE)).some((t) => t.apnsToken === shared)).toBe(
+        false,
+      );
+
+      // Concurrent registrations of one token still leave a single active row.
+      const contested = `${shared}-race`;
+      await Promise.all([
+        tokens.registerExclusive({
+          userId: ALICE,
+          deviceId: 'race-phone',
+          apnsToken: contested,
+          platform: 'ios',
+          appVariant: 'consumer',
+        }),
+        tokens.registerExclusive({
+          userId: bob!.id,
+          deviceId: 'race-phone',
+          apnsToken: contested,
+          platform: 'ios',
+          appVariant: 'consumer',
+        }),
+      ]);
+      const [active] = await pool.sql<{ count: string }[]>`
+        SELECT COUNT(*)::text AS count FROM push_tokens
+        WHERE apns_token = ${contested} AND is_active = true
+      `;
+      expect(active?.count).toBe('1');
     });
 
     it('PushTokens: upsert, listActiveForUser, deactivate, deactivateByApnsToken', async () => {

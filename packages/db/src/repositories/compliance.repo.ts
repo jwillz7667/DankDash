@@ -98,11 +98,12 @@ export interface MetrcRetryInput {
   readonly failureReason: string;
   readonly responsePayload?: unknown;
   /**
-   * Set when this attempt may have reached Metrc. Kept at the earliest
-   * value across attempts so the receipt lookup window always starts
-   * before the first ambiguous POST.
+   * New value for `outcome_unknown_since`. Omit to leave it unchanged.
+   * The worker passes the earliest ambiguous attempt time (so the lookup
+   * window always covers the first POST that may have landed), or `null`
+   * once it knows nothing is outstanding.
    */
-  readonly outcomeUnknownSince?: Date;
+  readonly outcomeUnknownSince?: Date | null;
 }
 
 export interface MetrcCreateIfAbsentResult {
@@ -302,6 +303,25 @@ export class MetrcTransactionsRepository extends BaseRepository {
   }
 
   /**
+   * Write-ahead marker for a POST: stamps `outcome_unknown_since` (keeping
+   * an earlier value) before the request leaves the process. If the
+   * worker dies between Metrc accepting the receipt and `markReported`,
+   * the next attempt sees the marker and looks the receipt up instead of
+   * POSTing a duplicate. Fenced; returns false if the lease is gone.
+   */
+  async markAttemptStarted(id: string, leaseToken: string, at: Date): Promise<boolean> {
+    const rows = await this.db
+      .update(metrcTransactions)
+      .set({
+        outcomeUnknownSince: sql`COALESCE(${metrcTransactions.outcomeUnknownSince}, ${at.toISOString()}::timestamptz)`,
+        updatedAt: new Date(),
+      })
+      .where(this.fence(id, leaseToken))
+      .returning({ id: metrcTransactions.id });
+    return rows.length > 0;
+  }
+
+  /**
    * Records a transient Metrc failure and schedules the next attempt.
    * The row stays in `pending` — the backoff is encoded by pushing
    * `nextRetryAt` forward, not by flipping status. Increments
@@ -320,9 +340,7 @@ export class MetrcTransactionsRepository extends BaseRepository {
     const unknownSince =
       input.outcomeUnknownSince === undefined
         ? {}
-        : {
-            outcomeUnknownSince: sql`COALESCE(${metrcTransactions.outcomeUnknownSince}, ${input.outcomeUnknownSince.toISOString()}::timestamptz)`,
-          };
+        : { outcomeUnknownSince: input.outcomeUnknownSince };
     const [row] = await this.db
       .update(metrcTransactions)
       .set({
