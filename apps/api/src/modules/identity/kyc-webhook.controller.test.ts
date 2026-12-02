@@ -65,6 +65,10 @@ class FakeWebhookEventsRepo {
       eventType: input.eventType,
       receivedAt: new Date(),
       expiresAt: input.expiresAt,
+      status: 'processed',
+      attempts: 1,
+      lastError: null,
+      updatedAt: new Date(),
     };
     this.seen.set(input.eventId, row);
     return Promise.resolve({ recorded: true, existing: null });
