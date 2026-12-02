@@ -3,7 +3,7 @@
  * DELETE /v1/me.
  *
  * Deletion is a cross-cutting orchestration (identity + sessions + addresses
- * + payment methods + orders), so it lives in its own service rather than
+ * + payment methods + push tokens + orders), so it lives in its own service rather than
  * bloating IdentityService. It follows the same ScopedReposFactory pattern as
  * CartService / AddressesService: the DI container supplies the singleton
  * `Database`, the factory builds tx-bound repositories on demand, and the
@@ -35,6 +35,7 @@ import {
   type OrdersRepository,
   type PasswordResetTokensRepository,
   type PaymentMethodsRepository,
+  type PushTokensRepository,
   type SessionsRepository,
   type UserAddressesRepository,
   type UsersRepository,
@@ -51,6 +52,7 @@ export interface AccountDeletionScopedRepos {
   readonly paymentMethods: PaymentMethodsRepository;
   readonly orders: OrdersRepository;
   readonly favorites: FavoritesRepository;
+  readonly pushTokens: PushTokensRepository;
 }
 
 export type AccountDeletionScopedReposFactory = (db: Database) => AccountDeletionScopedRepos;
@@ -88,15 +90,22 @@ export class AccountDeletionService {
 
       // Log out everywhere and kill credential-recovery vectors. Inside the
       // tx, so an in-flight refresh/reset racing the delete loses at commit.
-      await repos.sessions.revokeAllForUser(userId);
+      // Session rows also lose their IP / user agent / device trail (M-19).
+      await repos.sessions.revokeAndScrubAllForUser(userId);
       await repos.passwordResetTokens.invalidateAllActiveForUser(userId);
 
-      // PII teardown on the user's owned, non-statutory records.
-      await repos.userAddresses.softDeleteAllForUser(userId);
-      await repos.paymentMethods.softDeleteAllForUser(userId);
-      // Favorites carry no statutory retention and no PII — hard-delete them
-      // outright so nothing dangles for the anonymized shell.
+      // PII teardown on the user's owned, non-statutory records (M-19).
+      // Soft-delete alone left street addresses, geocodes, gate codes and
+      // bank refs readable; these scrub the identifying fields on every row
+      // the user ever had and tombstone them. Rows are retained only because
+      // retained orders / payment transactions reference them.
+      await repos.userAddresses.anonymizeAllForUser(userId);
+      await repos.paymentMethods.anonymizeAllForUser(userId);
+      // Favorites and push tokens carry no statutory retention — hard-delete
+      // them outright so nothing dangles for the anonymized shell, and the
+      // device stops receiving pushes.
       await repos.favorites.deleteAllForUser(userId);
+      await repos.pushTokens.deleteAllForUser(userId);
 
       // Anonymize the identity root + soft-delete. The repo's `deleted_at IS
       // NULL` guard returns null if a concurrent delete won the race → abort

@@ -231,6 +231,35 @@ export class PaymentMethodsRepository extends BaseRepository {
   }
 
   /**
+   * Account-deletion arm for payment methods (audit M-19). Soft-delete alone
+   * left the Aeropay bank ref, bank name and last4 on every row. This scrubs
+   * the bank linkage (sealed ref, blind index, legacy plaintext, bank name,
+   * last4) on every row the user ever owned — including ones soft-deleted
+   * earlier — flips status to `revoked` so nothing can charge it, and
+   * tombstones live rows. Rows are retained (FK from `payment_transactions`
+   * is ON DELETE RESTRICT); the money trail lives on payment_transactions and
+   * the ledger, which carry their own 7-year retention. Returns rows scrubbed.
+   */
+  async anonymizeAllForUser(userId: string, now: Date = new Date()): Promise<number> {
+    const result = await this.db
+      .update(paymentMethods)
+      .set({
+        aeropayPaymentMethodRef: null,
+        aeropayPaymentMethodRefEnc: null,
+        aeropayPaymentMethodRefHash: null,
+        bankName: null,
+        bankNameEnc: null,
+        last4: null,
+        isDefault: false,
+        status: 'revoked',
+        deletedAt: sql`coalesce(${paymentMethods.deletedAt}, ${now.toISOString()}::timestamptz)`,
+        updatedAt: now,
+      })
+      .where(eq(paymentMethods.userId, userId));
+    return result.count;
+  }
+
+  /**
    * Soft-deletes every live payment method a user owns in one statement.
    * Clears `is_default` in the same write so the one-default partial unique
    * index never trips. Returns the number of rows tombstoned. Rows are

@@ -3,6 +3,11 @@ export {
   type AccountDeletionResponse,
 } from './account-deletion.dto.js';
 export {
+  DataExportResponseSchema,
+  type DataExportOrder,
+  type DataExportResponse,
+} from './data-export.dto.js';
+export {
   CreateAddressRequestDto,
   CreateAddressRequestSchema,
   ListAddressesResponseSchema,

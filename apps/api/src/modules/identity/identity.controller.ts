@@ -9,10 +9,15 @@
  *                                         inquiry; returns the hosted-flow URL
  *                                         the iOS client opens in
  *                                         SFSafariViewController.
+ *   GET   /v1/me/export                — Authenticated. Spec §8.2 data
+ *                                         export: the caller's own records as
+ *                                         one JSON document. no-store,
+ *                                         rate-limited (3/hour/user).
  *   DELETE /v1/me                      — Authenticated. Irreversibly deletes
  *                                         the account: anonymizes PII,
- *                                         revokes sessions, soft-deletes
- *                                         addresses + payment methods. 409 if
+ *                                         revokes + scrubs sessions, scrubs
+ *                                         and tombstones addresses + payment
+ *                                         methods, deletes push tokens. 409 if
  *                                         an order is still in flight.
  *
  * The webhook lives on a separate controller because the body shape is raw
@@ -20,12 +25,15 @@
  * @Public — keeping the surfaces split avoids accidental cross-routing of
  * auth requirements.
  */
-import { Body, Controller, Delete, Get, Patch, Post } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Header, Patch, Post } from '@nestjs/common';
+import { RateLimit } from '../../common/decorators/rate-limit.decorator.js';
 import { CurrentUser } from '../auth/decorators/current-user.decorator.js';
 import { AccountDeletionService } from './account-deletion.service.js';
+import { DataExportService } from './data-export.service.js';
 import {
   UpdateMeRequestDto,
   type AccountDeletionResponse,
+  type DataExportResponse,
   type DispensaryMembershipsResponse,
   type KycStartResponse,
   type MeResponse,
@@ -38,6 +46,7 @@ export class IdentityController {
   constructor(
     private readonly identity: IdentityService,
     private readonly accountDeletion: AccountDeletionService,
+    private readonly dataExport: DataExportService,
   ) {}
 
   @Get('me')
@@ -68,6 +77,19 @@ export class IdentityController {
   @Post('identity/kyc/start')
   startKyc(@CurrentUser() user: AuthenticatedUser): Promise<KycStartResponse> {
     return this.identity.startKyc(user.userId);
+  }
+
+  /**
+   * Spec §8.2 data export. Synchronous: a customer's footprint is small
+   * (orders paged 100 at a time inside one read-only snapshot). The body
+   * holds the caller's own Restricted data (DOB), so it must never be
+   * cached by an intermediary.
+   */
+  @Get('me/export')
+  @Header('Cache-Control', 'no-store')
+  @RateLimit({ name: 'me-export', tracker: 'user', limit: 3, windowMs: 60 * 60_000 })
+  exportMe(@CurrentUser() user: AuthenticatedUser): Promise<DataExportResponse> {
+    return this.dataExport.exportForUser(user.userId);
   }
 
   @Delete('me')

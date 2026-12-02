@@ -147,3 +147,14 @@ hasher })` from `@dankdash/db` at boot (the API's `EncryptionModule` and workers
 - Test harnesses truncate through `truncateIncludingAppendOnly(sql, statement)` /
   `truncateIncludingAppendOnlyDb(db, statement)` from `@dankdash/db`.
 - The seed CLI runs only with `NODE_ENV` in `development|test` **and** `DANKDASH_ALLOW_SEED=1`.
+
+## Data export and account deletion (owner: data-protection)
+
+- `GET /v1/me/export` (authenticated, any role) → 200 JSON `DataExportResponse`
+  (`apps/api/src/modules/identity/dto/data-export.dto.ts`, `formatVersion: 1`), header
+  `Cache-Control: no-store`, rate limit 3/hour/user (429). Deleted/unknown user → 404. Clients that
+  add an "Export my data" entry point consume this shape as-is.
+- `DELETE /v1/me` response is unchanged (`{ deletedAt }`, 409 `ACCOUNT_HAS_ACTIVE_ORDERS`). It now
+  additionally scrubs addresses, payment-method bank linkage, KYC provider ref and session
+  IP/user agent, and deletes push tokens. Clients still call `DELETE /v1/me/push-tokens/:id` on
+  sign-out as before; deletion makes that call unnecessary afterwards but harmless.

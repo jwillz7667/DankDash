@@ -11,6 +11,7 @@ import { describe, expect, it } from 'vitest';
 import { IdentityController } from './identity.controller.js';
 import type {
   AccountDeletionResponse,
+  DataExportResponse,
   DispensaryMembershipsResponse,
   KycStartResponse,
   MeResponse,
@@ -107,21 +108,43 @@ class FakeAccountDeletionService {
   };
 }
 
+class FakeDataExportService {
+  readonly calls = { exportForUser: [] as string[] };
+  readonly marker = { formatVersion: 1 } as unknown as DataExportResponse;
+
+  exportForUser = (userId: string): Promise<DataExportResponse> => {
+    this.calls.exportForUser.push(userId);
+    return Promise.resolve(this.marker);
+  };
+}
+
 function makeController(): {
   controller: IdentityController;
   identity: FakeIdentityService;
   accountDeletion: FakeAccountDeletionService;
+  dataExport: FakeDataExportService;
 } {
   const identity = new FakeIdentityService();
   const accountDeletion = new FakeAccountDeletionService();
+  const dataExport = new FakeDataExportService();
   const controller = new IdentityController(
     identity as unknown as never,
     accountDeletion as unknown as never,
+    dataExport as unknown as never,
   );
-  return { controller, identity, accountDeletion };
+  return { controller, identity, accountDeletion, dataExport };
 }
 
 describe('IdentityController', () => {
+  it('exportMe exports only the @CurrentUser subject', async () => {
+    const { controller, dataExport } = makeController();
+
+    const res = await controller.exportMe(USER);
+
+    expect(res).toBe(dataExport.marker);
+    expect(dataExport.calls.exportForUser).toEqual([USER.userId]);
+  });
+
   it('getMe pulls userId from the @CurrentUser claim', async () => {
     const { controller, identity } = makeController();
 

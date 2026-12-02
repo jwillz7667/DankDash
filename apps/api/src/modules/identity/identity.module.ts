@@ -18,14 +18,21 @@
  * module graph.
  */
 import {
+  AgeVerificationsRepository,
   DispensariesRepository,
   DispensaryStaffRepository,
+  DriversRepository,
   FavoritesRepository,
+  NotificationPreferencesRepository,
+  OrderItemsRepository,
   OrdersRepository,
   PasswordResetTokensRepository,
   PaymentMethodsRepository,
+  PaymentTransactionsRepository,
+  PushTokensRepository,
   SessionsRepository,
   UserAddressesRepository,
+  UserIdDocumentsRepository,
   UsersRepository,
   WebhookEventsProcessedRepository,
   type Database,
@@ -39,6 +46,7 @@ import {
 } from './account-deletion.service.js';
 import { AddressesController } from './addresses.controller.js';
 import { AddressesService, type AddressesScopedRepos } from './addresses.service.js';
+import { DataExportService, type DataExportScopedRepos } from './data-export.service.js';
 import { IdentityController } from './identity.controller.js';
 import { IdentityService } from './identity.service.js';
 import { KycWebhookController } from './kyc-webhook.controller.js';
@@ -101,6 +109,32 @@ const accountDeletionServiceProvider: FactoryProvider<AccountDeletionService> = 
         paymentMethods: new PaymentMethodsRepository(scopedDb),
         orders: new OrdersRepository(scopedDb),
         favorites: new FavoritesRepository(scopedDb),
+        pushTokens: new PushTokensRepository(scopedDb),
+      }),
+    ),
+};
+
+const dataExportServiceProvider: FactoryProvider<DataExportService> = {
+  provide: DataExportService,
+  inject: [DRIZZLE_DB],
+  useFactory: (db: Database): DataExportService =>
+    new DataExportService(
+      db,
+      (scopedDb): DataExportScopedRepos => ({
+        users: new UsersRepository(scopedDb),
+        userAddresses: new UserAddressesRepository(scopedDb),
+        userIdDocuments: new UserIdDocumentsRepository(scopedDb),
+        sessions: new SessionsRepository(scopedDb),
+        paymentMethods: new PaymentMethodsRepository(scopedDb),
+        paymentTransactions: new PaymentTransactionsRepository(scopedDb),
+        orders: new OrdersRepository(scopedDb),
+        orderItems: new OrderItemsRepository(scopedDb),
+        ageVerifications: new AgeVerificationsRepository(scopedDb),
+        favorites: new FavoritesRepository(scopedDb),
+        pushTokens: new PushTokensRepository(scopedDb),
+        notificationPreferences: new NotificationPreferencesRepository(scopedDb),
+        drivers: new DriversRepository(scopedDb),
+        dispensaryStaff: new DispensaryStaffRepository(scopedDb),
       }),
     ),
 };
@@ -115,7 +149,8 @@ const accountDeletionServiceProvider: FactoryProvider<AccountDeletionService> = 
     identityServiceProvider,
     addressesServiceProvider,
     accountDeletionServiceProvider,
+    dataExportServiceProvider,
   ],
-  exports: [IdentityService, AddressesService, AccountDeletionService],
+  exports: [IdentityService, AddressesService, AccountDeletionService, DataExportService],
 })
 export class IdentityModule {}

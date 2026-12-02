@@ -44,6 +44,7 @@ export {
   type StaffWithUserRow,
 } from './dispensaries.repo.js';
 export {
+  ANONYMIZED_ADDRESS_LINE,
   type CreateUserAddressInput,
   PasswordResetTokensRepository,
   type RotateSessionInput,

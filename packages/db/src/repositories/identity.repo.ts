@@ -66,6 +66,11 @@ const ANONYMIZED_PASSWORD_HASH = 'account-deleted:no-login';
 /** RFC 6761 reserved, guaranteed-non-routable domain for tombstoned emails. */
 const ANONYMIZED_EMAIL_DOMAIN = 'deleted.invalid';
 
+/** Written over `user_addresses.line1` (NOT NULL) on account deletion. */
+export const ANONYMIZED_ADDRESS_LINE = '[deleted]';
+/** Null island — written over `user_addresses.location` (NOT NULL) on deletion. */
+const ANONYMIZED_LOCATION: GeoPoint = { type: 'Point', coordinates: [0, 0] };
+
 const ADDRESS_LOCATION_SQL = sql<string>`ST_AsGeoJSON(${userAddresses.location})`;
 
 function inflateAddress(row: UserAddressRow): UserAddress {
@@ -181,7 +186,12 @@ export class UsersRepository extends BaseRepository {
    *                  NOT NULL UNIQUE so it cannot be nulled; tokenizing also
    *                  frees the user's real address for a future re-signup.
    *   - phone, firstName, lastName → null (directly identifying).
-   *   - dateOfBirth, mfaSecretEnc  → null (Restricted PII — spec §8.1).
+   *   - dateOfBirth (legacy + sealed), mfaSecretEnc → null (Restricted —
+   *                  spec §8.1).
+   *   - kycProvider, kycProviderRef → null (the Persona inquiry id links
+   *                  the shell back to the provider's identity record; the
+   *                  statutory age-verification proof lives on
+   *                  `age_verifications`, which is retained). Audit M-19.
    *   - mfaEnabled → false (the secret is gone; keep the flag consistent).
    *   - passwordHash → non-verifiable sentinel (see ANONYMIZED_PASSWORD_HASH).
    *
@@ -199,6 +209,8 @@ export class UsersRepository extends BaseRepository {
         lastName: null,
         dateOfBirth: null,
         dateOfBirthEnc: null,
+        kycProvider: null,
+        kycProviderRef: null,
         mfaEnabled: false,
         mfaSecretEnc: null,
         passwordHash: ANONYMIZED_PASSWORD_HASH,
@@ -264,6 +276,37 @@ export class UserAddressesRepository extends BaseRepository {
       .from(userAddresses)
       .where(and(eq(userAddresses.userId, userId), isNull(userAddresses.deletedAt)))
       .orderBy(desc(userAddresses.isDefault), desc(userAddresses.createdAt));
+    return rows.map((row) => inflateAddress(row));
+  }
+
+  /**
+   * Every address a user has ever saved, including soft-deleted rows — the
+   * data-export surface (`GET /v1/me/export`). Newest first.
+   */
+  async listAllForUser(userId: string): Promise<readonly UserAddress[]> {
+    const rows = await this.db
+      .select({
+        id: userAddresses.id,
+        userId: userAddresses.userId,
+        label: userAddresses.label,
+        line1: userAddresses.line1,
+        line2: userAddresses.line2,
+        city: userAddresses.city,
+        region: userAddresses.region,
+        postalCode: userAddresses.postalCode,
+        country: userAddresses.country,
+        location: ADDRESS_LOCATION_SQL,
+        isDefault: userAddresses.isDefault,
+        isValidated: userAddresses.isValidated,
+        validatedAt: userAddresses.validatedAt,
+        deliveryInstructions: userAddresses.deliveryInstructions,
+        createdAt: userAddresses.createdAt,
+        updatedAt: userAddresses.updatedAt,
+        deletedAt: userAddresses.deletedAt,
+      })
+      .from(userAddresses)
+      .where(eq(userAddresses.userId, userId))
+      .orderBy(desc(userAddresses.createdAt));
     return rows.map((row) => inflateAddress(row));
   }
 
@@ -335,6 +378,37 @@ export class UserAddressesRepository extends BaseRepository {
       .update(userAddresses)
       .set({ deletedAt: now, updatedAt: now, isDefault: false })
       .where(and(eq(userAddresses.userId, userId), isNull(userAddresses.deletedAt)));
+    return result.count;
+  }
+  /**
+   * Account-deletion arm for addresses (audit M-19). Soft-delete alone left
+   * the street address, geocode and gate codes readable for every address
+   * the user ever saved. This scrubs the identifying fields on ALL of the
+   * user's rows (including ones soft-deleted earlier) and tombstones them:
+   *   - line1 → ANONYMIZED_ADDRESS_LINE (column is NOT NULL)
+   *   - line2, label, deliveryInstructions → null
+   *   - location → POINT(0 0) (column is NOT NULL; null island is an
+   *     unmistakable sentinel no delivery polygon contains)
+   * City / region / postal code are kept: coarse, non-identifying, and what
+   * the retained order rows aggregate on. The rows themselves stay because
+   * `orders.delivery_address_id` is ON DELETE RESTRICT; the order's own
+   * `delivery_address_snapshot` is the statutory delivery record (5-year
+   * OCM retention) and is intentionally untouched. Returns rows scrubbed.
+   */
+  async anonymizeAllForUser(userId: string, now: Date = new Date()): Promise<number> {
+    const result = await this.db
+      .update(userAddresses)
+      .set({
+        line1: ANONYMIZED_ADDRESS_LINE,
+        line2: null,
+        label: null,
+        deliveryInstructions: null,
+        location: pointToSql(ANONYMIZED_LOCATION),
+        isDefault: false,
+        deletedAt: sql`coalesce(${userAddresses.deletedAt}, ${now.toISOString()}::timestamptz)`,
+        updatedAt: now,
+      })
+      .where(eq(userAddresses.userId, userId));
     return result.count;
   }
 }
@@ -456,6 +530,37 @@ export class SessionsRepository extends BaseRepository {
       .update(sessions)
       .set({ revokedAt: new Date() })
       .where(and(eq(sessions.familyId, familyId), isNull(sessions.revokedAt)));
+    return result.count;
+  }
+
+  /** Every session row for a user, newest first — data export. */
+  async listForUser(userId: string): Promise<readonly Session[]> {
+    return this.db
+      .select()
+      .from(sessions)
+      .where(eq(sessions.userId, userId))
+      .orderBy(desc(sessions.createdAt));
+  }
+
+  /**
+   * Account-deletion arm for sessions (audit M-19): revokes every live
+   * session AND scrubs the device/network trail (IP, user agent, device id,
+   * device fingerprint) from every session row the user ever had, revoked or
+   * not. Expired rows are eventually hard-deleted by `deleteExpired`, but
+   * until then they must not tie the anonymized shell to an IP or device.
+   * Returns the number of rows scrubbed.
+   */
+  async revokeAndScrubAllForUser(userId: string, now: Date = new Date()): Promise<number> {
+    const result = await this.db
+      .update(sessions)
+      .set({
+        revokedAt: sql`coalesce(${sessions.revokedAt}, ${now.toISOString()}::timestamptz)`,
+        ipAddress: null,
+        userAgent: null,
+        deviceId: null,
+        deviceFingerprint: null,
+      })
+      .where(eq(sessions.userId, userId));
     return result.count;
   }
 

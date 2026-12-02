@@ -9,9 +9,10 @@
  * deleted guards (404, same shape for both so a probe can't distinguish).
  *
  * Coverage focus:
- *   - happy path: sessions revoked, reset tokens invalidated, addresses +
- *     payment methods soft-deleted, user anonymized; response carries the
- *     tombstone timestamp from the anonymized row
+ *   - happy path: sessions revoked AND scrubbed of ip/ua/device, reset
+ *     tokens invalidated, addresses + payment methods anonymized (not merely
+ *     soft-deleted — audit M-19), favorites + push tokens deleted, user
+ *     anonymized; response carries the tombstone timestamp
  *   - ordering: the active-order guard runs BEFORE any destructive write
  *   - active orders → ConflictError ACCOUNT_HAS_ACTIVE_ORDERS, nothing torn
  *     down
@@ -32,6 +33,7 @@ import type {
   OrdersRepository,
   PasswordResetTokensRepository,
   PaymentMethodsRepository,
+  PushTokensRepository,
   SessionsRepository,
   User,
   UserAddressesRepository,
@@ -104,10 +106,10 @@ class FakeOrdersRepo {
 class FakeSessionsRepo {
   public revokeCalls: string[] = [];
   constructor(private readonly rec: Recorder) {}
-  revokeAllForUser = (userId: string): Promise<void> => {
-    this.rec.log.push('sessions.revokeAllForUser');
+  revokeAndScrubAllForUser = (userId: string): Promise<number> => {
+    this.rec.log.push('sessions.revokeAndScrubAllForUser');
     this.revokeCalls.push(userId);
-    return Promise.resolve();
+    return Promise.resolve(2);
   };
 }
 
@@ -122,21 +124,31 @@ class FakeResetTokensRepo {
 }
 
 class FakeAddressesRepo {
-  public softDeleteCalls: string[] = [];
+  public anonymizeCalls: string[] = [];
   constructor(private readonly rec: Recorder) {}
-  softDeleteAllForUser = (userId: string): Promise<number> => {
-    this.rec.log.push('userAddresses.softDeleteAllForUser');
-    this.softDeleteCalls.push(userId);
+  anonymizeAllForUser = (userId: string): Promise<number> => {
+    this.rec.log.push('userAddresses.anonymizeAllForUser');
+    this.anonymizeCalls.push(userId);
     return Promise.resolve(2);
   };
 }
 
 class FakePaymentMethodsRepo {
-  public softDeleteCalls: string[] = [];
+  public anonymizeCalls: string[] = [];
   constructor(private readonly rec: Recorder) {}
-  softDeleteAllForUser = (userId: string): Promise<number> => {
-    this.rec.log.push('paymentMethods.softDeleteAllForUser');
-    this.softDeleteCalls.push(userId);
+  anonymizeAllForUser = (userId: string): Promise<number> => {
+    this.rec.log.push('paymentMethods.anonymizeAllForUser');
+    this.anonymizeCalls.push(userId);
+    return Promise.resolve(1);
+  };
+}
+
+class FakePushTokensRepo {
+  public deleteCalls: string[] = [];
+  constructor(private readonly rec: Recorder) {}
+  deleteAllForUser = (userId: string): Promise<number> => {
+    this.rec.log.push('pushTokens.deleteAllForUser');
+    this.deleteCalls.push(userId);
     return Promise.resolve(1);
   };
 }
@@ -161,6 +173,7 @@ interface Rig {
   readonly addresses: FakeAddressesRepo;
   readonly paymentMethods: FakePaymentMethodsRepo;
   readonly favorites: FakeFavoritesRepo;
+  readonly pushTokens: FakePushTokensRepo;
 }
 
 function makeRig(): Rig {
@@ -172,6 +185,7 @@ function makeRig(): Rig {
   const addresses = new FakeAddressesRepo(rec);
   const paymentMethods = new FakePaymentMethodsRepo(rec);
   const favorites = new FakeFavoritesRepo(rec);
+  const pushTokens = new FakePushTokensRepo(rec);
 
   const fakeDb = {
     transaction: <T>(fn: (tx: unknown) => Promise<T>): Promise<T> => fn({}),
@@ -186,6 +200,7 @@ function makeRig(): Rig {
       paymentMethods: paymentMethods as unknown as PaymentMethodsRepository,
       orders: orders as unknown as OrdersRepository,
       favorites: favorites as unknown as FavoritesRepository,
+      pushTokens: pushTokens as unknown as PushTokensRepository,
     }) satisfies AccountDeletionScopedRepos;
 
   return {
@@ -198,6 +213,7 @@ function makeRig(): Rig {
     addresses,
     paymentMethods,
     favorites,
+    pushTokens,
   };
 }
 
@@ -214,9 +230,10 @@ describe('AccountDeletionService.deleteAccount', () => {
     expect(res).toEqual({ deletedAt: DELETED_AT.toISOString() });
     expect(rig.sessions.revokeCalls).toEqual([USER_ID]);
     expect(rig.resetTokens.invalidateCalls).toEqual([USER_ID]);
-    expect(rig.addresses.softDeleteCalls).toEqual([USER_ID]);
-    expect(rig.paymentMethods.softDeleteCalls).toEqual([USER_ID]);
+    expect(rig.addresses.anonymizeCalls).toEqual([USER_ID]);
+    expect(rig.paymentMethods.anonymizeCalls).toEqual([USER_ID]);
     expect(rig.favorites.deleteCalls).toEqual([USER_ID]);
+    expect(rig.pushTokens.deleteCalls).toEqual([USER_ID]);
     expect(rig.users.anonymizeCalls).toEqual([USER_ID]);
   });
 
@@ -225,7 +242,7 @@ describe('AccountDeletionService.deleteAccount', () => {
 
     // Sessions revoke is the first destructive step; the count must precede it.
     expect(rig.orders.countCalls).toEqual([USER_ID]);
-    expect(rig.rec.log[0]).toBe('sessions.revokeAllForUser');
+    expect(rig.rec.log[0]).toBe('sessions.revokeAndScrubAllForUser');
     expect(rig.rec.log[rig.rec.log.length - 1]).toBe('users.anonymizeAndSoftDelete');
   });
 
