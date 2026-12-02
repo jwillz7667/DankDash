@@ -41,6 +41,8 @@ export {
   type CreateDispensaryInput,
   DispensariesRepository,
   DispensaryStaffRepository,
+  type GuardedStaffMutation,
+  type GuardedStaffMutationResult,
   type StaffWithUserRow,
 } from './dispensaries.repo.js';
 export {

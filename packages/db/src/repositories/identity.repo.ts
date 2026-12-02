@@ -1,6 +1,7 @@
 import { RepositoryError } from '@dankdash/types';
-import { and, desc, eq, isNull, lt, sql } from 'drizzle-orm';
+import { and, desc, eq, gt, inArray, isNull, lt, or, sql } from 'drizzle-orm';
 import { type GeoPoint } from '../schema/custom-types.js';
+import { type UserRole } from '../schema/enums.js';
 import { parsePoint, pointToSql } from '../schema/geo.js';
 import {
   passwordResetTokens,
@@ -105,13 +106,154 @@ export class UsersRepository extends BaseRepository {
     return row ?? null;
   }
 
-  async markKycVerified(id: string, provider: string, providerRef: string): Promise<User | null> {
-    return this.update(id, {
-      kycVerifiedAt: new Date(),
-      kycProvider: provider,
-      kycProviderRef: providerRef,
-      status: 'active',
-    });
+  /**
+   * Applies a completed KYC verification in ONE statement (L-4).
+   *
+   *   - Only matches when `kyc_provider_ref` equals the inquiry being
+   *     reported, so a stale or foreign inquiry cannot verify the account.
+   *   - Stamps kyc_verified_at / kyc_provider and the provider-verified date
+   *     of birth together, so the DOB and the verification can never be
+   *     half-applied (compliance F13).
+   *   - Moves `pending_kyc` to `active` and leaves every other status alone:
+   *     completing KYC must never un-suspend or un-ban an account.
+   *
+   * Returns the updated row, or null when no live row has that inquiry ref.
+   */
+  async markKycVerified(
+    id: string,
+    input: {
+      readonly provider: string;
+      readonly providerRef: string;
+      readonly dateOfBirth: string;
+      readonly at?: Date;
+    },
+  ): Promise<User | null> {
+    const at = input.at ?? new Date();
+    const [row] = await this.db
+      .update(users)
+      .set({
+        kycVerifiedAt: at,
+        kycProvider: input.provider,
+        dateOfBirth: input.dateOfBirth,
+        status: sql`CASE WHEN ${users.status} = 'pending_kyc' THEN 'active'::user_status ELSE ${users.status} END`,
+        updatedAt: at,
+      })
+      .where(
+        and(eq(users.id, id), eq(users.kycProviderRef, input.providerRef), isNull(users.deletedAt)),
+      )
+      .returning();
+    return row ?? null;
+  }
+
+  /**
+   * Stores a freshly generated (encrypted) TOTP secret as the pending
+   * enrollment. Refuses (returns null) when MFA is already enabled, so a
+   * second setup can never stage a secret over an active one.
+   */
+  async setPendingMfaSecret(
+    id: string,
+    secretEnc: Uint8Array,
+    expiresAt: Date,
+  ): Promise<User | null> {
+    const [row] = await this.db
+      .update(users)
+      .set({
+        mfaPendingSecretEnc: secretEnc,
+        mfaPendingExpiresAt: expiresAt,
+        updatedAt: new Date(),
+      })
+      .where(and(eq(users.id, id), eq(users.mfaEnabled, false), isNull(users.deletedAt)))
+      .returning();
+    return row ?? null;
+  }
+
+  /**
+   * Promotes the pending secret to the active one. Conditional on the
+   * pending ciphertext still being the one the caller verified the code
+   * against and still being unexpired, so a concurrent /setup cannot swap
+   * the secret between verify and commit. Records the accepted step for
+   * replay protection. Returns null when the condition fails.
+   */
+  async activatePendingMfa(
+    id: string,
+    expectedPendingEnc: Uint8Array,
+    acceptedStep: number,
+    now: Date,
+  ): Promise<User | null> {
+    const [row] = await this.db
+      .update(users)
+      .set({
+        mfaEnabled: true,
+        mfaSecretEnc: sql`${users.mfaPendingSecretEnc}`,
+        mfaPendingSecretEnc: null,
+        mfaPendingExpiresAt: null,
+        mfaLastUsedStep: acceptedStep,
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(users.id, id),
+          eq(users.mfaEnabled, false),
+          eq(users.mfaPendingSecretEnc, expectedPendingEnc),
+          gt(users.mfaPendingExpiresAt, now),
+        ),
+      )
+      .returning();
+    return row ?? null;
+  }
+
+  /**
+   * TOTP replay guard: advances `mfa_last_used_step` to `step` only if it is
+   * strictly newer than the last accepted one. Exactly one of two concurrent
+   * submissions of the same code wins. Returns whether this call consumed
+   * the step.
+   */
+  async consumeMfaStep(id: string, step: number): Promise<boolean> {
+    const rows = await this.db
+      .update(users)
+      .set({ mfaLastUsedStep: step })
+      .where(
+        and(
+          eq(users.id, id),
+          eq(users.mfaEnabled, true),
+          or(isNull(users.mfaLastUsedStep), lt(users.mfaLastUsedStep, step)),
+        ),
+      )
+      .returning({ id: users.id });
+    return rows.length > 0;
+  }
+
+  /** Turns MFA off and clears every secret column, active and pending. */
+  async clearMfa(id: string): Promise<User | null> {
+    const [row] = await this.db
+      .update(users)
+      .set({
+        mfaEnabled: false,
+        mfaSecretEnc: null,
+        mfaPendingSecretEnc: null,
+        mfaPendingExpiresAt: null,
+        mfaLastUsedStep: null,
+        updatedAt: new Date(),
+      })
+      .where(eq(users.id, id))
+      .returning();
+    return row ?? null;
+  }
+
+  /**
+   * Raises a user's global role to `to` only when the current role is one
+   * of `from`. Never demotes and never touches roles outside `from` (admin,
+   * superadmin, driver). Returns the updated row, or null when the guard did
+   * not match (role already equal/higher, or outside the promotable set).
+   */
+  async promoteRole(id: string, to: UserRole, from: readonly UserRole[]): Promise<User | null> {
+    if (from.length === 0) return null;
+    const [row] = await this.db
+      .update(users)
+      .set({ role: to, updatedAt: new Date() })
+      .where(and(eq(users.id, id), inArray(users.role, [...from]), isNull(users.deletedAt)))
+      .returning();
+    return row ?? null;
   }
 
   async recordLogin(id: string, at: Date): Promise<void> {
@@ -374,24 +516,37 @@ export class SessionsRepository extends BaseRepository {
    * predecessor still usable — we never end up with two simultaneously
    * valid refresh tokens in the same family.
    */
-  async rotate(input: RotateSessionInput): Promise<Session> {
+  async rotate(input: RotateSessionInput): Promise<Session | null> {
     return this.db.transaction(async (tx) => {
       const successorId = input.successor.id ?? newId();
+      // Lock the predecessor FIRST, conditionally. Two concurrent
+      // rotations of the same token serialize on this row lock; the loser
+      // re-evaluates `rotated_at IS NULL` after the winner commits, matches
+      // zero rows and gets `null` back, which the service treats as reuse
+      // (family revoke + TOKEN_REVOKED) instead of a 500 (L-6). The
+      // successor is inserted before the predecessor is stamped because
+      // `rotated_to` is a foreign key to sessions.id.
+      const [locked] = await tx
+        .select({ id: sessions.id })
+        .from(sessions)
+        .where(
+          and(
+            eq(sessions.id, input.predecessorId),
+            isNull(sessions.rotatedAt),
+            isNull(sessions.revokedAt),
+          ),
+        )
+        .for('update');
+      if (locked === undefined) return null;
       const [successor] = await tx
         .insert(sessions)
         .values({ ...input.successor, id: successorId })
         .returning();
       if (successor === undefined) throw new RepositoryError('sessions insert returned no row');
-      const [predecessor] = await tx
+      await tx
         .update(sessions)
         .set({ rotatedAt: new Date(), rotatedTo: successorId })
-        .where(and(eq(sessions.id, input.predecessorId), isNull(sessions.rotatedAt)))
-        .returning({ id: sessions.id });
-      if (predecessor === undefined) {
-        throw new RepositoryError('predecessor session unavailable for rotation', {
-          predecessorId: input.predecessorId,
-        });
-      }
+        .where(eq(sessions.id, input.predecessorId));
       return successor;
     });
   }
@@ -402,6 +557,31 @@ export class SessionsRepository extends BaseRepository {
 
   async revoke(id: string): Promise<void> {
     await this.db.update(sessions).set({ revokedAt: new Date() }).where(eq(sessions.id, id));
+  }
+
+  /**
+   * Revocation status of one session for the access-token check (M-6).
+   * Returns null when no row exists.
+   */
+  async findRevocationState(
+    id: string,
+  ): Promise<{ readonly userId: string; readonly revoked: boolean } | null> {
+    const [row] = await this.db
+      .select({ userId: sessions.userId, revokedAt: sessions.revokedAt })
+      .from(sessions)
+      .where(eq(sessions.id, id))
+      .limit(1);
+    if (row === undefined) return null;
+    return { userId: row.userId, revoked: row.revokedAt !== null };
+  }
+
+  /** Ids of every session in a family, revoked or not (for cache eviction). */
+  async listIdsForFamily(familyId: string): Promise<readonly string[]> {
+    const rows = await this.db
+      .select({ id: sessions.id })
+      .from(sessions)
+      .where(eq(sessions.familyId, familyId));
+    return rows.map((r) => r.id);
   }
 
   /**
@@ -418,11 +598,14 @@ export class SessionsRepository extends BaseRepository {
     return result.count;
   }
 
-  async revokeAllForUser(userId: string): Promise<void> {
-    await this.db
+  /** Revokes every live session for a user; returns the revoked ids. */
+  async revokeAllForUser(userId: string): Promise<readonly string[]> {
+    const rows = await this.db
       .update(sessions)
       .set({ revokedAt: new Date() })
-      .where(and(eq(sessions.userId, userId), isNull(sessions.revokedAt)));
+      .where(and(eq(sessions.userId, userId), isNull(sessions.revokedAt)))
+      .returning({ id: sessions.id });
+    return rows.map((r) => r.id);
   }
 
   async deleteExpired(now: Date): Promise<number> {
