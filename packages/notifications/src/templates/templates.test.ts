@@ -13,6 +13,7 @@
  * Order-related templates use a canonical UUIDv7 prefix so the
  * `formatOrderShort('#01935F3D')` projection is deterministic across runs.
  */
+import { MN_MINIMUM_AGE_YEARS, MN_PER_TRANSACTION_LIMITS } from '@dankdash/compliance';
 import { describe, expect, it } from 'vitest';
 import { renderTemplate, TEMPLATES } from './registry.js';
 import type { NotificationTemplateKey } from '../types.js';
@@ -500,6 +501,17 @@ describe('auth templates', () => {
     const inApp = rendered[1];
     if (inApp?.channel !== 'in_app') throw new TypeError('expected in_app');
     expect(inApp.body).toContain('Hi Sam!');
+  });
+
+  it('auth.welcome states the statutory caps from the compliance constants (L-24)', () => {
+    const rendered = renderTemplate('auth.welcome', { firstName: 'Sam' });
+    const email = rendered[0];
+    if (email?.channel !== 'email') throw new TypeError('expected email');
+    const { flowerGramsMax, concentrateGramsMax, edibleThcMgMax } = MN_PER_TRANSACTION_LIMITS;
+    expect(email.text).toContain(
+      `${flowerGramsMax.toString()}g flower / ${concentrateGramsMax.toString()}g concentrate / ${edibleThcMgMax.toString()}mg total edible THC`,
+    );
+    expect(email.text).toContain(`You must be ${MN_MINIMUM_AGE_YEARS.toString()}+`);
   });
 
   it('auth.id_verification_required renders push + email with the reason', () => {
