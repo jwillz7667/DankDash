@@ -114,10 +114,29 @@ export interface EvaluationLocation {
   readonly longitude: number;
 }
 
+/**
+ * Authoritative geofence answer computed by the database (PostGIS
+ * `ST_Contains(delivery_polygon, point)`) inside the server's checkout
+ * transaction. See {@link EvaluationContext.deliveryGeofence}.
+ */
+export interface DeliveryGeofenceResult {
+  readonly insidePolygon: boolean;
+  readonly source: 'postgis';
+}
+
 export interface EvaluationContext {
   readonly user: EvaluationUser;
   readonly dispensary: EvaluationDispensary;
   readonly deliveryLocation: EvaluationLocation;
+  /**
+   * Server-side geofence result. When present, the geofence rule requires
+   * BOTH this database answer and the engine's own ray-casting check to
+   * place the address inside the polygon (fail closed if they disagree on
+   * an edge), and records both in the rule details for the audit snapshot.
+   * Omitted on DB-free callers (iOS preview, unit tests), where the engine's
+   * ray-casting result alone decides.
+   */
+  readonly deliveryGeofence?: DeliveryGeofenceResult;
   readonly cart: readonly CartLine[];
   /**
    * Injected for testability and to lock the wall-clock used across rules

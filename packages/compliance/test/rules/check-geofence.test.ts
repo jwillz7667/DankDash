@@ -44,6 +44,47 @@ describe('checkGeofence', () => {
     expect(res.passed).toBe(false);
   });
 
+  describe('with a database (PostGIS) result', () => {
+    it('passes when the database and ray-casting both say inside', () => {
+      const res = checkGeofence(
+        makeContext({
+          deliveryLocation: MPLS_POINT,
+          deliveryGeofence: { insidePolygon: true, source: 'postgis' },
+        }),
+      );
+      expect(res.passed).toBe(true);
+      expect(res.details).toEqual({
+        deliveryLocation: MPLS_POINT,
+        method: 'postgis',
+        databaseInside: true,
+        rayCastInside: true,
+      });
+    });
+
+    it('fails when the database says outside even if ray-casting says inside', () => {
+      const res = checkGeofence(
+        makeContext({
+          deliveryLocation: MPLS_POINT,
+          deliveryGeofence: { insidePolygon: false, source: 'postgis' },
+        }),
+      );
+      expect(res.passed).toBe(false);
+      expect(res.details['databaseInside']).toBe(false);
+      expect(res.details['rayCastInside']).toBe(true);
+    });
+
+    it('fails closed when ray-casting disagrees with a database "inside"', () => {
+      const res = checkGeofence(
+        makeContext({
+          deliveryLocation: HUDSON_WI,
+          deliveryGeofence: { insidePolygon: true, source: 'postgis' },
+        }),
+      );
+      expect(res.passed).toBe(false);
+      expect(res.details['rayCastInside']).toBe(false);
+    });
+  });
+
   it('echoes the deliveryLocation in details for audit', () => {
     const res = checkGeofence(makeContext({ deliveryLocation: MPLS_POINT }));
     expect(res.details['deliveryLocation']).toEqual(MPLS_POINT);

@@ -22,6 +22,7 @@ export type {
   ComplianceLimitsSnapshot,
   ComplianceTotalsSnapshot,
   DayHours,
+  DeliveryGeofenceResult,
   DispensaryHours,
   EvaluationContext,
   EvaluationDispensary,
