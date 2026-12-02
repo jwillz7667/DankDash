@@ -25,7 +25,6 @@
 /* eslint-disable import/order */
 import { apiOtelHandle } from './infrastructure/tracing.js';
 import { assertBootEnv, loadEnv } from '@dankdash/config';
-import { registerGracefulShutdown } from '@dankdash/observability';
 import helmet from '@fastify/helmet';
 import { Logger } from '@nestjs/common';
 import { NestFactory, Reflector } from '@nestjs/core';
@@ -39,6 +38,7 @@ import { RequestIdInterceptor } from './common/interceptors/request-id.intercept
 import { ZodValidationPipe } from './common/pipes/zod-validation.pipe.js';
 import { RATE_LIMIT_STORE, type RateLimitStore } from './common/rate-limit/rate-limit-store.js';
 import { resolveLogger } from './infrastructure/logger.js';
+import { installApiShutdown } from './infrastructure/shutdown.js';
 import {
   EXCEPTION_COUNTERS,
   HTTP_HISTOGRAMS,
@@ -90,7 +90,9 @@ async function bootstrap(): Promise<void> {
 
   app.useLogger(new Logger());
   app.setGlobalPrefix('v1', { exclude: ['health', 'health/ready', 'health/live'] });
-  app.enableShutdownHooks();
+  // NOTE: no app.enableShutdownHooks(). installApiShutdown below is the one
+  // signal handler; it awaits app.close() (which runs the same Nest
+  // lifecycle hooks) before flushing telemetry and exiting (M-5).
 
   await app.register(helmet, {
     contentSecurityPolicy: false, // API responds JSON; CSP belongs on the web tiers
@@ -172,13 +174,15 @@ async function bootstrap(): Promise<void> {
     logger.info('OpenAPI docs mounted at /docs');
   }
 
-  // Wire SIGTERM/SIGINT to flush OTel + Sentry before exit. Registered
-  // before `app.listen` so a signal arriving mid-bootstrap still drains;
-  // the bootstrap().catch at the bottom of this file owns the
-  // listen-failure path so we don't leak signal handlers there either.
-  registerGracefulShutdown({
-    otel: apiOtelHandle,
+  // Single SIGTERM/SIGINT path: drain in-flight requests via app.close(),
+  // then flush OTel + Sentry, then exit. Registered before `app.listen` so a
+  // signal arriving mid-bootstrap still drains; the bootstrap().catch at the
+  // bottom of this file owns the listen-failure path.
+  installApiShutdown({
+    app,
+    otelShutdown: () => apiOtelHandle.shutdown(),
     sentryClose: (timeoutMs) => sentryHandle.close(timeoutMs),
+    logger,
   });
 
   await app.listen({ port: env.PORT, host: '0.0.0.0' });
