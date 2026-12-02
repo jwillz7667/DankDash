@@ -14,13 +14,23 @@
  *                      change, the persisted-row cross-check is run so a
  *                      partial patch cannot land an out-of-spec beverage.
  *                      Returns 404 on soft-deleted or missing rows.
+ *                      Governance cascades to copy-on-write forks in the same
+ *                      transaction: potency / product-type corrections are
+ *                      copied onto them and a takedown deactivates them
+ *                      (audit L-11). The cached menu of every store listing
+ *                      the product or a fork is dropped (audit L-12).
+ *
+ *   list()           — GET /v1/admin/products. Lists across ownership,
+ *                      vendor-owned products and forks included, so admins
+ *                      can find what they govern (audit L-11).
  *
  *   createLabResult()— POST /v1/admin/products/:id/lab-results. Pre-flights
  *                      (productId, batchId) uniqueness so a re-upload of
  *                      the same batch surfaces as 409, matching the DB
- *                      unique index. Returns the full ProductResponse
- *                      including the new lab result so the iOS admin tool
- *                      can refresh in a single round trip.
+ *                      unique index. The COA is appended to every live
+ *                      fork too (same physical SKU). Returns the full
+ *                      ProductResponse including the new lab result so the
+ *                      iOS admin tool can refresh in a single round trip.
  *
  * Read-back uniformity: every mutator returns the inflated ProductResponse
  * — same shape the public GET /v1/products/:id serves — so the iOS admin
@@ -36,10 +46,14 @@ import {
 } from '@dankdash/db';
 import { ConflictError, NotFoundError, RepositoryError, ValidationError } from '@dankdash/types';
 import { Injectable } from '@nestjs/common';
+import { CatalogCacheService } from '../../catalog-cache/catalog-cache.service.js';
 import {
   BEVERAGE_LIMITS,
+  type AdminProductListResponse,
+  type AdminProductSummary,
   type CreateLabResultRequest,
   type CreateProductRequest,
+  type ListAdminProductsQuery,
   type PatchProductRequest,
 } from './dto/index.js';
 import type { LabResultResponse, ProductResponse } from '../dto/index.js';
@@ -50,7 +64,22 @@ export class AdminProductsService {
     private readonly products: ProductsRepository,
     private readonly categories: ProductCategoriesRepository,
     private readonly labResults: ProductLabResultsRepository,
+    private readonly cache: CatalogCacheService,
   ) {}
+
+  async list(query: ListAdminProductsQuery): Promise<AdminProductListResponse> {
+    const page = await this.products.listForAdmin({
+      ownership: query.ownership,
+      dispensaryId: query.dispensaryId,
+      includeDeleted: query.includeDeleted,
+      limit: query.limit,
+      offset: query.offset,
+    });
+    return {
+      products: page.results.map((row) => projectAdminSummary(row)),
+      page: { limit: query.limit, offset: query.offset, total: page.total },
+    };
+  }
 
   async create(body: CreateProductRequest): Promise<ProductResponse> {
     const category = await this.categories.findById(body.categoryId);
@@ -120,10 +149,17 @@ export class AdminProductsService {
       ...(body.flavorTags !== undefined ? { flavorTags: [...body.flavorTags] } : {}),
       ...(body.isActive !== undefined ? { isActive: body.isActive } : {}),
     };
-    const updated = await this.products.update(id, patchInput);
-    if (updated === null) throw new NotFoundError('Product', id);
+    const result = await this.products.updateWithForkCascade(id, patchInput);
+    if (result === null) throw new NotFoundError('Product', id);
+    // Every store listing the product or one of its forks may now project a
+    // different menu row (or none, after a takedown).
+    const listingDispensaries = await this.products.listDispensaryIdsListing([
+      id,
+      ...result.forkIds,
+    ]);
+    await this.cache.invalidateMenus(listingDispensaries);
     const labs = await this.labResults.listForProduct(id);
-    return projectProduct(updated, labs);
+    return projectProduct(result.product, labs);
   }
 
   async createLabResult(productId: string, body: CreateLabResultRequest): Promise<ProductResponse> {
@@ -139,7 +175,7 @@ export class AdminProductsService {
         { productId, batchId: body.batchId },
       );
     }
-    await this.labResults.create({
+    await this.labResults.createWithForkCascade({
       productId,
       batchId: body.batchId,
       labName: body.labName,
@@ -208,6 +244,17 @@ function projectProduct(
     createdAt: product.createdAt.toISOString(),
     updatedAt: product.updatedAt.toISOString(),
     labResults: labResults.map((row) => projectLabResult(row)),
+  };
+}
+
+function projectAdminSummary(product: Product): AdminProductSummary {
+  const { labResults: _labResults, ...publicFields } = projectProduct(product, []);
+  return {
+    ...publicFields,
+    createdByDispensaryId: product.createdByDispensaryId,
+    sourceProductId: product.sourceProductId,
+    isActive: product.isActive,
+    deletedAt: product.deletedAt === null ? null : product.deletedAt.toISOString(),
   };
 }
 

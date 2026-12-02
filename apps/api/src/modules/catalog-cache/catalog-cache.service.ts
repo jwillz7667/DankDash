@@ -33,10 +33,12 @@
  * + Date revival ceremony) or invalidating the cache on every minute
  * boundary (defeats the cache).
  *
- * Invalidation is explicit and call-site visible — the admin services
- * (dispensary patch/activate/suspend) and the vendor listings service
- * (create/patch/delete) call `invalidateDispensary` / `invalidateListing`
- * after the DB write commits. No event bus, no implicit hooks: a reader
+ * Invalidation is explicit and call-site visible: the admin dispensary
+ * service (patch/activate/suspend) and the vendor settings service call
+ * `invalidateDispensary`; the vendor listings service calls
+ * `invalidateListing`; the vendor and admin product services call
+ * `invalidateMenus` with every dispensary listing the edited product (and
+ * its forks). All of them run after the DB write commits. No event bus, no implicit hooks: a reader
  * tracing "what blows this cache" follows the call graph from the cache
  * service, which is exactly the set of writers. Adding a future write
  * path that forgets to invalidate is the kind of bug code review catches
@@ -95,6 +97,19 @@ export class CatalogCacheService {
    */
   async invalidateListing(dispensaryId: string): Promise<void> {
     await this.store.del([dispensaryMenuKey(dispensaryId)]);
+  }
+
+  /**
+   * Drops the menu cache of every named dispensary. Product-level edits (a
+   * vendor product patch/fork/remove, an admin product patch and its fork
+   * cascade) change the menu projection of every store listing the product,
+   * so the writer passes the full set of listing dispensaries. A no-op for an
+   * empty set.
+   */
+  async invalidateMenus(dispensaryIds: readonly string[]): Promise<void> {
+    const keys = [...new Set(dispensaryIds)].map((id) => dispensaryMenuKey(id));
+    if (keys.length === 0) return;
+    await this.store.del(keys);
   }
 
   private async readThrough<T>(key: string, loader: () => Promise<T>): Promise<T> {
