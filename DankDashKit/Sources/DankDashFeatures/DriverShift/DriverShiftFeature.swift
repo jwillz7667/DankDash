@@ -214,7 +214,10 @@ public struct DriverShiftFeature: Sendable {
     }
   }
 
-  public enum CancelID: Hashable, Sendable {
+  /// Every long-lived effect this feature starts. `CaseIterable` so the
+  /// root's sign-out teardown can cancel all of them: the shift state is a
+  /// non-optional `Scope`, so resetting it does not cancel anything.
+  public enum CancelID: Hashable, Sendable, CaseIterable {
     case locationStream
     case heatmapTimer
     case heartbeatTimer
@@ -567,6 +570,11 @@ public struct DriverShiftFeature: Sendable {
 
       case .locationReceived(let coord):
         state.currentCoordinate = coord
+        // Driver coordinates only reach disk while a shift is running: the
+        // snapshot exists to resume an active shift after a relaunch. A fix
+        // that lands after going offline or signing out is kept in memory
+        // for the map and nowhere else.
+        guard state.isOnline else { return .none }
         let sessionEffect: Effect<Action> = .run { [sessionStore, now] _ in
           await sessionStore.updateHeartbeat(coord.latitude, coord.longitude, now)
         }
@@ -578,8 +586,7 @@ public struct DriverShiftFeature: Sendable {
         // `drivers.current_location` without burning battery/radio. The
         // socket opens lazily on first emit; the server resolves the (null)
         // active delivery from the JWT and persists the point regardless.
-        guard state.isOnline,
-              state.driver?.isOnActiveDelivery != true,
+        guard state.driver?.isOnActiveDelivery != true,
               shouldPublishIdleLocation(state: state, coordinate: coord)
         else {
           return sessionEffect

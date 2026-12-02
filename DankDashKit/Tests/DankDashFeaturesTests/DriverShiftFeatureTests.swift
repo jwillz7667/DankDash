@@ -545,6 +545,61 @@ final class DriverShiftFeatureTests: XCTestCase {
     XCTAssertEqual(publishedCoords, [], "an off-shift fix never leaves the device")
   }
 
+  /// M-22: a fix that lands after going offline (or after sign-out reset
+  /// the shift) must not write the driver's coordinates to disk.
+  func test_locationReceived_offline_doesNotPersistCoordinates() async {
+    let coord = Coordinate(latitude: 44.98, longitude: -93.27)
+    let heartbeats = LockIsolated<[Double]>([])
+    let store = TestStore(initialState: DriverShiftFeature.State()) {
+      DriverShiftFeature()
+    } withDependencies: {
+      Self.disableDependencies(&$0)
+      $0.driverSessionStoreClient = DriverSessionStoreClient(
+        read: { nil },
+        write: { _ in },
+        updateHeartbeat: { lat, _, _ in heartbeats.withValue { $0.append(lat ?? 0) } },
+        clear: {}
+      )
+    }
+
+    await store.send(.locationReceived(coord)) {
+      $0.currentCoordinate = coord
+    }
+    await store.finish()
+    let written = heartbeats.value
+    XCTAssertEqual(written, [], "no lat/lng persistence while offline")
+  }
+
+  func test_locationReceived_online_persistsHeartbeat() async {
+    let coord = Coordinate(latitude: 44.98, longitude: -93.27)
+    let heartbeats = LockIsolated<[Double]>([])
+    var initial = DriverShiftFeature.State(
+      driver: Self.passedDriver(currentStatus: .online),
+      activeShift: Self.openShift()
+    )
+    initial.lastPublishedIdleLocation = coord
+    initial.lastIdlePublishAt = Date(timeIntervalSince1970: 1_700_000_000)
+    let store = TestStore(initialState: initial) {
+      DriverShiftFeature()
+    } withDependencies: {
+      Self.disableDependencies(&$0)
+      $0.driverSessionStoreClient = DriverSessionStoreClient(
+        read: { nil },
+        write: { _ in },
+        updateHeartbeat: { lat, _, _ in heartbeats.withValue { $0.append(lat ?? 0) } },
+        clear: {}
+      )
+      $0.date = .constant(Date(timeIntervalSince1970: 1_700_000_001))
+    }
+
+    await store.send(.locationReceived(coord)) {
+      $0.currentCoordinate = coord
+    }
+    await store.finish()
+    let written = heartbeats.value
+    XCTAssertEqual(written, [44.98])
+  }
+
   func test_toggleOffline_disconnectsRealtimeSocket() async {
     let base = Date(timeIntervalSince1970: 1_700_003_600)
     let disconnects = Locker<Int>(value: 0)

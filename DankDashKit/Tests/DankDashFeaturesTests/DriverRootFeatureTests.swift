@@ -378,10 +378,139 @@ final class DriverRootFeatureTests: XCTestCase {
 
   // MARK: - Sign out
 
+  /// M-22: sign-out while online used to leave CoreLocation, the heartbeat
+  /// and offer streams running and the server shift open. The teardown now
+  /// stops every shift effect, ends the shift while the session is still
+  /// valid, wipes the local shift snapshot and onboarding files, and only
+  /// then revokes the server session.
+  func test_signOutTapped_whileOnline_runsFullShiftTeardownInOrder() async {
+    let calls = LockIsolated<[String]>([])
+    let coordinate = Coordinate(latitude: 44.98, longitude: -93.27)
+    let driver = Self.passedDriver(currentStatus: .online)
+    var shift = DriverShiftFeature.State(
+      driver: driver,
+      activeShift: DriverShift(
+        id: UUID(uuidString: "00000000-0000-0000-0000-0000000000c1")!,
+        driverId: driver.id,
+        startedAt: Date(timeIntervalSince1970: 1_700_000_000),
+        endedAt: nil,
+        startingLocation: nil,
+        endingLocation: nil,
+        totalMiles: nil,
+        totalDeliveries: 0,
+        totalEarningsCents: 0
+      ),
+      currentCoordinate: coordinate
+    )
+    shift.lastIdlePublishAt = Date(timeIntervalSince1970: 1_700_000_000)
+    let store = TestStore(
+      initialState: DriverRootFeature.State(
+        screen: .shift,
+        signedInUser: Self.user(),
+        driver: driver,
+        shift: shift
+      )
+    ) {
+      DriverRootFeature()
+    } withDependencies: {
+      Self.disableDependencies(&$0)
+      $0.backgroundLocationClient.endUpdates = { calls.withValue { $0.append("endUpdates") } }
+      $0.driverRealtimeClient.disconnect = { calls.withValue { $0.append("disconnect") } }
+      $0.driverShiftAPIClient.endShift = { coord in
+        calls.withValue { $0.append("endShift:\(coord.latitude)") }
+        throw DriverAPIError.unimplemented("endShift result not needed")
+      }
+      $0.driverSessionStoreClient.clear = { calls.withValue { $0.append("sessionStore.clear") } }
+      $0.documentDraftStoreClient.clearAll = { calls.withValue { $0.append("documents.clearAll") } }
+      $0.driverApplicationDraftStoreClient.clear = { calls.withValue { $0.append("draft.clear") } }
+      $0.sessionClient = SessionClient(
+        didSignIn: {},
+        signOut: { calls.withValue { $0.append("signOut") } },
+        discardLocalSession: {},
+        invalidations: { AsyncStream { $0.finish() } }
+      )
+    }
+    store.exhaustivity = .off
+
+    await store.send(.signOutTapped)
+    await store.finish()
+
+    XCTAssertEqual(store.state.screen, .auth)
+    XCTAssertNil(store.state.shift.activeShift)
+    XCTAssertEqual(calls.value, [
+      "endUpdates",
+      "disconnect",
+      "endShift:44.98",
+      "sessionStore.clear",
+      "documents.clearAll",
+      "draft.clear",
+      "signOut",
+    ])
+  }
+
+  func test_sessionInvalidated_tearsDownLocallyWithoutServerCalls() async {
+    let calls = LockIsolated<[String]>([])
+    let (invalidations, continuation) = AsyncStream<SessionInvalidationReason>.makeStream()
+    let driver = Self.passedDriver(currentStatus: .online)
+    let store = TestStore(initialState: DriverRootFeature.State()) {
+      DriverRootFeature()
+    } withDependencies: {
+      Self.disableDependencies(&$0)
+      $0.backgroundLocationClient.endUpdates = { calls.withValue { $0.append("endUpdates") } }
+      $0.driverRealtimeClient.disconnect = { calls.withValue { $0.append("disconnect") } }
+      $0.driverShiftAPIClient.endShift = { _ in
+        calls.withValue { $0.append("endShift") }
+        throw DriverAPIError.unimplemented("endShift")
+      }
+      $0.driverSessionStoreClient.clear = { calls.withValue { $0.append("sessionStore.clear") } }
+      $0.sessionClient = SessionClient(
+        didSignIn: {},
+        signOut: { calls.withValue { $0.append("signOut") } },
+        discardLocalSession: {},
+        invalidations: { invalidations }
+      )
+      $0.driverAppAPIClient = DriverAppAPIClient(
+        getMe: { driver },
+        getCurrentRoute: { throw DriverAPIError.unimplemented("getCurrentRoute") },
+        getEarnings: { _ in throw DriverAPIError.unimplemented("getEarnings") },
+        getShifts: { throw DriverAPIError.unimplemented("getShifts") }
+      )
+      $0.tokenStore = TokenStore(
+        loadAccess: { "access" },
+        loadRefresh: { "refresh" },
+        persist: { _ in },
+        clear: {}
+      )
+    }
+    store.exhaustivity = .off
+
+    await store.send(.onAppear)
+    await store.receive(\.driverLoaded.success)
+    XCTAssertEqual(store.state.screen, .shift)
+
+    continuation.yield(.unauthorized)
+    await store.receive(\.sessionInvalidated)
+    continuation.finish()
+    await store.finish()
+
+    XCTAssertEqual(store.state.screen, .auth)
+    XCTAssertNil(store.state.signedInUser)
+    XCTAssertEqual(
+      calls.value.filter { $0 != "documents.clearAll" && $0 != "draft.clear" },
+      ["endUpdates", "disconnect", "sessionStore.clear"],
+      "No endShift and no server sign-out: the session is already gone."
+    )
+  }
+
+  func test_endShiftCoordinate_offlineShift_isNil() {
+    XCTAssertNil(DriverRootFeature.endShiftCoordinate(for: DriverShiftFeature.State()))
+  }
+
   func test_signOutTapped_clearsStateAndTokens() async {
     let driver = Self.passedDriver()
     let storage = TokenStorage()
     let disconnected = DisconnectRecorder()
+    let signedOut = LockIsolated(0)
     let store = TestStore(
       initialState: DriverRootFeature.State(
         screen: .shift,
@@ -404,11 +533,21 @@ final class DriverRootFeatureTests: XCTestCase {
         clear: { await storage.clear() }
       )
       $0.driverRealtimeClient.disconnect = { await disconnected.record() }
+      $0.sessionClient = SessionClient(
+        didSignIn: {},
+        signOut: {
+          signedOut.withValue { $0 += 1 }
+          await storage.clear()
+        },
+        discardLocalSession: {},
+        invalidations: { AsyncStream { $0.finish() } }
+      )
     }
     store.exhaustivity = .off
 
     await store.send(.signOutTapped)
     await store.finish()
+    XCTAssertEqual(signedOut.value, 1, "Sign-out goes through the session client (push DELETE + logout).")
     XCTAssertNil(store.state.signedInUser)
     XCTAssertNil(store.state.driver)
     XCTAssertNil(store.state.driverLoadError)
