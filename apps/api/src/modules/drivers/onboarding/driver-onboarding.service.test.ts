@@ -299,7 +299,7 @@ describe('DriverOnboardingService.apply — fresh principal', () => {
     ]);
   });
 
-  it('inserts a PENDING row and promotes the role inside one tx', async () => {
+  it('inserts a PENDING row inside one tx and leaves the role alone (audit L-3)', async () => {
     const rig = makeRig();
     rig.users.seed(makeUser());
 
@@ -312,7 +312,7 @@ describe('DriverOnboardingService.apply — fresh principal', () => {
     expect(input?.backgroundCheckPassedAt).toBeNull();
     expect(input?.insuranceDocKey).toBeNull();
     expect(input?.vehicleMake).toBe('Toyota');
-    expect(rig.users.updateCalls).toEqual([{ id: USER_ID, patch: { role: 'driver' } }]);
+    expect(rig.users.updateCalls).toEqual([]);
     expect(res).toEqual({ applicationId: DRIVER_ID, status: 'pending', queuePosition: null });
   });
 
@@ -397,11 +397,33 @@ describe('DriverOnboardingService.apply — tx rollback', () => {
 
   it('raises RepositoryError when the user vanishes between pre-check and tx', async () => {
     const rig = makeRig();
-    rig.users.seed(makeUser());
-    rig.users.update = (): Promise<User | null> => Promise.resolve(null);
+    const live = makeUser();
+    let reads = 0;
+    rig.users.findById = (): Promise<User | null> => {
+      reads += 1;
+      return Promise.resolve(reads === 1 ? live : null);
+    };
 
     await expect(rig.service.apply(USER_ID, makeApplyBody())).rejects.toBeInstanceOf(
       RepositoryError,
     );
+    expect(rig.drivers.createCalls).toEqual([]);
   });
+});
+
+describe('DriverOnboardingService.apply — role restriction (audit L-3)', () => {
+  it.each(['driver', 'budtender', 'manager', 'owner', 'admin', 'superadmin'] as const)(
+    'refuses a %s account with 403 DRIVER_APPLICATION_FORBIDDEN and writes nothing',
+    async (role) => {
+      const rig = makeRig();
+      rig.users.seed(makeUser({ role }));
+
+      await expect(rig.service.apply(USER_ID, makeApplyBody())).rejects.toMatchObject({
+        code: 'DRIVER_APPLICATION_FORBIDDEN',
+        statusCode: 403,
+      });
+      expect(rig.drivers.createCalls).toEqual([]);
+      expect(rig.users.updateCalls).toEqual([]);
+    },
+  );
 });

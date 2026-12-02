@@ -637,3 +637,42 @@ describe('AdminDriversService.release (audit C-1 recovery)', () => {
     ).rejects.toBeInstanceOf(NotFoundError);
   });
 });
+
+describe('AdminDriversService.patch activation (audit L-3)', () => {
+  it('promotes a customer applicant to driver in the same tx as the activation', async () => {
+    const rig = makeRig();
+    rig.users.seed(makeUser({ role: 'customer' }));
+    const driver = makeDriver({ backgroundCheckPassedAt: null });
+    rig.drivers.seed(driver);
+
+    const out = await rig.service.patch(driver.id, { backgroundCheckPassedAt: '2026-05-01' }, NOW);
+
+    expect(out.backgroundCheckPassedAt).toBe('2026-05-01');
+    expect(rig.txCalled()).toBe(true);
+    expect(rig.users.updateCalls).toEqual([{ id: driver.userId, patch: { role: 'driver' } }]);
+  });
+
+  it('never changes a non-customer role on activation', async () => {
+    const rig = makeRig();
+    rig.users.seed(makeUser({ role: 'owner' }));
+    const driver = makeDriver({ backgroundCheckPassedAt: null });
+    rig.drivers.seed(driver);
+
+    await rig.service.patch(driver.id, { backgroundCheckPassedAt: '2026-05-01' }, NOW);
+
+    expect(rig.users.updateCalls).toEqual([]);
+  });
+
+  it('does not touch the role for patches that are not an activation', async () => {
+    const rig = makeRig();
+    rig.users.seed(makeUser({ role: 'customer' }));
+    const driver = makeDriver({ backgroundCheckPassedAt: '2026-04-01' });
+    rig.drivers.seed(driver);
+
+    await rig.service.patch(driver.id, { backgroundCheckPassedAt: '2026-05-01' }, NOW);
+    await rig.service.patch(driver.id, { vehicleColor: 'red' }, NOW);
+
+    expect(rig.users.updateCalls).toEqual([]);
+    expect(rig.txCalled()).toBe(false);
+  });
+});

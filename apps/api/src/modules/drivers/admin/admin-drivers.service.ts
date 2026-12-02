@@ -15,7 +15,13 @@
  *               background-check fields only. License number and userId
  *               are not patchable here (see the DTO comment). Empty
  *               bodies are rejected so a no-op PATCH cannot generate a
- *               meaningless updated_at bump.
+ *               meaningless updated_at bump. Setting
+ *               `backgroundCheckPassedAt` on a pending application is the
+ *               activation: the applicant's role is promoted from
+ *               `customer` to `driver` in the same tx (audit L-3). Other
+ *               roles are never changed; the client sees
+ *               DRIVER_ROLE_CHANGED on its next driver call and
+ *               refreshes its token.
  *
  *   release() — POST /v1/admin/drivers/:id/release. Recovery for a driver
  *               wedged on a finished order (audit 2026-12-02 C-1): clears
@@ -172,9 +178,30 @@ export class AdminDriversService {
         ? { backgroundCheckProviderRef: body.backgroundCheckProviderRef }
         : {}),
     };
-    const updated = await this.drivers.update(id, patchInput);
-    if (updated === null) throw new NotFoundError('Driver', id);
-    return projectDriver(updated);
+    const activating =
+      existing.backgroundCheckPassedAt === null &&
+      body.backgroundCheckPassedAt !== undefined &&
+      body.backgroundCheckPassedAt !== null;
+    if (!activating) {
+      const updated = await this.drivers.update(id, patchInput);
+      if (updated === null) throw new NotFoundError('Driver', id);
+      return projectDriver(updated);
+    }
+
+    const activated = await this.db.transaction(async (tx) => {
+      const scoped = this.scopedReposFor(tx);
+      const updated = await scoped.drivers.update(id, patchInput);
+      if (updated === null) throw new NotFoundError('Driver', id);
+      const user = await scoped.users.findById(updated.userId);
+      if (user?.deletedAt !== null) {
+        throw new NotFoundError('User', updated.userId);
+      }
+      if (user.role === 'customer') {
+        await scoped.users.update(user.id, { role: 'driver' });
+      }
+      return updated;
+    });
+    return projectDriver(activated);
   }
 
   async release(

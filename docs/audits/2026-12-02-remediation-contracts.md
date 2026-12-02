@@ -89,6 +89,15 @@ Privileged roles = `manager`, `owner`, `admin`, `superadmin` (budtender, custome
   **private** bucket (`R2_PRIVATE_BUCKET_NAME`), max 10 MiB, presigned PUT with signed length.
 - `POST /v1/driver/applications` document entries take `storageKey` = that `key`. The server
   verifies prefix, existence and size, and persists it.
+- `POST /v1/driver/applications` is for `customer` accounts only: any other role gets
+  `403 DRIVER_APPLICATION_FORBIDDEN` (an existing application of the same user is still
+  idempotent). The role is NOT changed at apply time; the applicant stays `customer` until an
+  admin activation (`PATCH /v1/admin/drivers/:id` setting `backgroundCheckPassedAt`) promotes
+  `customer` → `driver` in the same transaction. `GET /v1/driver/me` works for the pending
+  `customer` applicant.
+- Stale role after activation: a driver route reached with a pre-promotion (customer) access
+  token answers `403 { code: 'DRIVER_ROLE_CHANGED' }`. The client refreshes its session
+  (`POST /v1/auth/refresh` re-reads the role) and retries the request once.
 
 ## Driver order exits (owner: driver-lifecycle; consumers: ios, portal)
 

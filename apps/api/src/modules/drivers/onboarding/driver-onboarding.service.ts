@@ -11,12 +11,16 @@
  *                           self-service counterpart to
  *                           AdminDriversService.create: it inserts a
  *                           PENDING `drivers` row (background check not
- *                           yet passed) and promotes the principal's
- *                           global role to `driver`, both inside one tx.
- *                           Approval is a separate, deliberate admin
- *                           action (PATCH /v1/admin/drivers/:id sets
- *                           `backgroundCheckPassedAt`) — self-apply can
- *                           never activate a driver, only enqueue one.
+ *                           yet passed). It does NOT change the
+ *                           principal's role (audit 2026-12-02 L-3):
+ *                           only a `customer` account may apply, and it
+ *                           stays a customer until an admin activates the
+ *                           application (PATCH /v1/admin/drivers/:id sets
+ *                           `backgroundCheckPassedAt`, which promotes the
+ *                           user to `driver` in the same tx). Promoting at
+ *                           apply time handed driver-only routes to
+ *                           unvetted accounts and demoted any staff or
+ *                           admin account that applied.
  *
  * Pending vs active is modelled by `backgroundCheckPassedAt`: null means
  * "applied, awaiting review"; a date means "cleared". The dispatcher
@@ -26,7 +30,8 @@
  * but they receive no orders.
  *
  * `apply` is idempotent on the user's driver row:
- *   - no row            → create pending + promote role (the happy path)
+ *   - no row            → create pending (customer accounts only; any
+ *                          other role is 403 DRIVER_APPLICATION_FORBIDDEN)
  *   - pending row exists → refresh the vehicle details from the latest
  *                          submission, stay pending (a re-submission)
  *   - active row exists  → no-op, report `approved` so the client
@@ -48,7 +53,7 @@ import {
   type NewDriver,
 } from '@dankdash/db';
 import { DOCUMENT_HASH_CONTEXT } from '@dankdash/db';
-import { NotFoundError, RepositoryError } from '@dankdash/types';
+import { DriverError, NotFoundError, RepositoryError } from '@dankdash/types';
 import { Injectable } from '@nestjs/common';
 import { projectDriver } from '../driver.projection.js';
 import type { DriverResponse } from '../dto/index.js';
@@ -117,6 +122,17 @@ export class DriverOnboardingService {
       };
     }
 
+    if (user.role !== 'customer') {
+      // Staff, admin and driver accounts never self-apply: an owner or
+      // admin applying would otherwise end up with a second identity on
+      // the same login, and a driver already has a profile.
+      throw new DriverError(
+        'DRIVER_APPLICATION_FORBIDDEN',
+        'only customer accounts can apply to drive',
+        { userId, role: user.role },
+      );
+    }
+
     const licenseNumberHash = this.hasher.hash(
       body.licenseNumber,
       DOCUMENT_HASH_CONTEXT.DRIVER_LICENSE_NUMBER,
@@ -140,18 +156,16 @@ export class DriverOnboardingService {
 
     const created = await this.db.transaction(async (tx) => {
       const scoped = this.scopedReposFor(tx);
-      const driver = await scoped.drivers.create(insertInput);
       // Re-check the user inside the tx: the pre-check ran outside it, so
-      // a concurrent soft-delete between the check and the role promotion
-      // would silently fail the UPDATE and leave a drivers row pointing
-      // at a tombstone. If the user is gone the whole tx rolls back.
-      const promoted = await scoped.users.update(userId, { role: 'driver' });
-      if (promoted === null) {
+      // a concurrent soft-delete would otherwise leave a drivers row
+      // pointing at a tombstone. If the user is gone the tx rolls back.
+      const current = await scoped.users.findById(userId);
+      if (current?.deletedAt !== null) {
         throw new RepositoryError(`DriverOnboardingService.apply: user ${userId} vanished mid-tx`, {
           userId,
         });
       }
-      return driver;
+      return scoped.drivers.create(insertInput);
     });
 
     return { applicationId: created.id, status: 'pending', queuePosition: null };
