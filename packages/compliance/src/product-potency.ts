@@ -144,3 +144,32 @@ function beverageViolations(input: ProductPotencyInput): readonly ProductPotency
 
   return violations;
 }
+
+/**
+ * Human-readable explanation of a violation, shared by the API's 422 messages
+ * and the vendor portal's form preview so the two always say the same thing.
+ * Caps are read from the violation (which reads the constants), never
+ * restated.
+ */
+export function productPotencyViolationMessage(violation: ProductPotencyViolation): string {
+  switch (violation.reason) {
+    case 'weight_not_positive':
+      return 'This product type counts toward a gram limit, so its weight per unit must be greater than 0.';
+    case 'thc_not_positive':
+      return 'This product type counts toward the THC limit, so its THC per unit must be greater than 0.';
+    case 'weight_negative':
+      return 'Weight per unit cannot be negative.';
+    case 'thc_negative':
+      return 'THC per unit cannot be negative.';
+    case 'beverage_thc_per_serving_missing':
+      return 'Beverages must declare THC per serving.';
+    case 'beverage_potency_exceeds_cap':
+      return `Beverages cannot exceed ${violation.cap.toString()}mg THC per serving.`;
+    case 'beverage_serving_count_missing':
+      return 'Beverages must declare servings per container.';
+    case 'beverage_servings_exceeds_cap':
+      return `Beverages cannot exceed ${violation.cap.toString()} servings per container.`;
+    case 'beverage_unit_thc_mismatch':
+      return `Beverage THC per unit must equal THC per serving × servings (${violation.expected.toString()}mg).`;
+  }
+}

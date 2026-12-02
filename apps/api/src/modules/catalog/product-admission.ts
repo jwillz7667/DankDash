@@ -21,6 +21,7 @@
  * The DB triggers from migration 0027 are the backstop.
  */
 import {
+  productPotencyViolationMessage,
   productPotencyViolations,
   type ProductPotencyViolation,
   type ProductType,
@@ -64,30 +65,6 @@ const VIOLATION_FIELD: Readonly<Record<ProductPotencyViolation['reason'], string
   beverage_unit_thc_mismatch: 'thcMgPerUnit',
 };
 
-/** Human-readable message per violation; caps are read from the constants. */
-export function admissionViolationMessage(violation: ProductPotencyViolation): string {
-  switch (violation.reason) {
-    case 'weight_not_positive':
-      return 'This product type counts toward a gram limit, so weightGramsPerUnit must be greater than 0';
-    case 'thc_not_positive':
-      return 'This product type counts toward the THC limit, so thcMgPerUnit must be greater than 0';
-    case 'weight_negative':
-      return 'weightGramsPerUnit cannot be negative';
-    case 'thc_negative':
-      return 'thcMgPerUnit cannot be negative';
-    case 'beverage_thc_per_serving_missing':
-      return 'Beverages must declare thcMgPerServing';
-    case 'beverage_potency_exceeds_cap':
-      return `Beverages cannot exceed ${violation.cap.toString()}mg THC per serving`;
-    case 'beverage_serving_count_missing':
-      return 'Beverages must declare servingCount';
-    case 'beverage_servings_exceeds_cap':
-      return `Beverages cannot exceed ${violation.cap.toString()} servings per container`;
-    case 'beverage_unit_thc_mismatch':
-      return `Beverage thcMgPerUnit must equal thcMgPerServing × servingCount (${violation.expected.toString()})`;
-  }
-}
-
 /** Every admission violation for the fields as they will be persisted. */
 export function productAdmissionViolations(
   fields: ProductAdmissionFields,
@@ -110,7 +87,7 @@ export function refineProductAdmission(fields: ProductAdmissionFields, ctx: z.Re
   for (const violation of productAdmissionViolations(fields)) {
     ctx.addIssue({
       code: 'custom',
-      message: admissionViolationMessage(violation),
+      message: productPotencyViolationMessage(violation),
       path: [VIOLATION_FIELD[violation.reason]],
       params: { reason: violation.reason },
     });
@@ -143,13 +120,13 @@ export function assertProductAdmissible(fields: ProductAdmissionFields, productI
   const violations = productAdmissionViolations(fields);
   const first = violations[0];
   if (first === undefined) return;
-  throw new ValidationError(admissionViolationMessage(first), {
+  throw new ValidationError(productPotencyViolationMessage(first), {
     ...(productId !== undefined ? { productId } : {}),
     productType: fields.productType,
     violations: violations.map((v) => ({
       ...v,
       field: VIOLATION_FIELD[v.reason],
-      message: admissionViolationMessage(v),
+      message: productPotencyViolationMessage(v),
     })),
   });
 }

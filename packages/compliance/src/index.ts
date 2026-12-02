@@ -52,6 +52,7 @@ export {
   type CalendarDateInput,
 } from './calendar.js';
 export {
+  productPotencyViolationMessage,
   productPotencyViolations,
   type ProductPotencyInput,
   type ProductPotencyViolation,
