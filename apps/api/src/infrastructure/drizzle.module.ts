@@ -21,6 +21,11 @@
  *   - The pool's sessions default to `app.rls_context=system`. Guards and
  *     non-request work (listeners started outside a request, timers) run
  *     there, protected by the app-layer checks as before.
+ *   - `DbRlsScopeInterceptor` (registered here as a global interceptor so
+ *     every app instance, production or test, carries it) narrows each
+ *     request: vendor routes to their dispensary, other authenticated
+ *     principals to their own cart. `DRIZZLE_DB` is scope-aware, so every
+ *     query the request issues runs under that scope with `SET LOCAL`.
  *   - Boot refuses an RLS-bypassing database role (SUPERUSER / BYPASSRLS)
  *     in production and staging, and warns elsewhere.
  */
@@ -34,6 +39,8 @@ import {
   type OnApplicationShutdown,
   type FactoryProvider,
 } from '@nestjs/common';
+import { APP_INTERCEPTOR } from '@nestjs/core';
+import { DbRlsScopeInterceptor } from '../common/interceptors/db-rls-scope.interceptor.js';
 import { resolveLogger } from './logger.js';
 
 export const DRIZZLE_POOL = Symbol.for('DRIZZLE_POOL');
@@ -76,7 +83,12 @@ class DrizzlePoolShutdown implements OnApplicationShutdown {
 
 @Global()
 @Module({
-  providers: [poolProvider, dbProvider, DrizzlePoolShutdown],
+  providers: [
+    poolProvider,
+    dbProvider,
+    DrizzlePoolShutdown,
+    { provide: APP_INTERCEPTOR, useClass: DbRlsScopeInterceptor },
+  ],
   exports: [DRIZZLE_POOL, DRIZZLE_DB],
 })
 export class DrizzleModule {}
