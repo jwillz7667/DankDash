@@ -33,7 +33,12 @@ export type {
   RuleResult,
   Weekday,
 } from './types.js';
-export { computeCartTotals, totalsToSnapshot } from './cart-math.js';
+export {
+  capCategoryFor,
+  computeCartTotals,
+  totalsToSnapshot,
+  type CapCategory,
+} from './cart-math.js';
 export {
   ageInYearsOn,
   anniversaryOf,
@@ -46,6 +51,12 @@ export {
   type CalendarDate,
   type CalendarDateInput,
 } from './calendar.js';
+export {
+  productPotencyViolations,
+  type ProductPotencyInput,
+  type ProductPotencyViolation,
+  type ProductPotencyViolationReason,
+} from './product-potency.js';
 export { pointInPolygon, type Coordinate } from './geo.js';
 export { evaluateCart } from './evaluate.js';
 export { checkAge } from './rules/check-age.js';

@@ -1,71 +1,38 @@
 /**
  * Product-provenance rule.
  *
- * Today this rule enforces the cannabis-beverage product gates from
- * Minn. Stat. § 342.27, subd. (e):
+ * Re-runs the product admissibility rules from `../product-potency.ts` on
+ * every cart line and fails closed on any violation:
  *
- *   - ≤ 10 mg THC per serving
- *   - ≤ 2 servings per container
+ *   - capped flower / concentrate types must carry a positive weight, and
+ *     capped edible types a positive THC amount — otherwise the line would
+ *     count as zero toward its per-transaction cap (Minn. Stat. § 342.27,
+ *     subd. (c)) and an unlimited quantity would pass;
+ *   - cannabis beverages (subd. (e)): ≤ 10 mg THC per serving, ≤ 2 servings
+ *     per container, both fields present, and `thcMgPerUnit` equal to
+ *     `thcMgPerServing × servingCount` (the edible cap sums `thcMgPerUnit`);
+ *   - no negative weight or THC on any line.
  *
- * Beverages that arrive without `thcMgPerServing` or `servingCount`
- * populated are data-integrity failures and fail closed — a beverage
- * line that cannot be checked must not be sold. The catalog admission
- * gate (PHASE 4) is the primary defence; this runtime check is the
- * server-side safety net in case bad data sneaks past it.
+ * Catalog admission (API product write paths + DB CHECK constraints) is the
+ * primary defence; this runtime check is the safety net for data that
+ * predates those gates or bypasses them. A line that cannot be counted
+ * correctly must not be sold.
  *
- * The rule iterates all cart lines (rather than returning on first
- * failure) so `details.violations` reports every offending line. The
- * iOS client uses the `lineId` to highlight bad rows in place.
- *
- * Non-beverage product types are skipped silently; future provenance
- * checks (e.g. lab COA freshness, Metrc package validity) live in this
- * rule and will follow the same per-line violations shape.
+ * The rule iterates all cart lines (rather than returning on first failure)
+ * so `details.violations` reports every offending line. The iOS client uses
+ * the `lineId` to highlight bad rows in place.
  */
-import { MN_BEVERAGE_LIMITS } from '../constants.js';
+import { productPotencyViolations, type ProductPotencyViolation } from '../product-potency.js';
 import type { EvaluationContext, RuleResult } from '../types.js';
 
-type Violation =
-  | { readonly lineId: string; readonly reason: 'beverage_thc_per_serving_missing' }
-  | {
-      readonly lineId: string;
-      readonly reason: 'beverage_potency_exceeds_cap';
-      readonly value: number;
-      readonly cap: number;
-    }
-  | { readonly lineId: string; readonly reason: 'beverage_serving_count_missing' }
-  | {
-      readonly lineId: string;
-      readonly reason: 'beverage_servings_exceeds_cap';
-      readonly value: number;
-      readonly cap: number;
-    };
+type Violation = { readonly lineId: string } & ProductPotencyViolation;
 
 export function checkProductProvenance(ctx: EvaluationContext): RuleResult {
   const violations: Violation[] = [];
 
   for (const line of ctx.cart) {
-    if (line.productType !== 'beverage') continue;
-
-    if (line.thcMgPerServing === null) {
-      violations.push({ lineId: line.id, reason: 'beverage_thc_per_serving_missing' });
-    } else if (line.thcMgPerServing.greaterThan(MN_BEVERAGE_LIMITS.thcMgPerServingMax)) {
-      violations.push({
-        lineId: line.id,
-        reason: 'beverage_potency_exceeds_cap',
-        value: line.thcMgPerServing.toNumber(),
-        cap: MN_BEVERAGE_LIMITS.thcMgPerServingMax.toNumber(),
-      });
-    }
-
-    if (line.servingCount === null) {
-      violations.push({ lineId: line.id, reason: 'beverage_serving_count_missing' });
-    } else if (line.servingCount > MN_BEVERAGE_LIMITS.servingsPerContainerMax) {
-      violations.push({
-        lineId: line.id,
-        reason: 'beverage_servings_exceeds_cap',
-        value: line.servingCount,
-        cap: MN_BEVERAGE_LIMITS.servingsPerContainerMax,
-      });
+    for (const violation of productPotencyViolations(line)) {
+      violations.push({ lineId: line.id, ...violation });
     }
   }
 
