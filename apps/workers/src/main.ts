@@ -41,10 +41,14 @@ import {
   OrderItemsRepository,
   OrdersRepository,
   PartitionsRepository,
+  PaymentTransactionsRepository,
   PayoutsRepository,
   WebhookEventsProcessedRepository,
+  assignHeldDriverEarnings,
+  claimUnpaidEntriesForPayout,
   createEncryptionServiceFromBase64,
   createPoolFromEnv,
+  reverseFailedOrderPayment,
 } from '@dankdash/db';
 import { DEFAULT_SCORING_PARAMS } from '@dankdash/dispatch';
 import { EtaService, MapboxClient } from '@dankdash/eta';
@@ -77,7 +81,7 @@ import {
   schedulePartitionManagementJob,
 } from './jobs/partition-management/index.js';
 import { schedulePayoutReconciliationJob } from './jobs/payout-reconciliation/index.js';
-import { schedulePayoutJob } from './jobs/payouts/index.js';
+import { schedulePaymentReversalJob, schedulePayoutJob } from './jobs/payouts/index.js';
 import { scheduleWebhookEventsCleanupJob } from './jobs/webhook-events/index.js';
 /* eslint-enable import/order */
 
@@ -170,7 +174,31 @@ async function main(): Promise<void> {
     publishRealtimeEvent(realtimePublishRedis, input);
 
   const payoutTask = schedulePayoutJob(
-    { dispensaries, drivers, ledger, payouts, aeropay, logger },
+    {
+      dispensaries,
+      drivers,
+      ledger,
+      payouts,
+      claimPayout: (input) => claimUnpaidEntriesForPayout(pool.db, input),
+      aeropay,
+      logger,
+    },
+    { cronMetrics },
+  );
+  // Failed-order reversal + held driver earnings backstop for the API's
+  // post-commit payments listener (H-10, Payments M9).
+  const paymentReversalTask = schedulePaymentReversalJob(
+    {
+      payments: new PaymentTransactionsRepository(pool.db),
+      ledger,
+      reverse: (paymentTransactionId, now) =>
+        reverseFailedOrderPayment(
+          { db: pool.db, gateway: aeropay },
+          { paymentTransactionId, initiatedByUserId: null, now },
+        ),
+      assignHeld: (orderId, now) => assignHeldDriverEarnings(pool.db, orderId, now),
+      logger,
+    },
     { cronMetrics },
   );
   // Settlement reconciliation pairs with the payout dispatch job: dispatch
@@ -356,6 +384,7 @@ async function main(): Promise<void> {
   const shutdown = async (signal: NodeJS.Signals): Promise<void> => {
     logger.info({ signal }, 'workers shutting down');
     payoutTask.stop();
+    paymentReversalTask.stop();
     payoutReconciliationTask.stop();
     webhookCleanupTask.stop();
     dispatchTask.stop();

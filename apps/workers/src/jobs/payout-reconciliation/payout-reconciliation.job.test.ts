@@ -76,34 +76,60 @@ interface UpdateCall {
   readonly patch: Record<string, unknown>;
 }
 
+/** Keyset-paginated, compare-and-set fake mirroring PayoutsRepository. */
 class FakePayoutsRepo {
   rows: Payout[] = [];
   updateCalls: UpdateCall[] = [];
+  pageCalls = 0;
+  /** Runs right before a CAS — lets a test simulate a webhook landing first. */
+  beforeWrite: ((id: string) => void) | null = null;
 
-  listStuckProcessing = (initiatedBefore: Date, limit: number): Promise<readonly Payout[]> =>
-    Promise.resolve(
+  listStuckProcessing = (
+    initiatedBefore: Date,
+    limit: number,
+    after: { readonly initiatedAt: Date; readonly id: string } | null = null,
+  ): Promise<readonly Payout[]> => {
+    this.pageCalls += 1;
+    const key = (r: Payout): string => `${r.initiatedAt?.toISOString() ?? ''}|${r.id}`;
+    const afterKey = after === null ? null : `${after.initiatedAt.toISOString()}|${after.id}`;
+    return Promise.resolve(
       this.rows
         .filter(
           (r) =>
             r.status === 'processing' && r.initiatedAt !== null && r.initiatedAt < initiatedBefore,
         )
+        .sort((a, b) => key(a).localeCompare(key(b)))
+        .filter((r) => afterKey === null || key(r) > afterKey)
         .slice(0, limit),
     );
+  };
 
-  findById = (id: string): Promise<Payout | null> =>
-    Promise.resolve(this.rows.find((r) => r.id === id) ?? null);
-
-  updateStatus = (
+  private cas(
     id: string,
+    from: readonly PayoutStatus[],
     status: PayoutStatus,
-    patch: Record<string, unknown> = {},
-  ): Promise<Payout | null> => {
-    this.updateCalls.push({ id, status, patch });
+    patch: Record<string, unknown>,
+  ): Promise<Payout | null> {
+    this.beforeWrite?.(id);
     const row = this.rows.find((r) => r.id === id);
-    if (row === undefined) return Promise.resolve(null);
+    if (row === undefined || !from.includes(row.status)) return Promise.resolve(null);
+    this.updateCalls.push({ id, status, patch });
     row.status = status;
     return Promise.resolve(row);
-  };
+  }
+
+  transitionStatus = (
+    id: string,
+    from: readonly PayoutStatus[],
+    status: PayoutStatus,
+    patch: Record<string, unknown> = {},
+  ): Promise<Payout | null> => this.cas(id, from, status, patch);
+
+  failAndRelease = (
+    id: string,
+    from: readonly PayoutStatus[],
+    failureReason: string,
+  ): Promise<Payout | null> => this.cas(id, from, 'failed', { failureReason });
 }
 
 function makeLogger(): {
@@ -216,15 +242,13 @@ describe('runPayoutReconciliationJob', () => {
   });
 
   it('does not clobber a row a concurrent webhook already completed', async () => {
-    // The list snapshot saw `processing`, but by the time findById runs the
-    // webhook has moved it to `completed`. The shared resolver keeps us from
-    // regressing / re-stamping a terminal row.
+    // The list snapshot saw `processing`, but the webhook moves it to
+    // `completed` right before our write. The compare-and-set loses cleanly
+    // instead of re-stamping a terminal row.
     const row = makePayout({ status: 'processing' });
     ctx.repo.rows.push(row);
-    const originalFindById = ctx.repo.findById;
-    ctx.repo.findById = (id: string) => {
-      row.status = 'completed'; // simulate the webhook landing first
-      return originalFindById(id);
+    ctx.repo.beforeWrite = (): void => {
+      row.status = 'completed';
     };
 
     const summary = await runPayoutReconciliationJob({ now: NOW, deps: ctx.deps });
@@ -265,6 +289,34 @@ describe('runPayoutReconciliationJob', () => {
 
     expect(summary).toMatchObject({ scanned: 2, completed: 1, errors: 1 });
     expect(ctx.logger.error).toHaveBeenCalled();
+  });
+
+  it('walks every page so failing rows at the head cannot starve the rest (Workers L1)', async () => {
+    // Five rows that keep erroring sort first; the good row is sixth.
+    for (let i = 0; i < 5; i += 1) {
+      ctx.repo.rows.push(
+        makePayout({
+          id: `00000000-0000-7000-8000-00000000010${String(i)}`,
+          aeropayPayoutRef: `po_bad_${String(i)}`,
+          status: 'processing',
+          initiatedAt: new Date(OLD_INITIATED_AT.getTime() - (10 - i) * 60_000),
+        }),
+      );
+    }
+    ctx.repo.rows.push(makePayout({ status: 'processing' }));
+    ctx.getPayout.mockImplementation((ref: string) =>
+      ref.startsWith('po_bad')
+        ? Promise.reject(new PaymentError('PAYMENT_PROVIDER_UNAVAILABLE', '5xx', {}, 502))
+        : Promise.resolve(makeUpstream()),
+    );
+
+    const summary = await runPayoutReconciliationJob({
+      now: NOW,
+      deps: { ...ctx.deps, batchLimit: 2 },
+    });
+
+    expect(ctx.repo.pageCalls).toBe(4);
+    expect(summary).toMatchObject({ scanned: 6, completed: 1, errors: 5 });
   });
 
   it('reports an empty summary when nothing is stuck', async () => {

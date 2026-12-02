@@ -32,13 +32,25 @@
  * Per-row failures (transient Aeropay 5xx, an update that lost a race) are
  * caught, counted, and logged — one bad payout never aborts the run.
  *
+ * Pagination (Workers L1): the work list is read page by page with a keyset
+ * cursor on (initiated_at, id) until it is exhausted (bounded by
+ * {@link DEFAULT_MAX_PAGES}), so a block of rows that keep failing at the
+ * head of the list can no longer starve every row behind it.
+ *
+ * Writes (Workers L1): the terminal transition is a compare-and-set
+ * (`WHERE status = 'processing'`) instead of read-then-write, so a webhook
+ * landing between the read and the write cannot be clobbered. A failed payout
+ * goes through `failAndRelease`, which also returns its ledger entries to the
+ * recipient's unpaid balance (and reverses a failed cashout's debit) so the
+ * next payout run pays them.
+ *
  * The job is a single pure async function. The scheduler builds deps once
  * and calls `runPayoutReconciliationJob({ now: new Date(), deps })` per
  * tick; tests pass a fake Aeropay client + repo and a fixed clock.
  */
 import { type AeropayClient } from '@dankdash/aeropay';
 import { type Logger } from '@dankdash/config';
-import { resolvePayoutTerminalTransition, type Payout, type PayoutsRepository } from '@dankdash/db';
+import { type Payout, type PayoutsRepository } from '@dankdash/db';
 import { PaymentError } from '@dankdash/types';
 
 /**
@@ -67,16 +79,24 @@ export const DEFAULT_ORPHAN_AFTER_HOURS = 24;
  */
 export const DEFAULT_BATCH_LIMIT = 200;
 
+/** Upper bound on pages read per tick (DEFAULT_BATCH_LIMIT × this rows). */
+export const DEFAULT_MAX_PAGES = 50;
+
 export interface PayoutReconciliationJobDeps {
-  readonly payouts: Pick<PayoutsRepository, 'listStuckProcessing' | 'findById' | 'updateStatus'>;
+  readonly payouts: Pick<
+    PayoutsRepository,
+    'listStuckProcessing' | 'transitionStatus' | 'failAndRelease'
+  >;
   readonly aeropay: Pick<AeropayClient, 'getPayout'>;
   readonly logger: Logger;
   /** Override the 15-minute stuck threshold. Production leaves this default. */
   readonly stuckAfterMinutes?: number;
   /** Override the 24-hour orphan threshold. */
   readonly orphanAfterHours?: number;
-  /** Override the per-tick batch limit. */
+  /** Override the page size. */
   readonly batchLimit?: number;
+  /** Override the maximum number of pages read per tick. */
+  readonly maxPages?: number;
 }
 
 export interface PayoutReconciliationJobInput {
@@ -129,7 +149,16 @@ export async function runPayoutReconciliationJob(
   const stuckBefore = new Date(now.getTime() - stuckAfterMinutes * 60_000);
   const orphanBefore = new Date(now.getTime() - orphanAfterHours * 60 * 60_000);
 
-  const rows = await deps.payouts.listStuckProcessing(stuckBefore, batchLimit);
+  const maxPages = deps.maxPages ?? DEFAULT_MAX_PAGES;
+  const rows: Payout[] = [];
+  let cursor: { readonly initiatedAt: Date; readonly id: string } | null = null;
+  for (let page = 0; page < maxPages; page += 1) {
+    const batch = await deps.payouts.listStuckProcessing(stuckBefore, batchLimit, cursor);
+    rows.push(...batch);
+    const last = batch.at(-1);
+    if (batch.length < batchLimit || last?.initiatedAt == null) break;
+    cursor = { initiatedAt: last.initiatedAt, id: last.id };
+  }
 
   let scanned = 0;
   let completed = 0;
@@ -279,10 +308,9 @@ async function reconcileOne(
 }
 
 /**
- * Apply a terminal transition using the shared idempotency rule. Re-reads
- * the row so a webhook that settled it between the list query and now is
- * respected (never regress a terminal state). Returns whether an UPDATE was
- * performed.
+ * Apply a terminal transition as a compare-and-set on `processing`, so a
+ * webhook that settled the row between the list query and now is respected
+ * (never regress a terminal state). Returns whether this call performed it.
  */
 async function applyTerminal(
   deps: PayoutReconciliationJobDeps,
@@ -291,17 +319,16 @@ async function applyTerminal(
   now: Date,
   failureReason?: string,
 ): Promise<boolean> {
-  const current = await deps.payouts.findById(payout.id);
-  if (current === null) return false;
-  const resolution = resolvePayoutTerminalTransition(current.status, target);
-  if (resolution.kind !== 'apply') return false;
-
   if (target === 'completed') {
-    await deps.payouts.updateStatus(payout.id, 'completed', { completedAt: now });
-  } else {
-    await deps.payouts.updateStatus(payout.id, 'failed', {
-      failureReason: failureReason ?? 'reconciliation_failed',
+    const row = await deps.payouts.transitionStatus(payout.id, ['processing'], 'completed', {
+      completedAt: now,
     });
+    return row !== null;
   }
-  return true;
+  const row = await deps.payouts.failAndRelease(
+    payout.id,
+    ['processing'],
+    failureReason ?? 'reconciliation_failed',
+  );
+  return row !== null;
 }
