@@ -1,13 +1,22 @@
 import Foundation
 
-/// The three required document uploads for driver onboarding. The slot
-/// is the local-only identifier used by ``DriverApplicationDraft`` and
-/// the document-upload UI; when the backend presigned-URL endpoint
-/// lands, the slot maps to a server-side `document_kind` column.
+/// The three required document uploads for driver onboarding. The raw
+/// value is the `kind` of a `POST /v1/driver/applications` document entry;
+/// ``uploadKind`` is the `kind` of the presigned-upload request.
 public enum DocumentSlot: String, Hashable, Sendable, CaseIterable, Codable {
   case driversLicense = "drivers_license"
   case vehicleInsurance = "vehicle_insurance"
   case vehicleRegistration = "vehicle_registration"
+
+  /// `kind` for `POST /v1/driver/applications/document-uploads`
+  /// (`license | insurance | registration`, per the remediation contract).
+  public var uploadKind: String {
+    switch self {
+    case .driversLicense: "license"
+    case .vehicleInsurance: "insurance"
+    case .vehicleRegistration: "registration"
+    }
+  }
 
   /// User-facing label for the upload row.
   public var displayLabel: String {

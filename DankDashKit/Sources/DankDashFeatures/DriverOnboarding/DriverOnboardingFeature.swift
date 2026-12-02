@@ -1,7 +1,11 @@
 import Foundation
+import os
 import ComposableArchitecture
 import DankDashDomain
 import DankDashNetwork
+
+/// Error types only; never document paths, contents or license numbers.
+private let onboardingLog = Logger(subsystem: "com.dankdash", category: "DriverOnboarding")
 
 /// Driver-self onboarding flow. The flow is four screens, plus a
 /// terminal "pending review" screen the user lands on once submission
@@ -110,8 +114,9 @@ public struct DriverOnboardingFeature: Sendable {
       !licenseNumberInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    /// Every slot has a document the server acknowledged.
     public var documentsCompleted: Bool {
-      DocumentSlot.allCases.allSatisfy { draft.documents[$0] != nil }
+      DocumentSlot.allCases.allSatisfy { draft.documents[$0]?.isUploaded == true }
     }
 
     public var canSubmitApplication: Bool {
@@ -178,6 +183,8 @@ public struct DriverOnboardingFeature: Sendable {
     case documentPickFailed(slot: DocumentSlot, error: PickerErrorBox)
     case documentSaved(slot: DocumentSlot, document: DraftDocument)
     case documentSaveFailed(slot: DocumentSlot, error: DraftErrorBox)
+    case documentUploaded(slot: DocumentSlot, documentId: UUID, storageKey: String)
+    case documentUploadFailed(slot: DocumentSlot, documentId: UUID, error: UploadErrorBox)
     case documentRemoveTapped(DocumentSlot)
 
     // Submission
@@ -198,6 +205,7 @@ public struct DriverOnboardingFeature: Sendable {
 
   @Dependency(\.driverApplicationDraftStoreClient) var draftStore
   @Dependency(\.documentDraftStoreClient) var documentStore
+  @Dependency(\.driverDocumentUploadClient) var documentUploader
   @Dependency(\.documentPickerClient) var documentPicker
   @Dependency(\.driverOnboardingAPIClient) var onboardingAPI
   @Dependency(\.driverAppAPIClient) var driverAppAPI
@@ -232,7 +240,17 @@ public struct DriverOnboardingFeature: Sendable {
         }
 
       case .draftHydrated(let stored):
-        guard let stored else { return .none }
+        guard var stored else { return .none }
+        // Only documents the server acknowledged survive a relaunch. A
+        // draft entry without a storage key is a local file that never
+        // finished uploading (or predates real uploads): drop it and its
+        // bytes, and let the driver pick it again.
+        let unfinished = DocumentSlot.allCases.filter { slot in
+          stored.documents[slot] != nil && stored.documents[slot]?.isUploaded != true
+        }
+        for slot in unfinished {
+          stored.documents.removeValue(forKey: slot)
+        }
         state.draft = stored
         state.makeInput = stored.vehicle.make ?? ""
         state.modelInput = stored.vehicle.model ?? ""
@@ -240,11 +258,23 @@ public struct DriverOnboardingFeature: Sendable {
         state.plateInput = stored.vehicle.plate ?? ""
         state.colorInput = stored.vehicle.color ?? ""
         state.licenseNumberInput = stored.licenseNumber
-        // Mark already-uploaded slots so the document list reflects the
-        // resumed state when the user returns.
+        // Mark uploaded slots so the document list reflects the resumed
+        // state when the user returns.
         for slot in DocumentSlot.allCases {
-          state.slotUploadStates[slot] = stored.documents[slot] != nil ? .uploaded : .idle
+          state.slotUploadStates[slot] = stored.documents[slot]?.isUploaded == true ? .uploaded : .idle
         }
+        let cleanup: Effect<Action> = unfinished.isEmpty
+          ? .none
+          : .run { [draftId = stored.id, draft = stored] _ in
+            for slot in unfinished {
+              await removeLocalDocument(draftId: draftId, slot: slot)
+            }
+            do {
+              try await draftStore.write(draft)
+            } catch {
+              onboardingLog.error("Draft rewrite failed: \(String(describing: type(of: error)), privacy: .public)")
+            }
+          }
         // Resume at the furthest step the draft data supports.
         if stored.documents.count == DocumentSlot.allCases.count {
           state.step = .review
@@ -253,7 +283,7 @@ public struct DriverOnboardingFeature: Sendable {
         } else {
           state.step = .vehicle
         }
-        return .none
+        return cleanup
 
       case .makeChanged(let value):
         state.makeInput = value
@@ -367,16 +397,53 @@ public struct DriverOnboardingFeature: Sendable {
         return .none
 
       case let .documentSaved(slot, doc):
+        // Staged on the device (protected, excluded from backups). It is
+        // not "uploaded" until the storage PUT succeeds, so the slot stays
+        // in `.uploading` and the draft isn't persisted with it yet.
         state.draft.documents[slot] = doc
-        state.draft.updatedAt = now
-        state.slotUploadStates[slot] = .uploaded
-        return .run { [draft = state.draft] _ in
-          try? await draftStore.write(draft)
+        state.slotUploadStates[slot] = .uploading
+        let documentId = doc.id
+        let fileURL = doc.localFileURL
+        let mimeType = doc.mimeType
+        let sizeBytes = doc.sizeBytes
+        return .run { [documentUploader] send in
+          do {
+            let key = try await documentUploader.upload(slot, fileURL, mimeType, sizeBytes)
+            await send(.documentUploaded(slot: slot, documentId: documentId, storageKey: key))
+          } catch {
+            await send(.documentUploadFailed(slot: slot, documentId: documentId, error: UploadErrorBox(error)))
+          }
         }
 
       case let .documentSaveFailed(slot, box):
         state.slotUploadStates[slot] = .failed(reason: box.userFacingMessage())
         return .none
+
+      case let .documentUploaded(slot, documentId, storageKey):
+        // Ignore a late result for a document that was replaced or removed.
+        guard state.draft.documents[slot]?.id == documentId else { return .none }
+        state.draft.documents[slot]?.storageKey = storageKey
+        state.draft.updatedAt = now
+        state.slotUploadStates[slot] = .uploaded
+        // The server has the file: the device copy has no further use.
+        return .run { [draft = state.draft] _ in
+          await removeLocalDocument(draftId: draft.id, slot: slot)
+          do {
+            try await draftStore.write(draft)
+          } catch {
+            onboardingLog.error("Draft write failed: \(String(describing: type(of: error)), privacy: .public)")
+          }
+        }
+
+      case let .documentUploadFailed(slot, documentId, box):
+        guard state.draft.documents[slot]?.id == documentId else { return .none }
+        state.draft.documents.removeValue(forKey: slot)
+        state.slotUploadStates[slot] = .failed(reason: box.userFacingMessage())
+        // Don't keep an ID image around for a retry: the driver re-picks.
+        let draftId = state.draft.id
+        return .run { _ in
+          await removeLocalDocument(draftId: draftId, slot: slot)
+        }
 
       case .documentRemoveTapped(let slot):
         state.draft.documents.removeValue(forKey: slot)
@@ -416,8 +483,18 @@ public struct DriverOnboardingFeature: Sendable {
         state.submission = submission
         state.queuedForOps = false
         state.step = .pending
+        let draftId = state.draft.id
         return .merge(
-          .run { _ in try? await draftStore.clear() },
+          .run { _ in
+            try? await draftStore.clear()
+            // Belt and braces: uploads already deleted each file, but the
+            // draft's staging folder goes too.
+            do {
+              try await documentStore.clear(draftId)
+            } catch {
+              onboardingLog.error("Clearing staged documents failed: \(String(describing: type(of: error)), privacy: .public)")
+            }
+          },
           pollingEffect()
         )
 
@@ -471,6 +548,16 @@ public struct DriverOnboardingFeature: Sendable {
     }
   }
 
+  /// Deletes a staged document's bytes. Failures are logged by error type
+  /// only (never the path or contents).
+  private func removeLocalDocument(draftId: UUID, slot: DocumentSlot) async {
+    do {
+      try await documentStore.removeDocument(draftId, slot)
+    } catch {
+      onboardingLog.error("Removing a staged document failed: \(String(describing: type(of: error)), privacy: .public)")
+    }
+  }
+
   /// 30-second polling loop that fires the same `pendingPollTriggered`
   /// action over and over while the user stays on the pending screen.
   /// Cancellable so a delegate-driven exit (or a navigation away) tears
@@ -511,6 +598,49 @@ public struct PickerErrorBox: Error, Equatable, Sendable {
       }
     } else {
       self.kind = .underlying(String(describing: error))
+    }
+  }
+}
+
+/// Equatable wrapper for a failed document upload.
+public struct UploadErrorBox: Error, Equatable, Sendable {
+  public enum Kind: Equatable, Sendable {
+    case unsupportedType
+    case invalidSize
+    case transport
+    case server(message: String)
+    case other
+  }
+
+  public let kind: Kind
+
+  public init(_ error: Error) {
+    if let uploadError = error as? DriverDocumentUploadError {
+      switch uploadError {
+      case .unsupportedContentType: self.kind = .unsupportedType
+      case .invalidSize: self.kind = .invalidSize
+      case .invalidUploadURL, .sizeMismatch, .uploadRejected, .unimplemented: self.kind = .other
+      }
+      return
+    }
+    if let apiError = error as? APIError {
+      switch apiError {
+      case .transport: self.kind = .transport
+      case .server(_, let envelope): self.kind = .server(message: envelope.error.message)
+      case .unauthorized, .noRefreshToken, .unexpectedStatus, .decoding, .configuration: self.kind = .other
+      }
+      return
+    }
+    self.kind = .other
+  }
+
+  public func userFacingMessage() -> String {
+    switch kind {
+    case .unsupportedType: "Use a JPEG, PNG or PDF file."
+    case .invalidSize: "That file is too large. The limit is 10 MB."
+    case .transport: "Couldn't reach DankDash. Check your connection and try again."
+    case .server(let message): message
+    case .other: "Upload failed. Try again."
     }
   }
 }

@@ -51,7 +51,9 @@ public struct DriverApplicationDraft: Hashable, Sendable, Codable {
     if licenseNumber.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
       issues.append(.licenseNumberMissing)
     }
-    for slot in DocumentSlot.allCases where documents[slot] == nil {
+    // A document only counts once the server has it: a picked file that
+    // is still on the device (or whose upload failed) is missing.
+    for slot in DocumentSlot.allCases where documents[slot]?.isUploaded != true {
       issues.append(.documentMissing(slot))
     }
     return issues

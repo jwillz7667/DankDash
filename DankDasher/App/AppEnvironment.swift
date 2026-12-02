@@ -95,6 +95,9 @@ struct AppEnvironment {
     dependencies.driverShiftAPIClient = .live(apiClient: apiClient)
     dependencies.driverHeatmapAPIClient = .live(apiClient: apiClient)
     dependencies.driverOnboardingAPIClient = .live(apiClient: apiClient)
+    // Presigned upload of onboarding documents to the private bucket; the
+    // PUT goes through its own session so no bearer token reaches storage.
+    dependencies.driverDocumentUploadClient = .live(apiClient: apiClient)
     dependencies.dispatchOfferAPIClient = .live(apiClient: apiClient)
     dependencies.offerSubscriptionClient = .live(apiClient: apiClient)
     dependencies.deliveriesAPIClient = .live(apiClient: apiClient)
