@@ -518,6 +518,9 @@ importers:
       '@dankdash/metrc':
         specifier: workspace:*
         version: link:../../packages/metrc
+      '@dankdash/notifications':
+        specifier: workspace:*
+        version: link:../../packages/notifications
       '@dankdash/observability':
         specifier: workspace:*
         version: link:../../packages/observability

@@ -19,8 +19,12 @@ watchPatterns = [
 [deploy]
 # Workers binds no HTTP port — no healthcheck path. Railway observes the
 # process; cron loops keep it alive between job ticks.
-restartPolicyType = "ON_FAILURE"
-restartPolicyMaxRetries = 3
+# ALWAYS, with no retry cap (audit M-3/M-5): the workers host every cron
+# (Metrc reporting, payouts, partition rollover). ON_FAILURE with 3 retries
+# left the service down for good after a short crash loop (bad deploy, a
+# dependency outage at boot), silently stopping state reporting. A crash
+# loop is visible through MetrcReportingStalled and the job alerts instead.
+restartPolicyType = "ALWAYS"
 # Single replica avoids cron double-firing. BullMQ acquires a Redis lock
 # per job to coordinate inside the queue, but the lightweight schedulers
 # (node-cron in scheduleDispatchJob/scheduleOfferExpiryJob) are not lock-

@@ -20,6 +20,7 @@
     "@dankdash/dispatch": "workspace:*",
     "@dankdash/eta": "workspace:*",
     "@dankdash/metrc": "workspace:*",
+    "@dankdash/notifications": "workspace:*",
     "@dankdash/observability": "workspace:*",
     "@dankdash/orders": "workspace:*",
     "@dankdash/realtime-events": "workspace:*",

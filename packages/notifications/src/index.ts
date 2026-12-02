@@ -15,6 +15,8 @@ export {
   type ApnsProviderHandle,
   type NotificationProvider,
   ResendEmailProvider,
+  createResendHttpEmailsApi,
+  type ResendHttpConfig,
   type ResendEmailsApi,
   type ResendErrorBody,
   type ResendProviderConfig,

@@ -15,3 +15,4 @@ export {
   type ResendSendPayload,
   type ResendSendResponse,
 } from './resend.provider.js';
+export { createResendHttpEmailsApi, type ResendHttpConfig } from './resend-http.js';
