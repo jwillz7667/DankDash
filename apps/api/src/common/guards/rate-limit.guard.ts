@@ -31,6 +31,7 @@ import {
   type RateLimitRule,
   type RateLimitTracker,
 } from '../decorators/rate-limit.decorator.js';
+import { normalizeEmail } from '../email.js';
 import { RATE_LIMIT_STORE, type RateLimitStore } from '../rate-limit/rate-limit-store.js';
 import type { AuthenticatedUser } from '../../modules/auth/guards/auth-types.js';
 import type { FastifyRequest } from 'fastify';
@@ -76,9 +77,9 @@ export class RateLimitGuard implements CanActivate {
 function resolveTracker(tracker: RateLimitTracker, req: RequestShape): string | null {
   switch (tracker) {
     case 'ip': {
-      // Fastify + trustProxy resolves req.ip from X-Forwarded-For; if a
-      // proxy stripped the header or the request came on the loopback
-      // path, req.ip falls back to the socket address.
+      // Fastify resolves req.ip from X-Forwarded-For trusting exactly
+      // TRUST_PROXY_HOPS hops (main.ts), so a client-supplied left-most
+      // entry is never picked; with no header it is the socket address.
       return req.ip.length > 0 ? req.ip : null;
     }
     case 'user': {
@@ -86,10 +87,13 @@ function resolveTracker(tracker: RateLimitTracker, req: RequestShape): string | 
     }
     case 'email-from-body': {
       const email = readStringField(req.body, 'email');
-      // Lower-case so 'Jane@ex.com' and 'jane@ex.com' bucket together —
-      // the auth service already lower-cases at the DTO boundary, but
-      // the guard runs BEFORE Zod parsing so we cannot rely on it here.
-      return email === null ? null : email.toLowerCase();
+      // The guard runs BEFORE Zod parsing, so it normalizes with the exact
+      // function the DTOs use (trim + NFKC + lower-case). Any divergence
+      // would let ' Jane@ex.com' and 'jane@ex.com' land in different
+      // buckets while resolving to the same account (H-16).
+      if (email === null) return null;
+      const normalized = normalizeEmail(email);
+      return normalized.length > 0 ? normalized : null;
     }
     case 'refresh-from-body': {
       return readStringField(req.body, 'refreshToken');

@@ -107,6 +107,16 @@ export const EnvSchema = z
     OTEL_EXPORTER_OTLP_ENDPOINT: z.string().url().optional(),
     LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace']).default('info'),
 
+    // Number of reverse-proxy hops in front of apps/api whose
+    // X-Forwarded-For entries are trusted when resolving the client IP.
+    // Railway runs one edge proxy, hence 1. Never "trust all": the
+    // left-most XFF entry is client-controlled (H-16).
+    TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(10).default(1),
+    // Bearer secret Prometheus presents on GET /v1/metrics. Unset means the
+    // endpoint answers 404 to everyone (fail closed). Replaces the old
+    // source-IP allowlist, which X-Forwarded-For could spoof (L-20).
+    METRICS_TOKEN: z.string().min(32, 'METRICS_TOKEN must be at least 32 characters').optional(),
+
     PORT: portSchema.default(3000),
     REALTIME_PORT: portSchema.default(3001),
     WORKERS_METRICS_PORT: portSchema.default(3002),

@@ -37,6 +37,7 @@ import { LoggingInterceptor } from './common/interceptors/logging.interceptor.js
 import { RequestIdInterceptor } from './common/interceptors/request-id.interceptor.js';
 import { ZodValidationPipe } from './common/pipes/zod-validation.pipe.js';
 import { RATE_LIMIT_STORE, type RateLimitStore } from './common/rate-limit/rate-limit-store.js';
+import { apiAdapterOptions } from './infrastructure/http-adapter.js';
 import { resolveLogger } from './infrastructure/logger.js';
 import { installApiShutdown } from './infrastructure/shutdown.js';
 import {
@@ -72,12 +73,9 @@ async function bootstrap(): Promise<void> {
     );
   }
 
-  const adapter = new FastifyAdapter({
-    logger: false, // pino is the single source of structured logs
-    trustProxy: true, // Railway sits behind a TCP proxy
-    bodyLimit: 1_048_576, // 1 MiB — webhook bodies fit comfortably
-    disableRequestLogging: true,
-  });
+  // trustProxy is a hop count (TRUST_PROXY_HOPS), never `true` — see
+  // apiAdapterOptions for why (H-16).
+  const adapter = new FastifyAdapter(apiAdapterOptions(env));
 
   const app = await NestFactory.create<NestFastifyApplication>(AppModule, adapter, {
     bufferLogs: true,

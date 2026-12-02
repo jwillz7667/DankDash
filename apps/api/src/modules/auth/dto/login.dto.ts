@@ -15,12 +15,13 @@
  */
 import { createZodDto } from 'nestjs-zod';
 import { z } from 'zod';
+import { NormalizedEmailSchema } from '../../../common/email.js';
 import { TokenPairSchema } from './tokens.dto.js';
 import { UserSummarySchema } from './user-summary.dto.js';
 
 export const LoginRequestSchema = z
   .object({
-    email: z.string().trim().toLowerCase().email().max(254),
+    email: NormalizedEmailSchema,
     password: z.string().min(1).max(256),
     mfaCode: z
       .string()

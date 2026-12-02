@@ -22,6 +22,7 @@ import { NestFactory, Reflector } from '@nestjs/core';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { Test } from '@nestjs/testing';
 import { pino } from 'pino';
+import { loadEnv } from '@dankdash/config';
 import { AppModule } from '../../src/app.module.js';
 import { GlobalExceptionFilter } from '../../src/common/filters/global-exception.filter.js';
 import { RateLimitGuard } from '../../src/common/guards/rate-limit.guard.js';
@@ -37,6 +38,7 @@ import {
   HTTP_HISTOGRAMS,
   SENTRY_HANDLE,
 } from '../../src/infrastructure/observability.module.js';
+import { apiAdapterOptions } from '../../src/infrastructure/http-adapter.js';
 import { JwtAuthGuard } from '../../src/modules/auth/guards/jwt-auth.guard.js';
 import { JwtService } from '../../src/modules/auth/jwt/jwt.service.js';
 import type { ExceptionCounters, HttpHistograms, SentryHandle } from '@dankdash/observability';
@@ -65,11 +67,8 @@ export interface BuildTestAppOptions {
 export async function buildTestApp(
   options: BuildTestAppOptions = {},
 ): Promise<NestFastifyApplication> {
-  const adapter = new FastifyAdapter({
-    logger: false,
-    trustProxy: true,
-    disableRequestLogging: true,
-  });
+  // Same adapter options as main.ts so req.ip resolves exactly as in prod.
+  const adapter = new FastifyAdapter(apiAdapterOptions(loadEnv()));
 
   const overrides = options.overrides ?? [];
   const app = await (async (): Promise<NestFastifyApplication> => {
