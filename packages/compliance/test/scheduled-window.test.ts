@@ -1,13 +1,13 @@
 /**
  * Scheduled ("schedule for later") evaluation — verifies that when
- * `EvaluationContext.scheduledFor` is present, the time-of-sale rules
- * (hours, license) evaluate at the SCHEDULED instant while identity rules
- * (age) stay pinned to `now`.
+ * `EvaluationContext.scheduledFor` is present, sale hours are checked at
+ * BOTH placement (`now`) and fulfillment (`scheduledFor`), license validity
+ * at the scheduled instant, and identity rules (age) stay pinned to `now`.
  *
- * This is the compliance backbone of future-dated orders: an order placed
- * at 3 AM for a 10 AM delivery must pass (the sale window holds at 10 AM),
- * and an order scheduled INTO the prohibited 02:00–08:00 band must fail even
- * when it is placed mid-day.
+ * Audit H-4: an order placed at 3 AM for a 10 AM delivery must FAIL (the
+ * customer is charged at 3 AM and the spec calls hours an order-creation
+ * guard), and an order scheduled INTO the prohibited 02:00–08:00 band must
+ * fail even when it is placed mid-day.
  *
  * DST is exercised at both America/Chicago transitions using the same
  * `chicagoUtc` convention as check-hours.test.ts.
@@ -53,17 +53,46 @@ function hoursRule(scheduledFor: Date, now: Date, hoursJson: DispensaryHours = H
 }
 
 describe('evaluateCart — scheduled sale window', () => {
-  it('passes when now is outside hours but the scheduled time is inside', () => {
+  it('fails when now is outside hours even though the scheduled time is inside (H-4)', () => {
     // Placed at 03:00 (past the 02:00 close, before 08:00 open) for a 10:00
-    // delivery the same day. The transaction moment is closed; the delivery
-    // moment is open — and the delivery moment is what the statute governs.
+    // delivery the same day. The customer is charged at placement, and the
+    // spec treats sale hours as an order-creation guard, so the strict
+    // reading rejects it.
     const now = chicagoUtc(2026, 5, 18, 3, 0, CDT);
     const scheduledFor = chicagoUtc(2026, 5, 18, 10, 0, CDT);
 
     const { evaluation, rule } = hoursRule(scheduledFor, now);
 
+    expect(rule.passed).toBe(false);
+    expect(evaluation.passed).toBe(false);
+    expect(rule.details['failedAt']).toEqual(['placement']);
+    expect(rule.details['placement']).toEqual(expect.objectContaining({ passed: false }));
+  });
+
+  it('passes when both placement and the scheduled time are inside hours', () => {
+    const now = chicagoUtc(2026, 5, 18, 21, 0, CDT);
+    const scheduledFor = chicagoUtc(2026, 5, 19, 10, 0, CDT);
+
+    const { evaluation, rule } = hoursRule(scheduledFor, now);
+
     expect(rule.passed).toBe(true);
     expect(evaluation.passed).toBe(true);
+    expect(rule.details['failedAt']).toEqual([]);
+    // Top-level details describe the fulfillment instant.
+    expect(rule.details['localNow']).toBe('2026-05-19T10:00:00.000-05:00');
+    expect(rule.details['placement']).toEqual(
+      expect.objectContaining({ passed: true, localNow: '2026-05-18T21:00:00.000-05:00' }),
+    );
+  });
+
+  it('reports both instants when both are outside hours', () => {
+    const now = chicagoUtc(2026, 5, 18, 3, 0, CDT);
+    const scheduledFor = chicagoUtc(2026, 5, 19, 4, 0, CDT);
+
+    const { rule } = hoursRule(scheduledFor, now);
+
+    expect(rule.passed).toBe(false);
+    expect(rule.details['failedAt']).toEqual(['placement', 'fulfillment']);
   });
 
   it('fails when the scheduled time lands in the prohibited 02:00–08:00 band', () => {
@@ -76,6 +105,7 @@ describe('evaluateCart — scheduled sale window', () => {
 
     expect(rule.passed).toBe(false);
     expect(evaluation.passed).toBe(false);
+    expect(rule.details['failedAt']).toEqual(['fulfillment']);
   });
 
   it('respects a dispensary that narrows its hours at the scheduled time', () => {
@@ -128,6 +158,41 @@ describe('evaluateCart — scheduled license validity', () => {
 
     expect(license?.passed).toBe(false);
     expect(evaluation.passed).toBe(false);
+  });
+});
+
+describe('evaluateCart — license checked at the later of now and scheduledFor', () => {
+  it('fails when the scheduled slot falls on the license expiry date', () => {
+    const now = chicagoUtc(2026, 5, 18, 12, 0, CDT);
+    const scheduledFor = chicagoUtc(2026, 5, 20, 9, 0, CDT);
+
+    const evaluation = evaluateCart(
+      makeContext({
+        dispensary: makeDispensary({ hoursJson: HOURS_8_TO_26, licenseExpiresAt: '2026-05-20' }),
+        now,
+        scheduledFor,
+      }),
+    );
+    const license = evaluation.rules.find((r) => r.rule === 'dispensary_license');
+
+    expect(license?.passed).toBe(false);
+  });
+
+  it('falls back to now if a caller passes a scheduledFor in the past', () => {
+    const now = chicagoUtc(2026, 5, 20, 12, 0, CDT);
+    const scheduledFor = chicagoUtc(2026, 5, 19, 12, 0, CDT);
+
+    const evaluation = evaluateCart(
+      makeContext({
+        dispensary: makeDispensary({ hoursJson: HOURS_8_TO_26, licenseExpiresAt: '2026-05-20' }),
+        now,
+        scheduledFor,
+      }),
+    );
+    const license = evaluation.rules.find((r) => r.rule === 'dispensary_license');
+
+    expect(license?.passed).toBe(false);
+    expect(license?.details['now']).toBe(now.toISOString());
   });
 });
 

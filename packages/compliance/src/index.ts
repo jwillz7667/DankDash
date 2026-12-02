@@ -61,7 +61,7 @@ export { pointInPolygon, type Coordinate } from './geo.js';
 export { evaluateCart } from './evaluate.js';
 export { checkAge } from './rules/check-age.js';
 export { checkGeofence } from './rules/check-geofence.js';
-export { checkHours } from './rules/check-hours.js';
+export { checkHours, checkHoursForScheduledOrder } from './rules/check-hours.js';
 export { checkKyc } from './rules/check-kyc.js';
 export { checkLicense } from './rules/check-license.js';
 export { checkPerTransactionLimits } from './rules/check-per-transaction-limits.js';

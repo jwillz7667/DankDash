@@ -23,7 +23,7 @@ import { computeCartTotals, totalsToSnapshot } from './cart-math.js';
 import { COMPLIANCE_EVALUATION_VERSION, MN_PER_TRANSACTION_LIMITS } from './constants.js';
 import { checkAge } from './rules/check-age.js';
 import { checkGeofence } from './rules/check-geofence.js';
-import { checkHours } from './rules/check-hours.js';
+import { checkHours, checkHoursForScheduledOrder } from './rules/check-hours.js';
 import { checkKyc } from './rules/check-kyc.js';
 import { checkLicense } from './rules/check-license.js';
 import { checkPerTransactionLimits } from './rules/check-per-transaction-limits.js';
@@ -50,11 +50,14 @@ const ZERO_TOTALS: ComplianceTotalsSnapshot = {
 
 export function evaluateCart(ctx: EvaluationContext): ComplianceEvaluation {
   const now = ctx.now ?? new Date();
-  // Time-of-sale rules (hours, license) evaluate at the fulfillment instant.
-  // For a scheduled ("later") order that is `scheduledFor`; for an ASAP
-  // order it collapses to `now`. Identity/place/quantity rules stay on
-  // `now` — see EvaluationContext.scheduledFor for the rationale.
-  const saleTime = ctx.scheduledFor ?? now;
+  // License validity is a single interval that ends at expiry, so checking it
+  // at the LATER of placement and fulfillment covers both instants. Sale
+  // hours are not monotone, so a scheduled order checks them at both
+  // placement and fulfillment (checkHoursForScheduledOrder). Identity/place/
+  // quantity rules stay on `now` — see EvaluationContext.scheduledFor.
+  const scheduledFor = ctx.scheduledFor;
+  const licenseAt =
+    scheduledFor !== undefined && scheduledFor.getTime() > now.getTime() ? scheduledFor : now;
   const evaluatedAt = now.toISOString();
   const results: RuleResult[] = [];
   let totals: ComplianceTotalsSnapshot;
@@ -62,8 +65,12 @@ export function evaluateCart(ctx: EvaluationContext): ComplianceEvaluation {
   try {
     results.push(checkAge(ctx, now));
     results.push(checkKyc(ctx));
-    results.push(checkLicense(ctx, saleTime));
-    results.push(checkHours(ctx, saleTime));
+    results.push(checkLicense(ctx, licenseAt));
+    results.push(
+      scheduledFor === undefined
+        ? checkHours(ctx, now)
+        : checkHoursForScheduledOrder(ctx, now, scheduledFor),
+    );
     results.push(checkGeofence(ctx));
     results.push(checkPerTransactionLimits(ctx));
     results.push(checkProductProvenance(ctx));
