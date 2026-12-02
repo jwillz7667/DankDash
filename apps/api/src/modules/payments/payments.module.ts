@@ -245,6 +245,7 @@ const payoutWebhookServiceProvider: FactoryProvider<PayoutWebhookService> = {
 const settlementReposFor: SettlementScopedReposFactory = (db: Database): SettlementScopedRepos => ({
   paymentTransactions: new PaymentTransactionsRepository(db),
   ledgerEntries: new LedgerEntriesRepository(db),
+  refunds: new RefundsRepository(db),
 });
 
 // Closure factory used by RefundsService.finalize to keep the refund

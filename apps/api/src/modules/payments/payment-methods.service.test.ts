@@ -23,6 +23,8 @@ import {
   type AeropayWebhookOutcome,
 } from '@dankdash/aeropay';
 import {
+  buildRefundLedgerEntries,
+  canAdvancePaymentStatus,
   type Database,
   type LedgerEntry,
   type NewLedgerEntry,
@@ -193,6 +195,8 @@ function makePaymentTransaction(overrides: Partial<PaymentTransaction> = {}): Pa
     failedAt: null,
     canceledAt: null,
     rawResponse: null,
+    reviewRequiredAt: null,
+    reviewReason: null,
     createdAt: new Date('2026-05-01T00:00:00.000Z'),
     updatedAt: new Date('2026-05-01T00:00:00.000Z'),
     ...overrides,
@@ -360,6 +364,28 @@ class FakePaymentTransactionsRepo {
   rows: PaymentTransaction[] = [];
   findByProviderRefCalls: Array<{ provider: string; providerRef: string }> = [];
   updateStatusCalls: UpdateTxStatusCall[] = [];
+  flagCalls: Array<{ id: string; reason: string }> = [];
+  lockCalls: string[] = [];
+  /** Simulates another writer moving the row between the pre-read and the lock. */
+  statusOnLock: PaymentStatus | null = null;
+
+  lockById = (id: string): Promise<PaymentTransaction | null> => {
+    this.lockCalls.push(id);
+    const row = this.rows.find((r) => r.id === id);
+    if (row !== undefined && this.statusOnLock !== null) {
+      row.status = this.statusOnLock;
+      this.statusOnLock = null;
+    }
+    return Promise.resolve(row ?? null);
+  };
+
+  flagForReview = (id: string, reason: string): Promise<PaymentTransaction | null> => {
+    this.flagCalls.push({ id, reason });
+    const row = this.rows.find((r) => r.id === id);
+    if (row === undefined) return Promise.resolve(null);
+    row.reviewReason = reason;
+    return Promise.resolve(row);
+  };
 
   findByProviderRef = (
     provider: string,
@@ -379,6 +405,8 @@ class FakePaymentTransactionsRepo {
     this.updateStatusCalls.push({ id, status, patch });
     const row = this.rows.find((r) => r.id === id);
     if (row === undefined) return Promise.resolve(null);
+    // Mirrors the repo's forward-only compare-and-set.
+    if (!canAdvancePaymentStatus(row.status, status)) return Promise.resolve(null);
     row.status = status;
     if (patch.authorizedAt !== undefined) row.authorizedAt = patch.authorizedAt;
     if (patch.settledAt !== undefined) row.settledAt = patch.settledAt;
@@ -470,6 +498,13 @@ class FakeLedgerEntriesRepo {
     Promise.resolve(this.rows.filter((r) => r.orderId === orderId));
 }
 
+class FakeRefundsRepo {
+  committed = 0;
+  completed = 0;
+  committedCents = (): Promise<number> => Promise.resolve(this.committed);
+  totalRefundedCents = (): Promise<number> => Promise.resolve(this.completed);
+}
+
 /**
  * Records the calls PaymentMethodsService.applyWebhook routes to the
  * dispensary-bank-link + payout-webhook services. The routing itself is
@@ -526,6 +561,7 @@ function build(): {
   ordersRepo: FakeOrdersRepo;
   orderTransitions: FakeOrderTransitionService;
   ledgerRepo: FakeLedgerEntriesRepo;
+  refundsRepo: FakeRefundsRepo;
   aeropay: FakeAeropayClient;
   dispensaryBankLink: FakeDispensaryBankLinkService;
   driverBankLink: FakeDriverBankLinkService;
@@ -536,6 +572,7 @@ function build(): {
   const ordersRepo = new FakeOrdersRepo();
   const orderTransitions = new FakeOrderTransitionService();
   const ledgerRepo = new FakeLedgerEntriesRepo();
+  const refundsRepo = new FakeRefundsRepo();
   const aeropay = new FakeAeropayClient();
   const dispensaryBankLink = new FakeDispensaryBankLinkService();
   const driverBankLink = new FakeDriverBankLinkService();
@@ -551,6 +588,7 @@ function build(): {
     ({
       paymentTransactions: txRepo,
       ledgerEntries: ledgerRepo,
+      refunds: refundsRepo,
     }) as unknown as SettlementScopedRepos;
   const service = new PaymentMethodsService(
     repo as unknown as PaymentMethodsRepository,
@@ -571,6 +609,7 @@ function build(): {
     ordersRepo,
     orderTransitions,
     ledgerRepo,
+    refundsRepo,
     aeropay,
     dispensaryBankLink,
     driverBankLink,
@@ -1700,20 +1739,66 @@ describe('PaymentMethodsService.applyWebhook — payment.settled distribution', 
     ).rejects.toBeInstanceOf(RepositoryError);
   });
 
-  it('throws RepositoryError when the order total drifts from the payment amount', async () => {
+  it('settles to clearing only and flags review when the order total drifts (no throw, H-13)', async () => {
     const { service, txRepo, ordersRepo, ledgerRepo } = build();
     txRepo.rows.push(makePaymentTransaction({ status: 'authorized', amountCents: 12_000 }));
     ordersRepo.rows.push(makeOrder()); // totalCents = 12_556
 
-    await expect(
-      service.applyWebhook({
-        type: 'payment.settled',
-        eventId: 'evt_dist_7',
-        objectId: AEROPAY_PAYMENT_ID,
-        occurredAt: WEBHOOK_OCCURRED_AT,
-        raw: {},
-      }),
-    ).rejects.toBeInstanceOf(RepositoryError);
+    await service.applyWebhook({
+      type: 'payment.settled',
+      eventId: 'evt_dist_7',
+      objectId: AEROPAY_PAYMENT_ID,
+      occurredAt: WEBHOOK_OCCURRED_AT,
+      raw: {},
+    });
+
+    expect(txRepo.rows[0]?.status).toBe('settled');
+    const legs = ledgerRepo.recordTransactionCalls[0] ?? [];
+    expect(legs.map((l) => l.accountType)).toEqual(['aeropay_clearing', 'customer']);
+    expect(legs[0]?.debitCents).toBe(12_000);
+    expect(txRepo.flagCalls).toEqual([{ id: PAYMENT_TX_ID, reason: 'settlement_amount_mismatch' }]);
+  });
+
+  it.each([
+    'canceled',
+    'rejected',
+    'payment_failed',
+    'dispatch_failed',
+    'returned_to_store',
+  ] as const)('skips distribution when the order already ended %s (H-10)', async (status) => {
+    const { service, txRepo, ordersRepo, ledgerRepo } = build();
+    txRepo.rows.push(makePaymentTransaction({ status: 'authorized' }));
+    ordersRepo.rows.push(makeOrder({ status }));
+
+    await service.applyWebhook({
+      type: 'payment.settled',
+      eventId: `evt_failed_${status}`,
+      objectId: AEROPAY_PAYMENT_ID,
+      occurredAt: WEBHOOK_OCCURRED_AT,
+      raw: {},
+    });
+
+    expect(txRepo.rows[0]?.status).toBe('settled');
+    const legs = ledgerRepo.recordTransactionCalls[0] ?? [];
+    expect(legs.map((l) => l.accountType)).toEqual(['aeropay_clearing', 'customer']);
+    expect(txRepo.flagCalls).toHaveLength(0);
+  });
+
+  it('does nothing when a concurrent delivery settled the row while waiting for the lock', async () => {
+    const { service, txRepo, ordersRepo, ledgerRepo } = build();
+    txRepo.rows.push(makePaymentTransaction({ status: 'authorized' }));
+    ordersRepo.rows.push(makeOrder());
+    txRepo.statusOnLock = 'settled';
+
+    await service.applyWebhook({
+      type: 'payment.settled',
+      eventId: 'evt_dist_race',
+      objectId: AEROPAY_PAYMENT_ID,
+      occurredAt: WEBHOOK_OCCURRED_AT,
+      raw: {},
+    });
+
+    expect(txRepo.lockCalls).toEqual([PAYMENT_TX_ID]);
     expect(ledgerRepo.recordTransactionCalls).toHaveLength(0);
   });
 
@@ -1738,23 +1823,27 @@ describe('PaymentMethodsService.applyWebhook — payment.settled distribution', 
     expect(ledgerRepo.recordTransactionCalls).toHaveLength(0);
   });
 
-  it('throws RepositoryError when discount + platform fee exceeds subtotal', async () => {
+  it('clamps a legacy over-sized dispensary promo instead of throwing (H-13)', async () => {
     const { service, txRepo, ordersRepo, ledgerRepo } = build();
-    // subtotal=10_000, platform=1_500, discount=9_000 → dispensaryShare = -500
+    // subtotal=10_000, platform=1_500, discount=9_000 → dispensaryShare would be -500
     const total = 10_000 + 1_000 + 756 + 500 + 300 - 9_000;
     txRepo.rows.push(makePaymentTransaction({ status: 'authorized', amountCents: total }));
     ordersRepo.rows.push(makeOrder({ discountCents: 9_000, totalCents: total }));
 
-    await expect(
-      service.applyWebhook({
-        type: 'payment.settled',
-        eventId: 'evt_dist_8',
-        objectId: AEROPAY_PAYMENT_ID,
-        occurredAt: WEBHOOK_OCCURRED_AT,
-        raw: {},
-      }),
-    ).rejects.toBeInstanceOf(RepositoryError);
-    expect(ledgerRepo.recordTransactionCalls).toHaveLength(0);
+    await service.applyWebhook({
+      type: 'payment.settled',
+      eventId: 'evt_dist_8',
+      objectId: AEROPAY_PAYMENT_ID,
+      occurredAt: WEBHOOK_OCCURRED_AT,
+      raw: {},
+    });
+
+    const legs = ledgerRepo.recordTransactionCalls[0] ?? [];
+    // No dispensary credit; the platform absorbs the 500 shortfall (1500 - 500).
+    expect(legs.find((l) => l.accountType === 'dispensary')).toBeUndefined();
+    expect(legs.find((l) => l.accountType === 'platform_revenue')?.creditCents).toBe(1_000);
+    // The driver still gets paid.
+    expect(legs.find((l) => l.accountType === 'driver')?.creditCents).toBe(800);
   });
 });
 
@@ -1942,9 +2031,10 @@ describe('PaymentMethodsService.applyWebhook — payment.failed', () => {
     expect(orderTransitions.calls).toHaveLength(0);
   });
 
-  it('swallows ORDER_INVALID_TRANSITION when the order advanced past placed', async () => {
-    const { service, txRepo, orderTransitions } = build();
+  it('flags the payment for review when it fails after the vendor accepted (M-9)', async () => {
+    const { service, txRepo, ordersRepo, orderTransitions } = build();
     txRepo.rows.push(makePaymentTransaction({ status: 'authorized' }));
+    ordersRepo.rows.push(makeOrder({ status: 'accepted' }));
     orderTransitions.nextError = OrderError.invalidTransition('accepted', 'PAYMENT_FAILED');
 
     // The webhook must still resolve — the payment row is durably marked
@@ -1962,11 +2052,33 @@ describe('PaymentMethodsService.applyWebhook — payment.failed', () => {
     expect(txRepo.updateStatusCalls).toHaveLength(1);
     expect(txRepo.updateStatusCalls[0]?.status).toBe('failed');
     expect(orderTransitions.calls).toHaveLength(1);
+    expect(txRepo.flagCalls).toEqual([
+      { id: PAYMENT_TX_ID, reason: 'payment_failed_after_accept' },
+    ]);
   });
 
-  it('swallows ORDER_TERMINAL_STATE when the order is already terminal', async () => {
-    const { service, txRepo, orderTransitions } = build();
+  it('does not flag a late failure for an order that already ended canceled', async () => {
+    const { service, txRepo, ordersRepo, orderTransitions } = build();
     txRepo.rows.push(makePaymentTransaction({ status: 'authorized' }));
+    ordersRepo.rows.push(makeOrder({ status: 'canceled' }));
+    orderTransitions.nextError = OrderError.terminalState('canceled', 'PAYMENT_FAILED');
+
+    await service.applyWebhook({
+      type: 'payment.failed',
+      eventId: 'evt_pay_failed_canceled',
+      objectId: AEROPAY_PAYMENT_ID,
+      occurredAt: WEBHOOK_OCCURRED_AT,
+      raw: {},
+    });
+
+    expect(txRepo.rows[0]?.status).toBe('failed');
+    expect(txRepo.flagCalls).toHaveLength(0);
+  });
+
+  it('flags a failure that lands after delivery (ACH return on a delivered order)', async () => {
+    const { service, txRepo, ordersRepo, orderTransitions } = build();
+    txRepo.rows.push(makePaymentTransaction({ status: 'authorized' }));
+    ordersRepo.rows.push(makeOrder({ status: 'delivered' }));
     orderTransitions.nextError = OrderError.terminalState('delivered', 'PAYMENT_FAILED');
 
     await expect(
@@ -1981,6 +2093,7 @@ describe('PaymentMethodsService.applyWebhook — payment.failed', () => {
 
     expect(txRepo.updateStatusCalls[0]?.status).toBe('failed');
     expect(orderTransitions.calls).toHaveLength(1);
+    expect(txRepo.flagCalls).toHaveLength(1);
   });
 
   it('rethrows an unexpected OrderError so the webhook 5xxs and retries', async () => {
@@ -2112,9 +2225,33 @@ describe('PaymentMethodsService.applyWebhook — payment.refunded', () => {
     raw: {},
   };
 
+  /** Settle the sample order through the real settlement path, then reset the call logs. */
+  async function settled(): Promise<ReturnType<typeof build>> {
+    const rig = build();
+    rig.ordersRepo.rows.push(makeOrder({ status: 'delivered' }));
+    rig.txRepo.rows.push(makePaymentTransaction({ status: 'authorized' }));
+    await rig.service.applyWebhook({
+      type: 'payment.settled',
+      eventId: 'evt_settle_seed',
+      objectId: AEROPAY_PAYMENT_ID,
+      occurredAt: WEBHOOK_OCCURRED_AT,
+      raw: {},
+    });
+    rig.ledgerRepo.recordTransactionCalls.length = 0;
+    rig.txRepo.updateStatusCalls.length = 0;
+    return rig;
+  }
+
+  function sumBy(
+    entries: readonly (Omit<NewLedgerEntry, 'id'> & { readonly id?: string })[],
+    accountType: string,
+  ): number {
+    return entries
+      .filter((e) => e.accountType === accountType)
+      .reduce((s, e) => s + (e.debitCents ?? 0) - (e.creditCents ?? 0), 0);
+  }
+
   it('is a confirmation no-op when the payment is already fully refunded', async () => {
-    // RefundsService reversed the full charge at approval time and flipped
-    // the payment row to `refunded`. The webhook only confirms — no writes.
     const { service, txRepo, ordersRepo, ledgerRepo } = build();
     ordersRepo.rows.push(makeOrder());
     txRepo.rows.push(makePaymentTransaction({ status: 'refunded' }));
@@ -2125,98 +2262,97 @@ describe('PaymentMethodsService.applyWebhook — payment.refunded', () => {
     expect(ledgerRepo.recordTransactionCalls).toHaveLength(0);
   });
 
-  it('reverses the full charge for an external/chargeback refund with no local reversal', async () => {
-    const { service, txRepo, ordersRepo, ledgerRepo } = build();
-    ordersRepo.rows.push(makeOrder());
-    txRepo.rows.push(makePaymentTransaction({ status: 'settled' }));
+  it('reverses an external/chargeback refund proportionally across the parties (M-8)', async () => {
+    const { service, txRepo, ledgerRepo } = await settled();
 
     await service.applyWebhook(REFUNDED_EVENT);
 
     expect(ledgerRepo.recordTransactionCalls).toHaveLength(1);
     const entries = ledgerRepo.recordTransactionCalls[0] ?? [];
-    const reserveLeg = entries.find((e) => e.accountType === 'refund_reserve');
-    const customerLeg = entries.find((e) => e.accountType === 'customer');
-    expect(reserveLeg).toMatchObject({
-      accountRef: DISPENSARY_ID,
-      debitCents: SAMPLE_ORDER_TOTAL_CENTS,
-      creditCents: 0,
-    });
+    // Taxes, platform fee and tip come back from the parties that received
+    // them; the dispensary reserve covers its share plus the delivery fee.
+    expect(sumBy(entries, 'cannabis_tax')).toBe(SAMPLE_ORDER_CANNABIS_TAX_CENTS);
+    expect(sumBy(entries, 'sales_tax')).toBe(SAMPLE_ORDER_SALES_TAX_CENTS);
+    expect(sumBy(entries, 'platform_revenue')).toBe(SAMPLE_ORDER_PLATFORM_FEE_CENTS);
+    expect(sumBy(entries, 'driver')).toBe(SAMPLE_ORDER_DRIVER_TIP_CENTS);
+    expect(sumBy(entries, 'refund_reserve')).toBe(
+      SAMPLE_ORDER_DISPENSARY_SHARE_CENTS + SAMPLE_ORDER_DELIVERY_FEE_CENTS,
+    );
+    expect(sumBy(entries, 'customer')).toBe(-SAMPLE_ORDER_TOTAL_CENTS);
     // No local refund row backs a chargeback reversal.
-    expect(reserveLeg?.refundId).toBeUndefined();
-    expect(customerLeg).toMatchObject({
-      accountRef: USER_ID,
-      debitCents: 0,
-      creditCents: SAMPLE_ORDER_TOTAL_CENTS,
-    });
-    // Balanced double-entry.
+    expect(entries.every((e) => e.refundId === null)).toBe(true);
     const debit = entries.reduce((s, e) => s + (e.debitCents ?? 0), 0);
     const credit = entries.reduce((s, e) => s + (e.creditCents ?? 0), 0);
     expect(debit).toBe(credit);
-    // Payment row advanced to terminal.
     expect(txRepo.updateStatusCalls).toEqual([
       { id: PAYMENT_TX_ID, status: 'refunded', patch: {} },
     ]);
   });
 
   it('reverses only the unreversed remainder when a partial internal refund preceded it', async () => {
-    const { service, txRepo, ordersRepo, ledgerRepo } = build();
-    ordersRepo.rows.push(makeOrder());
-    txRepo.rows.push(makePaymentTransaction({ status: 'partially_refunded' }));
-    // Seed a prior internal partial refund reversal of 4_000¢.
-    await ledgerRepo.recordTransaction([
-      {
-        orderId: ORDER_ID,
+    const { service, txRepo, ordersRepo, ledgerRepo } = await settled();
+    const order = ordersRepo.rows[0];
+    if (order === undefined) throw new Error('order not seeded');
+    // Seed a prior internal partial refund of 4_000¢ with the real leg builder.
+    await ledgerRepo.recordTransaction(
+      buildRefundLedgerEntries({
+        order,
+        orderLedger: ledgerRepo.rows,
         refundId: '01935f3d-0000-7000-8000-0000000000f9',
-        accountType: 'refund_reserve',
-        accountRef: DISPENSARY_ID,
-        debitCents: 4_000,
-        creditCents: 0,
-        description: 'prior partial refund (reserve)',
-      },
-      {
-        orderId: ORDER_ID,
-        refundId: '01935f3d-0000-7000-8000-0000000000f9',
-        accountType: 'customer',
-        accountRef: USER_ID,
-        debitCents: 0,
-        creditCents: 4_000,
-        description: 'prior partial refund (customer)',
-      },
-    ]);
-    ledgerRepo.recordTransactionCalls.length = 0; // ignore the seed write
+        amountCents: 4_000,
+        priorRefundedCents: 0,
+        occurredAt: WEBHOOK_OCCURRED_AT,
+        label: 'refund',
+      }),
+    );
+    const row = txRepo.rows[0];
+    if (row !== undefined) row.status = 'partially_refunded';
+    ledgerRepo.recordTransactionCalls.length = 0;
 
     await service.applyWebhook(REFUNDED_EVENT);
 
     const entries = ledgerRepo.recordTransactionCalls[0] ?? [];
-    const reserveLeg = entries.find((e) => e.accountType === 'refund_reserve');
-    expect(reserveLeg?.debitCents).toBe(SAMPLE_ORDER_TOTAL_CENTS - 4_000);
+    expect(sumBy(entries, 'customer')).toBe(-(SAMPLE_ORDER_TOTAL_CENTS - 4_000));
+    // Across both refunds every leg is reversed exactly once.
+    expect(sumBy(ledgerRepo.rows, 'cannabis_tax')).toBe(0);
+    expect(sumBy(ledgerRepo.rows, 'driver')).toBe(
+      -(SAMPLE_ORDER_DRIVER_PAYOUT_CENTS - SAMPLE_ORDER_DRIVER_TIP_CENTS),
+    );
     expect(txRepo.updateStatusCalls).toEqual([
       { id: PAYMENT_TX_ID, status: 'refunded', patch: {} },
     ]);
   });
 
-  it('only advances the status (no ledger write) when the ledger is already fully reversed', async () => {
-    const { service, txRepo, ordersRepo, ledgerRepo } = build();
-    ordersRepo.rows.push(makeOrder());
-    txRepo.rows.push(makePaymentTransaction({ status: 'partially_refunded' }));
-    await ledgerRepo.recordTransaction([
-      {
-        orderId: ORDER_ID,
-        accountType: 'refund_reserve',
-        accountRef: DISPENSARY_ID,
-        debitCents: SAMPLE_ORDER_TOTAL_CENTS,
-        creditCents: 0,
-        description: 'reserve fully drawn',
-      },
-      {
-        orderId: ORDER_ID,
-        accountType: 'customer',
-        accountRef: USER_ID,
-        debitCents: 0,
-        creditCents: SAMPLE_ORDER_TOTAL_CENTS,
-        description: 'customer credited',
-      },
+  it('leaves a pending local refund to finalize itself and keeps the row partially refunded', async () => {
+    const { service, txRepo, ledgerRepo, refundsRepo } = await settled();
+    refundsRepo.committed = 2_000; // one pending refund, nothing completed yet
+
+    await service.applyWebhook(REFUNDED_EVENT);
+
+    const entries = ledgerRepo.recordTransactionCalls[0] ?? [];
+    expect(sumBy(entries, 'customer')).toBe(-(SAMPLE_ORDER_TOTAL_CENTS - 2_000));
+    expect(txRepo.updateStatusCalls).toEqual([
+      { id: PAYMENT_TX_ID, status: 'partially_refunded', patch: {} },
     ]);
+  });
+
+  it('only advances the status (no ledger write) when the ledger is already fully reversed', async () => {
+    const { service, txRepo, ordersRepo, ledgerRepo } = await settled();
+    const order = ordersRepo.rows[0];
+    if (order === undefined) throw new Error('order not seeded');
+    await ledgerRepo.recordTransaction(
+      buildRefundLedgerEntries({
+        order,
+        orderLedger: ledgerRepo.rows,
+        refundId: null,
+        amountCents: SAMPLE_ORDER_TOTAL_CENTS,
+        priorRefundedCents: 0,
+        occurredAt: WEBHOOK_OCCURRED_AT,
+        label: 'refund',
+      }),
+    );
+    const row = txRepo.rows[0];
+    if (row !== undefined) row.status = 'partially_refunded';
     ledgerRepo.recordTransactionCalls.length = 0;
 
     await service.applyWebhook(REFUNDED_EVENT);
@@ -2246,28 +2382,19 @@ describe('PaymentMethodsService.applyWebhook — payment.refunded', () => {
   });
 
   it('is idempotent across redelivery — a second event does not double-reverse', async () => {
-    const { service, txRepo, ordersRepo, ledgerRepo } = build();
-    ordersRepo.rows.push(makeOrder());
-    txRepo.rows.push(makePaymentTransaction({ status: 'settled' }));
+    const { service, txRepo, ledgerRepo } = await settled();
 
     await service.applyWebhook(REFUNDED_EVENT);
-    // The first pass flipped the row to `refunded`; a replay short-circuits.
     await service.applyWebhook({ ...REFUNDED_EVENT, eventId: 'evt_pay_refunded_1_replay' });
 
     expect(ledgerRepo.recordTransactionCalls).toHaveLength(1);
     expect(txRepo.updateStatusCalls).toHaveLength(1);
   });
 
-  it('throws RepositoryError when the reversal UPDATE finds the row gone mid-transaction', async () => {
-    const { service, txRepo, ordersRepo, ledgerRepo } = build();
-    txRepo.rows.push(makePaymentTransaction({ status: 'settled' }));
-    ordersRepo.rows.push(makeOrder());
-    // Pre-tx read found the row, but a concurrent delete lands before the
-    // in-tx status flip, so updateStatus returns null — the throw rolls back
-    // before any reverse leg is written.
+  it('throws RepositoryError (rolling the tx back) when the status advance fails under the lock', async () => {
+    const { service, txRepo } = await settled();
     txRepo.updateStatus = (): Promise<PaymentTransaction | null> => Promise.resolve(null);
 
     await expect(service.applyWebhook(REFUNDED_EVENT)).rejects.toBeInstanceOf(RepositoryError);
-    expect(ledgerRepo.recordTransactionCalls).toHaveLength(0);
   });
 });
