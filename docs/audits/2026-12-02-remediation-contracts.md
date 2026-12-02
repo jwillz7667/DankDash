@@ -105,3 +105,27 @@ Privileged roles = `manager`, `owner`, `admin`, `superadmin` (budtender, custome
   post-commit and marks the row dispatched; a drain loop emits anything left undispatched.
   Listeners must therefore be idempotent per `(orderId, toStatus, eventId)`.
 - `OrderTransitionedEvent` gains `eventId` (the `order_events` row id).
+
+## Catalog admission, sale hours and calendar dates (owner: compliance-catalog)
+
+- Product admission rules live in `@dankdash/compliance` (`productPotencyViolations`,
+  `productPotencyViolationMessage`). Admin, vendor, menu-item and copy-on-write fork writes all
+  return `422 VALIDATION_FAILED` when a gram-capped type (flower, preroll, infused_preroll, vape,
+  concentrate) has `weightGramsPerUnit <= 0` (an omitted weight counts as 0), an mg-capped type
+  (edible, tincture, beverage) has `thcMgPerUnit <= 0`, a beverage lacks `thcMgPerServing` /
+  `servingCount`, exceeds the caps, or has `thcMgPerUnit != thcMgPerServing * servingCount`.
+  Each issue's `path` is the offending field.
+- Changing `productType` on a product with any sale (in place, or via the vendor fork) returns
+  `409 { code: 'PRODUCT_TYPE_LOCKED' }`. Clients should offer "create a new product" instead.
+- Checkout with `scheduledFor` returns `422 { details.code: 'SCHEDULED_BEFORE_DISPATCH_WINDOW' }`
+  when the slot is less than `SCHEDULED_DISPATCH_LEAD_MINUTES` after the store's (state-capped)
+  opening time; `details.earliestScheduledFor` is the first acceptable slot. Slot pickers should
+  start at open + lead.
+- The compliance `hours` rule for a scheduled order passes only when both placement (`now`) and
+  the slot are inside sale hours. Its `details` keep the fulfillment-instant shape and add
+  `placement` (same shape plus `passed`) and `failedAt: ('placement' | 'fulfillment')[]`.
+- `dateOfBirth` and `licenseExpiresAt` in `EvaluationContext` accept a `YYYY-MM-DD` string or a
+  `Date` read by its UTC calendar fields. Age and license expiry are judged on the
+  America/Chicago calendar (21 from 00:00 Chicago on the birthday, Feb 29 birthdays on Mar 1 in
+  non-leap years; license invalid from 00:00 Chicago on the expiry date). `isLicenseValidAt` is
+  the one helper for license validity. The `age` rule's `details` never include the DOB.
