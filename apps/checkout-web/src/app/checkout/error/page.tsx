@@ -22,6 +22,10 @@ const REASONS: Record<string, { title: string; message: string }> = {
     message:
       'We couldn’t load your cart — it may have expired. Open the DankDash app and try checkout again.',
   },
+  cancelled: {
+    title: 'Checkout cancelled',
+    message: 'Nothing was ordered. Return to the DankDash app to keep shopping.',
+  },
   compliance: {
     title: 'Order can’t be completed',
     message:

@@ -1,7 +1,7 @@
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
-import { ReviewForm } from './review-form.js';
+import { initialTipState, ReviewForm } from './review-form.js';
 
 function noop(): void {
   /* server action stand-in */
@@ -88,5 +88,31 @@ describe('ReviewForm', () => {
     const hidden = container.querySelector<HTMLInputElement>('input[name="scheduledFor"]');
     expect(hidden?.value).toBe(target.value);
     expect(hidden?.value.length).toBeGreaterThan(0);
+  });
+});
+
+describe('ReviewForm tip pre-fill from the app (M-31)', () => {
+  it('pre-selects the handed-off tip when it matches a preset', () => {
+    render(
+      <ReviewForm
+        subtotalCents={2000}
+        promoCode={null}
+        discountCents={0}
+        initialTipCents={1000}
+        action={noop}
+      />,
+    );
+    expect(screen.getByRole('button', { name: '$10.00' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: /Place order · \$30\.00/u })).toBeInTheDocument();
+  });
+
+  it('shows a non-preset handed-off tip as a custom amount', () => {
+    expect(initialTipState(425)).toEqual({ tipCents: 425, customDollars: '4.25' });
+  });
+
+  it('falls back to the default for a missing or out-of-range tip', () => {
+    expect(initialTipState(null)).toEqual({ tipCents: 500, customDollars: '' });
+    expect(initialTipState(50)).toEqual({ tipCents: 500, customDollars: '' });
+    expect(initialTipState(10.5)).toEqual({ tipCents: 500, customDollars: '' });
   });
 });

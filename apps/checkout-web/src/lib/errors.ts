@@ -12,6 +12,7 @@ export type CheckoutErrorCode =
   | 'CART_UNAVAILABLE'
   | 'COMPLIANCE_BLOCKED'
   | 'CHECKOUT_FAILED'
+  | 'ORDER_UNAVAILABLE'
   | 'BAD_RESPONSE';
 
 export class CheckoutError extends Error {

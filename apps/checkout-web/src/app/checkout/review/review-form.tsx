@@ -5,6 +5,7 @@ import { type ReactNode } from 'react';
 import { useFormStatus } from 'react-dom';
 import {
   formatCents,
+  isValidTipCents,
   MAX_DELIVERY_INSTRUCTIONS,
   tipDollarsToCents,
   TIP_PRESETS_CENTS,
@@ -26,20 +27,43 @@ function SubmitButton({ totalCents }: { totalCents: number }): ReactNode {
  * integer cents and the server re-validates it. The displayed total is the
  * items subtotal plus tip — taxes and delivery are added server-side at
  * checkout, called out in the page fineprint.
+ *
+ * `initialTipCents` is the tip the customer already picked in the app,
+ * carried through the hand-off (M-31). It is pre-selected (as a preset when
+ * it matches one, otherwise as a custom amount) so the web total matches what
+ * the app showed; an absent or out-of-range value falls back to the default.
  */
+export function initialTipState(initialTipCents: number | null | undefined): {
+  tipCents: number;
+  customDollars: string;
+} {
+  const fallback = TIP_PRESETS_CENTS[1] ?? 500;
+  if (initialTipCents === null || initialTipCents === undefined) {
+    return { tipCents: fallback, customDollars: '' };
+  }
+  if (!isValidTipCents(initialTipCents)) return { tipCents: fallback, customDollars: '' };
+  if (TIP_PRESETS_CENTS.includes(initialTipCents)) {
+    return { tipCents: initialTipCents, customDollars: '' };
+  }
+  return { tipCents: initialTipCents, customDollars: (initialTipCents / 100).toFixed(2) };
+}
+
 export function ReviewForm({
   subtotalCents,
   promoCode,
   discountCents,
+  initialTipCents,
   action,
 }: {
   subtotalCents: number;
   promoCode: string | null;
   discountCents: number;
+  initialTipCents?: number | null;
   action: (formData: FormData) => void | Promise<void>;
 }): ReactNode {
-  const [tipCents, setTipCents] = useState<number>(TIP_PRESETS_CENTS[1] ?? 500);
-  const [customDollars, setCustomDollars] = useState<string>('');
+  const [initialTip] = useState(() => initialTipState(initialTipCents));
+  const [tipCents, setTipCents] = useState<number>(initialTip.tipCents);
+  const [customDollars, setCustomDollars] = useState<string>(initialTip.customDollars);
   // Computed once at mount against the client clock; the server re-validates.
   const [slots] = useState(() => computeScheduleSlots(new Date()));
   const [isScheduled, setIsScheduled] = useState<boolean>(false);

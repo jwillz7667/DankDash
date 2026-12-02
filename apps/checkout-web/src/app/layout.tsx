@@ -8,6 +8,13 @@ export const metadata: Metadata = {
   robots: { index: false, follow: false },
 };
 
+/**
+ * Render per request so Next can stamp the middleware's CSP nonce on its
+ * scripts (L-9); a prerendered page would ship nonce-less scripts the
+ * policy blocks. Every checkout page is session-bound anyway.
+ */
+export const dynamic = 'force-dynamic';
+
 export const viewport: Viewport = {
   width: 'device-width',
   initialScale: 1,
