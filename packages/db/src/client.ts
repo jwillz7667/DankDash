@@ -13,7 +13,14 @@
 import { type Env } from '@dankdash/config';
 import { type Logger as DrizzleLogger } from 'drizzle-orm';
 import { drizzle, type PostgresJsDatabase } from 'drizzle-orm/postgres-js';
-import postgres, { type Sql } from 'postgres';
+import postgres, { type Sql, type TransactionSql } from 'postgres';
+import {
+  currentRlsScope,
+  RLS_CONTEXT_GUC,
+  RlsScopeError,
+  rlsScopeStatements,
+  type PoolRlsContext,
+} from './rls.js';
 import * as schema from './schema/index.js';
 import type { Logger } from 'pino';
 
@@ -49,10 +56,29 @@ export interface CreatePoolOptions {
    * connection. 0 disables. Default 60s.
    */
   readonly idleInTransactionTimeoutMs?: number;
+  /**
+   * Row-level-security context every session of this pool starts in
+   * (migration 0035). `system` sets `app.rls_context=system` as a connection
+   * startup parameter: the explicit opt-in for trusted processes (API default
+   * outside narrower request scopes, workers, realtime, seed). The default
+   * `none` leaves it unset, so the tenant policies deny every row until a
+   * scope is installed with `withRlsScope`: fail closed for any process that
+   * never declared what it is.
+   */
+  readonly rlsContext?: PoolRlsContext;
 }
 
 export interface Pool {
+  /**
+   * Scope-aware Drizzle handle: inside `withRlsScope(...)` every statement
+   * runs in a transaction that first `SET LOCAL`s the scope's GUCs.
+   */
   readonly db: Database;
+  /**
+   * Raw postgres-js client. NOT scope-aware: it always runs in the pool's
+   * session default (`rlsContext`). Use it for infrastructure probes and
+   * admin scripts only, never for tenant data.
+   */
   readonly sql: Sql;
   readonly close: () => Promise<void>;
   readonly timed: <T>(label: string, fn: () => Promise<T>) => Promise<T>;
@@ -95,6 +121,9 @@ export function createPool(opts: CreatePoolOptions): Pool {
   if (idleInTxnTimeoutMs > 0) {
     connection['idle_in_transaction_session_timeout'] = String(idleInTxnTimeoutMs);
   }
+  if (opts.rlsContext === 'system') {
+    connection[RLS_CONTEXT_GUC] = 'system';
+  }
 
   const sql = postgres(opts.databaseUrl, {
     max: maxConnections,
@@ -107,7 +136,7 @@ export function createPool(opts: CreatePoolOptions): Pool {
     },
   });
 
-  const db = drizzle(sql, { schema, logger: new PinoDrizzleLogger(logger) });
+  const db = drizzle(scopeAwareClient(sql), { schema, logger: new PinoDrizzleLogger(logger) });
 
   async function timed<T>(label: string, fn: () => Promise<T>): Promise<T> {
     const startedAt = process.hrtime.bigint();
@@ -133,13 +162,145 @@ export function createPool(opts: CreatePoolOptions): Pool {
   return { db, sql, close, timed };
 }
 
-export function createPoolFromEnv(env: Env, logger: Logger): Pool {
+export interface CreatePoolFromEnvOptions {
+  /** See `CreatePoolOptions.rlsContext`. Each process states it explicitly. */
+  readonly rlsContext: PoolRlsContext;
+}
+
+export function createPoolFromEnv(
+  env: Env,
+  logger: Logger,
+  options: CreatePoolFromEnvOptions,
+): Pool {
   return createPool({
+    rlsContext: options.rlsContext,
     databaseUrl: env.DATABASE_URL,
     logger,
     maxConnections: env.DATABASE_POOL_SIZE,
     slowQueryThresholdMs: env.DATABASE_SLOW_QUERY_MS,
     statementTimeoutMs: env.DATABASE_STATEMENT_TIMEOUT_MS,
     idleInTransactionTimeoutMs: env.DATABASE_IDLE_IN_TXN_TIMEOUT_MS,
+  });
+}
+
+type UnsafeArgs = Parameters<Sql['unsafe']>;
+
+/**
+ * A statement issued inside an RLS scope outside any explicit transaction.
+ * It runs on a reserved connection as the pipelined sequence
+ * `BEGIN; SET LOCAL ...`, the statement, `COMMIT`, so the scope GUCs are
+ * transaction-local (they can never leak to the next user of the pooled
+ * connection) and the extra cost is one pipelined round trip. A failing
+ * statement aborts the transaction and the trailing `COMMIT` becomes a
+ * rollback. Drizzle consumes the result either by awaiting it (row objects)
+ * or via `.values()` (row arrays); both are lazy and memoised like a
+ * postgres-js query.
+ */
+class ScopedStatement implements PromiseLike<unknown> {
+  private rowsRun: Promise<unknown> | undefined;
+  private valuesRun: Promise<unknown> | undefined;
+
+  constructor(
+    private readonly root: Sql,
+    private readonly setup: string,
+    private readonly args: UnsafeArgs,
+  ) {}
+
+  values(): Promise<unknown> {
+    this.valuesRun ??= this.run(true);
+    return this.valuesRun;
+  }
+
+  then<TResult1 = unknown, TResult2 = never>(
+    onfulfilled?: ((value: unknown) => TResult1 | PromiseLike<TResult1>) | null,
+    onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null,
+  ): Promise<TResult1 | TResult2> {
+    this.rowsRun ??= this.run(false);
+    return this.rowsRun.then(onfulfilled, onrejected);
+  }
+
+  private async run(asValues: boolean): Promise<unknown> {
+    const reserved = await this.root.reserve();
+    try {
+      const begin = reserved.unsafe(`BEGIN; ${this.setup}`);
+      const statement = reserved.unsafe(...this.args);
+      const target = asValues ? statement.values() : statement;
+      const commit = reserved.unsafe('COMMIT');
+      // Queue all three on the reserved connection in order so they go out
+      // pipelined; postgres-js runs them strictly in submission order.
+      void begin.execute();
+      void target.execute();
+      void commit.execute();
+      // allSettled, not all: the connection must not go back to the pool
+      // while the trailing COMMIT is still in flight.
+      const [began, result, committed] = await Promise.allSettled([begin, target, commit]);
+      if (began.status === 'rejected') throw began.reason;
+      if (result.status === 'rejected') throw result.reason;
+      if (committed.status === 'rejected') throw committed.reason;
+      return result.value;
+    } finally {
+      reserved.release();
+    }
+  }
+}
+
+/**
+ * Wrap the root postgres-js client so Drizzle's two entry points honour the
+ * active RLS scope (see `rls.ts`):
+ *
+ *   - `unsafe(query, params)`: every non-transactional statement. Outside a
+ *     scope it is the plain pooled query; inside one it becomes a
+ *     `ScopedStatement`.
+ *   - `begin(fn)`: `db.transaction(...)`. Inside a scope the transaction
+ *     opens with the scope's `SET LOCAL`s before `fn` runs; savepoints and
+ *     every statement on the tx client then inherit them. `SET LOCAL` takes
+ *     no snapshot, so a following `SET TRANSACTION ISOLATION LEVEL` from
+ *     Drizzle's transaction config is still legal.
+ *
+ * Tagged-template calls on the wrapped client have no scope-aware form and
+ * are refused inside a scope rather than silently running unscoped.
+ */
+function scopeAwareClient(root: Sql): Sql {
+  function scopedUnsafe(...args: UnsafeArgs): unknown {
+    const scope = currentRlsScope();
+    if (scope === undefined) return root.unsafe(...args);
+    return new ScopedStatement(root, rlsScopeStatements(scope), args);
+  }
+
+  function scopedBegin(...args: readonly unknown[]): unknown {
+    const [first, second] = args;
+    const options = typeof first === 'string' ? first : '';
+    const callback = typeof first === 'function' ? first : second;
+    if (typeof callback !== 'function') {
+      throw new RlsScopeError('begin() requires a transaction callback');
+    }
+    const scope = currentRlsScope();
+    if (scope === undefined) {
+      return root.begin(options, (tx: TransactionSql): unknown =>
+        Reflect.apply(callback, undefined, [tx]),
+      );
+    }
+    const setup = rlsScopeStatements(scope);
+    return root.begin(options, async (tx: TransactionSql) => {
+      await tx.unsafe(setup);
+      const result: unknown = await Reflect.apply(callback, undefined, [tx]);
+      return result;
+    });
+  }
+
+  return new Proxy(root, {
+    get(target, prop, receiver): unknown {
+      if (prop === 'unsafe') return scopedUnsafe;
+      if (prop === 'begin') return scopedBegin;
+      return Reflect.get(target, prop, receiver);
+    },
+    apply(target, thisArg, args: unknown[]): unknown {
+      if (currentRlsScope() !== undefined) {
+        throw new RlsScopeError(
+          'tagged-template queries on the Drizzle client are not RLS-scope aware',
+        );
+      }
+      return Reflect.apply(target, thisArg, args);
+    },
   });
 }

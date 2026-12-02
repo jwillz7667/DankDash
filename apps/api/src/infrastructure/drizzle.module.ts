@@ -16,9 +16,16 @@
  * The factory re-validates env via `loadEnv()` rather than narrowing
  * `ConfigService` results manually — loadEnv is fast, idempotent, and is
  * the single source of truth for the typed Env shape.
+ *
+ * Row-level security (migration 0035, audit M-2):
+ *   - The pool's sessions default to `app.rls_context=system`. Guards and
+ *     non-request work (listeners started outside a request, timers) run
+ *     there, protected by the app-layer checks as before.
+ *   - Boot refuses an RLS-bypassing database role (SUPERUSER / BYPASSRLS)
+ *     in production and staging, and warns elsewhere.
  */
 import { loadEnv } from '@dankdash/config';
-import { createPoolFromEnv, type Database, type Pool } from '@dankdash/db';
+import { createPoolFromEnv, verifyDatabaseRole, type Database, type Pool } from '@dankdash/db';
 import {
   Global,
   Inject,
@@ -35,9 +42,20 @@ export const DRIZZLE_DB = Symbol.for('DRIZZLE_DB');
 const poolProvider: FactoryProvider<Pool> = {
   provide: DRIZZLE_POOL,
   inject: [],
-  useFactory: (): Pool => {
+  useFactory: async (): Promise<Pool> => {
     const env = loadEnv();
-    return createPoolFromEnv(env, resolveLogger(env));
+    const logger = resolveLogger(env);
+    const pool = createPoolFromEnv(env, logger, { rlsContext: 'system' });
+    try {
+      await verifyDatabaseRole(pool, {
+        production: env.NODE_ENV === 'production' || env.NODE_ENV === 'staging',
+        logger,
+      });
+    } catch (err) {
+      await pool.close();
+      throw err;
+    }
+    return pool;
   },
 };
 

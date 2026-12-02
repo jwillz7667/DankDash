@@ -22,6 +22,7 @@ import { fileURLToPath } from 'node:url';
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from '@testcontainers/postgresql';
 import { pino, type Logger } from 'pino';
 import { createPool, type Pool } from '../client.js';
+import { appRoleProvisioningStatements } from '../db-role.js';
 import { runMigrations } from '../migrate.js';
 
 const DEFAULT_IMAGE = 'postgis/postgis:16-3.4';
@@ -71,8 +72,21 @@ export interface TestDatabase {
    * paying the container-boot cost again.
    */
   readonly truncateAll: () => Promise<void>;
+  /**
+   * Create a LOGIN role with exactly the production `dankdash_app`
+   * privileges (NOSUPERUSER NOBYPASSRLS, DML only, not the table owner) and
+   * return a connection string for it. Queries over that connection are
+   * subject to every row-level-security policy, unlike the superuser `pool`
+   * above. The role is dropped by `stop()`.
+   */
+  readonly createAppRole: () => Promise<AppRoleConnection>;
   /** Tear down: close the pool, then stop and remove the container. */
   readonly stop: () => Promise<void>;
+}
+
+export interface AppRoleConnection {
+  readonly roleName: string;
+  readonly connectionString: string;
 }
 
 function silentLogger(): Logger {
@@ -216,11 +230,41 @@ export async function setupTestDb(opts: SetupTestDbOptions = {}): Promise<TestDa
     await pool.sql.unsafe(`TRUNCATE TABLE ${idents} RESTART IDENTITY CASCADE;`);
   }
 
+  const appRoles: string[] = [];
+
+  async function createAppRole(): Promise<AppRoleConnection> {
+    // Roles are cluster-wide and the external-server mode shares one server
+    // between concurrent runs, so the name is unique per call.
+    const roleName = `dankdash_app_${randomBytes(6).toString('hex')}`;
+    const password = randomBytes(18).toString('hex');
+    for (const statement of appRoleProvisioningStatements(roleName, password)) {
+      await pool.sql.unsafe(statement);
+    }
+    appRoles.push(roleName);
+    const url = new URL(connectionString);
+    url.username = roleName;
+    url.password = password;
+    return { roleName, connectionString: url.toString() };
+  }
+
+  async function dropAppRoles(): Promise<void> {
+    for (const roleName of appRoles.splice(0)) {
+      // DROP OWNED revokes the role's grants in this database; with no
+      // remaining dependencies the cluster-wide DROP ROLE then succeeds.
+      await pool.sql.unsafe(`DROP OWNED BY "${roleName}"`);
+      await pool.sql.unsafe(`DROP ROLE IF EXISTS "${roleName}"`);
+    }
+  }
+
   async function stop(): Promise<void> {
     try {
-      await pool.close();
+      await dropAppRoles();
     } finally {
-      await server.dispose();
+      try {
+        await pool.close();
+      } finally {
+        await server.dispose();
+      }
     }
   }
 
@@ -231,6 +275,7 @@ export async function setupTestDb(opts: SetupTestDbOptions = {}): Promise<TestDa
     connectionString,
     applyMigrations,
     truncateAll,
+    createAppRole,
     stop,
   };
 }
