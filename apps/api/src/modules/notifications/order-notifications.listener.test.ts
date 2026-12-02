@@ -43,6 +43,7 @@ const DRIVER_ID = '01935f3d-0000-7000-8000-000000000020';
 const DRIVER_USER_ID = '01935f3d-0000-7000-8000-000000000021';
 
 const CREATED_AT = new Date('2026-05-01T00:00:00.000Z');
+const EVENT_ID = '01935f3d-0000-7000-8000-00000000e0aa';
 
 class FakeDispatcher {
   calls: Array<DispatchInput<NotificationTemplateKey>> = [];
@@ -267,8 +268,10 @@ function buildEvent(
   toStatus: OrderState,
   event: OrderEventType = 'VENDOR_ACCEPT',
   reason?: string,
+  eventId: string = EVENT_ID,
 ): OrderTransitionedEvent {
   return new OrderTransitionedEvent({
+    eventId,
     orderId: ORDER_ID,
     fromStatus: 'placed',
     toStatus,
@@ -296,7 +299,7 @@ describe('OrderNotificationsListener', () => {
         templateKey: 'order.accepted',
         payload: { orderId: ORDER_ID, dispensaryName: 'Green Roots' },
         appVariant: 'consumer',
-        idempotencyKey: `${ORDER_ID}:accepted`,
+        idempotencyKey: `${ORDER_ID}:accepted:${EVENT_ID}`,
       },
     ]);
   });
@@ -337,8 +340,29 @@ describe('OrderNotificationsListener', () => {
         templateKey: 'order.driver_assigned',
         payload: { orderId: ORDER_ID, driverFirstName: 'Alex' },
         appVariant: 'consumer',
-        idempotencyKey: `${ORDER_ID}:driver_assigned`,
+        idempotencyKey: `${ORDER_ID}:driver_assigned:${EVENT_ID}`,
       },
+    ]);
+  });
+
+  it('keys idempotency on the transition eventId: a redelivery reuses it, a reassignment does not', async () => {
+    h.orders.rowsById.set(ORDER_ID, buildOrder({ driverId: DRIVER_ID }));
+    h.drivers.rowsById.set(DRIVER_ID, buildDriver());
+    h.users.rowsById.set(DRIVER_USER_ID, buildUser(DRIVER_USER_ID, 'Alex'));
+    const reassignedEventId = '01935f3d-0000-7000-8000-00000000e0bb';
+
+    // Inline emit + outbox redelivery of the same transition.
+    await h.listener.onOrderTransitioned(buildEvent('driver_assigned', 'DRIVER_ASSIGNED'));
+    await h.listener.onOrderTransitioned(buildEvent('driver_assigned', 'DRIVER_ASSIGNED'));
+    // The first driver canceled; a second DRIVER_ASSIGNED is a new transition.
+    await h.listener.onOrderTransitioned(
+      buildEvent('driver_assigned', 'DRIVER_ASSIGNED', undefined, reassignedEventId),
+    );
+
+    expect(h.dispatcher.calls.map((c) => c.idempotencyKey)).toEqual([
+      `${ORDER_ID}:driver_assigned:${EVENT_ID}`,
+      `${ORDER_ID}:driver_assigned:${EVENT_ID}`,
+      `${ORDER_ID}:driver_assigned:${reassignedEventId}`,
     ]);
   });
 
@@ -361,7 +385,7 @@ describe('OrderNotificationsListener', () => {
         templateKey: 'order.picked_up',
         payload: { orderId: ORDER_ID, driverFirstName: 'Alex' },
         appVariant: 'consumer',
-        idempotencyKey: `${ORDER_ID}:picked_up`,
+        idempotencyKey: `${ORDER_ID}:picked_up:${EVENT_ID}`,
       },
     ]);
   });
@@ -442,7 +466,7 @@ describe('OrderNotificationsListener', () => {
         templateKey: 'order.canceled',
         payload: { orderId: ORDER_ID, reason: 'Store ran out of stock.' },
         appVariant: 'consumer',
-        idempotencyKey: `${ORDER_ID}:canceled`,
+        idempotencyKey: `${ORDER_ID}:canceled:${EVENT_ID}`,
       },
     ]);
   });
@@ -471,7 +495,7 @@ describe('OrderNotificationsListener', () => {
           reason: 'Out of the requested strain.',
         },
         appVariant: 'consumer',
-        idempotencyKey: `${ORDER_ID}:rejected`,
+        idempotencyKey: `${ORDER_ID}:rejected:${EVENT_ID}`,
       },
     ]);
   });

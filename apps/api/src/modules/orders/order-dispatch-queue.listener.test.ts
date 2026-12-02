@@ -22,6 +22,7 @@ const OCCURRED_AT = new Date('2026-05-19T16:59:30.000Z');
 
 function buildEvent(overrides: Partial<OrderTransitionedEvent> = {}): OrderTransitionedEvent {
   return new OrderTransitionedEvent({
+    eventId: '01935f3d-0000-7000-8000-00000000e001',
     orderId: ORDER_ID,
     fromStatus: 'prepping',
     toStatus: 'ready_for_pickup',

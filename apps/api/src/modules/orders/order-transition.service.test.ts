@@ -19,6 +19,8 @@
  * transition calls serialise (the loser sees the new status and bails).
  */
 import {
+  type AppliedTransition,
+  type ApplyTransitionOptions,
   type Database,
   type LockedOrderSnapshot,
   type NewOrder,
@@ -141,10 +143,26 @@ class OrderLockTable {
 
 class FakeOrdersRepo implements Pick<
   OrdersRepository,
-  'findById' | 'applyTransition' | 'update' | 'recordRating' | 'listStatusHistory'
+  | 'findById'
+  | 'applyTransition'
+  | 'applyTransitionDetailed'
+  | 'markTransitionDispatched'
+  | 'update'
+  | 'recordRating'
+  | 'listStatusHistory'
 > {
   public readonly rows = new Map<string, Order>();
-  public readonly decisions: (TransitionDecision & { readonly orderId: string })[] = [];
+  public readonly decisions: (TransitionDecision & {
+    readonly orderId: string;
+    readonly fromStatus: Order['status'];
+  })[] = [];
+  /** Options each `applyTransitionDetailed` call received. */
+  public readonly applyOptions: ApplyTransitionOptions[] = [];
+  /** Event ids handed out, in order; the outbox rows of this fake. */
+  public readonly outbox = new Map<string, { dispatched: boolean }>();
+  /** When set, `markTransitionDispatched` rejects (DB blip after commit). */
+  public markDispatchedFails = false;
+  private eventSeq = 0;
   /** Optional override: set to throw from the underlying write step to
    *  test commit-failure semantics (no OrderTransitionedEvent must fire). */
   public writeImpl?: (
@@ -168,6 +186,39 @@ class FakeOrdersRepo implements Pick<
    * call sees the post-write status (mirroring SELECT … FOR UPDATE).
    */
   async applyTransition(orderId: string, resolve: TransitionResolver): Promise<Order> {
+    return (await this.applyTransitionDetailed(orderId, resolve)).order;
+  }
+
+  async applyTransitionDetailed(
+    orderId: string,
+    resolve: TransitionResolver,
+    options: ApplyTransitionOptions = {},
+  ): Promise<AppliedTransition> {
+    this.applyOptions.push(options);
+    const order = await this.lockedWrite(orderId, resolve);
+    this.eventSeq += 1;
+    const eventId = `01935f3d-0000-7000-8000-${this.eventSeq.toString().padStart(12, '0')}`;
+    this.outbox.set(eventId, { dispatched: false });
+    const last = this.decisions[this.decisions.length - 1];
+    return {
+      order,
+      eventId,
+      fromStatus: last?.fromStatus ?? order.status,
+      toStatus: order.status,
+      occurredAt: new Date(),
+      inventoryRestored: false,
+    };
+  }
+
+  markTransitionDispatched(eventId: string): Promise<boolean> {
+    if (this.markDispatchedFails) return Promise.reject(new TypeError('connection reset'));
+    const row = this.outbox.get(eventId);
+    if (row === undefined || row.dispatched) return Promise.resolve(false);
+    row.dispatched = true;
+    return Promise.resolve(true);
+  }
+
+  private async lockedWrite(orderId: string, resolve: TransitionResolver): Promise<Order> {
     const release = await this.locks.acquire(orderId);
     try {
       const row = this.rows.get(orderId);
@@ -182,7 +233,7 @@ class FakeOrdersRepo implements Pick<
       };
 
       const decision = resolve(snapshot);
-      this.decisions.push({ ...decision, orderId });
+      this.decisions.push({ ...decision, orderId, fromStatus: row.status });
 
       if (this.writeImpl !== undefined) {
         return await this.writeImpl(decision, snapshot);
@@ -701,5 +752,72 @@ describe('OrderTransitionService.transition', () => {
       expect(r2.toStatus).toBe('accepted');
       expect(emitted).toHaveLength(2);
     });
+  });
+});
+
+describe('OrderTransitionService outbox integration (audit M-14)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(PINNED_NOW);
+  });
+
+  const vendor: OrderTransitionActor = {
+    userId: USER_ID,
+    role: 'vendor',
+    dispensaryId: DISPENSARY_ID,
+  };
+
+  it('carries the order_events id as eventId and the actor dispensary onto the outbox decision', async () => {
+    const { service, repo, emitted } = makeService([makeOrder({ status: 'placed' })]);
+
+    await service.transition({ orderId: ORDER_ID, event: 'VENDOR_ACCEPT', actor: vendor });
+
+    const [eventId] = [...repo.outbox.keys()];
+    expect(eventId).toBeDefined();
+    expect(emitted[0]!.payload.eventId).toBe(eventId);
+    expect(repo.decisions[0]!.actorDispensaryId).toBe(DISPENSARY_ID);
+    // The service promises to emit inline, so the drain holds the row back.
+    expect(repo.applyOptions).toEqual([{ callerEmits: true }]);
+  });
+
+  it('stamps the outbox row dispatched after the inline emit', async () => {
+    const { service, repo } = makeService([makeOrder({ status: 'placed' })]);
+
+    await service.transition({ orderId: ORDER_ID, event: 'VENDOR_ACCEPT', actor: vendor });
+    await vi.runAllTimersAsync();
+
+    expect([...repo.outbox.values()]).toEqual([{ dispatched: true }]);
+  });
+
+  it('a failed dispatched-stamp is logged, never surfaced to the caller', async () => {
+    const { service, repo } = makeService([makeOrder({ status: 'placed' })]);
+    repo.markDispatchedFails = true;
+
+    const result = await service.transition({
+      orderId: ORDER_ID,
+      event: 'VENDOR_ACCEPT',
+      actor: vendor,
+    });
+    await vi.runAllTimersAsync();
+
+    expect(result.toStatus).toBe('accepted');
+    expect([...repo.outbox.values()]).toEqual([{ dispatched: false }]);
+  });
+
+  it('transitionWithinTx defers both the emit and the stamp to emitDeferred', async () => {
+    const { service, repo, emitted } = makeService([makeOrder({ status: 'placed' })]);
+
+    const { deferredEvent } = await service.transitionWithinTx(
+      { orderId: ORDER_ID, event: 'VENDOR_ACCEPT', actor: vendor },
+      makeStubDb(),
+    );
+    await vi.runAllTimersAsync();
+    expect(emitted).toHaveLength(0);
+    expect([...repo.outbox.values()]).toEqual([{ dispatched: false }]);
+
+    service.emitDeferred(deferredEvent);
+    await vi.runAllTimersAsync();
+    expect(emitted).toHaveLength(1);
+    expect([...repo.outbox.values()]).toEqual([{ dispatched: true }]);
   });
 });

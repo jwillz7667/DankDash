@@ -24,11 +24,12 @@
  * realtime push is a UX degradation (the customer's iOS app polls
  * `/v1/orders/:id` on focus as a backstop), not a correctness loss.
  *
- * Idempotency: the envelope's `id` is a new uuidv7 per emit. A duplicate
- * `OrderTransitionedEvent` (in theory none, since the transition tx
- * commits exactly once) would surface as two distinct stream entries
- * with different ids — clients dedupe on `envelopeId` per the
- * realtime-events contract.
+ * Idempotency: the envelope's `id` is the transition's `eventId` (the
+ * `order_events` row id). The same transition can be delivered twice —
+ * inline post-commit emit, then the outbox drain if the dispatched-stamp
+ * was lost — and both deliveries publish the same envelope id, so clients
+ * that dedupe on `envelopeId` (per the realtime-events contract) render it
+ * once.
  */
 import { type OrdersRepository } from '@dankdash/db';
 import { type OrderState } from '@dankdash/orders';
@@ -36,7 +37,6 @@ import { publishRealtimeEvent } from '@dankdash/realtime-events';
 import { Injectable, Logger } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
 import { Redis } from 'ioredis';
-import { uuidv7 } from 'uuidv7';
 import {
   ORDER_TRANSITIONED_EVENT,
   OrderTransitionedEvent,
@@ -45,8 +45,6 @@ import {
 export interface OrderRealtimeListenerDeps {
   readonly redis: Redis;
   readonly orders: OrdersRepository;
-  /** Override for tests; defaults to `uuidv7`. */
-  readonly idGen?: () => string;
   /** Override for tests; defaults to wall-clock. */
   readonly now?: () => Date;
 }
@@ -54,11 +52,9 @@ export interface OrderRealtimeListenerDeps {
 @Injectable()
 export class OrderRealtimeListener {
   private readonly logger = new Logger(OrderRealtimeListener.name);
-  private readonly idGen: () => string;
   private readonly now: () => Date;
 
   constructor(private readonly deps: OrderRealtimeListenerDeps) {
-    this.idGen = deps.idGen ?? ((): string => uuidv7());
     this.now = deps.now ?? ((): Date => new Date());
   }
 
@@ -89,7 +85,7 @@ export class OrderRealtimeListener {
     }
 
     const streamId = await publishRealtimeEvent(this.deps.redis, {
-      id: this.idGen(),
+      id: event.eventId,
       emittedAt: this.now().toISOString(),
       source: 'api',
       event: {

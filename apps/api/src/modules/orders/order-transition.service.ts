@@ -15,9 +15,19 @@
  *   4. Persists the new status, the per-state timestamp, the immutable
  *      `order_events` row and the typed `order_status_history` row —
  *      all in the same tx.
- *   5. Emits a typed `OrderTransitionedEvent` *after the tx commits*
+ *   5. Writes the `order_transition_outbox` row in the same tx (the repo
+ *      does this for every transition, worker-originated ones included).
+ *   6. Emits a typed `OrderTransitionedEvent` *after the tx commits*
  *      (so subscribers — realtime push, notifications, dispatch — never
- *      see a state that the DB has not yet committed).
+ *      see a state that the DB has not yet committed), then stamps the
+ *      outbox row dispatched. If the process dies between commit and
+ *      emit, `OrderTransitionOutboxDrainer` emits it from the outbox.
+ *      The event carries `eventId` (the `order_events` row id) so
+ *      listeners can be idempotent per (orderId, toStatus, eventId).
+ *
+ * The authorization matrix (`AUTH_BY_EVENT`) and the in-lock resolution
+ * live in `@dankdash/orders` (`resolveOrderTransition`) so the worker
+ * transition helper applies exactly the same rules.
  *
  * Concurrency: two simultaneous Accept requests on the same order
  * serialise on the row lock. The loser observes the new status, fails
@@ -30,11 +40,12 @@ import {
   type OrderStatusTransitionInput,
 } from '@dankdash/db';
 import {
-  isTerminalOrderState,
-  nextOrderState,
   OrderError,
+  resolveOrderTransition,
+  type ActorRole,
   type OrderEventType,
   type OrderState,
+  type OrderTransitionActor,
 } from '@dankdash/orders';
 import { NotFoundError } from '@dankdash/types';
 import { Inject, Injectable, Logger } from '@nestjs/common';
@@ -42,13 +53,7 @@ import { EventEmitter2 } from '@nestjs/event-emitter';
 import { DRIZZLE_DB } from '../../infrastructure/drizzle.module.js';
 import { ORDER_TRANSITIONED_EVENT, OrderTransitionedEvent } from './order-transition.events.js';
 
-export type ActorRole = 'customer' | 'vendor' | 'driver' | 'system' | 'admin';
-
-export interface OrderTransitionActor {
-  readonly userId?: string;
-  readonly role: ActorRole;
-  readonly dispensaryId?: string;
-}
+export type { ActorRole, OrderTransitionActor };
 
 export interface TransitionRequest {
   readonly orderId: string;
@@ -77,86 +82,6 @@ export interface TransitionRequest {
    */
   readonly stampTimestamp?: boolean;
 }
-
-/**
- * Per-event authorization predicate. Returns true if the actor is allowed
- * to fire the event; false otherwise. The order row from the locked SELECT
- * is passed in so the predicate can check ownership (dispensaryId,
- * driverId, userId). Kept as a pure table so adding a new event in
- * `@dankdash/orders/events.ts` forces a matching authorization rule here
- * (exhaustiveness is enforced by the `Record<OrderEventType, …>` type).
- */
-type AuthFn = (
-  actor: OrderTransitionActor,
-  order: {
-    readonly userId: string;
-    readonly dispensaryId: string;
-    readonly driverId: string | null;
-  },
-) => boolean;
-
-const allowSystemOrAdmin: AuthFn = (a) => a.role === 'system' || a.role === 'admin';
-
-const vendorOwnsOrder: AuthFn = (a, o) =>
-  (a.role === 'vendor' && a.dispensaryId === o.dispensaryId) || a.role === 'admin';
-
-const customerOwnsOrder: AuthFn = (a, o) =>
-  (a.role === 'customer' && a.userId === o.userId) || a.role === 'admin';
-
-const assignedDriver: AuthFn = (a, o) =>
-  (a.role === 'driver' && o.driverId !== null && a.userId === o.driverId) || a.role === 'admin';
-
-const customerOrAdmin: AuthFn = (a, o) =>
-  (a.role === 'customer' && a.userId === o.userId) || a.role === 'admin';
-
-// Handoff is the one transition both sides of the counter can attest to:
-// the assigned driver from the app, or the dispensary staff from the
-// portal's "Confirm handoff" — whichever lands first wins the row lock.
-const assignedDriverOrVendor: AuthFn = (a, o) => assignedDriver(a, o) || vendorOwnsOrder(a, o);
-
-/**
- * Authorization matrix — exhaustive by `OrderEventType`. The exhaustiveness
- * is verified at compile time: adding an event in the orders package
- * without an entry here breaks `tsc`.
- */
-const AUTH_BY_EVENT: Readonly<Record<OrderEventType, AuthFn>> = {
-  PAYMENT_FAILED: allowSystemOrAdmin,
-  CUSTOMER_CANCEL: customerOwnsOrder,
-  VENDOR_ACCEPT: vendorOwnsOrder,
-  VENDOR_REJECT: vendorOwnsOrder,
-  VENDOR_PREPPING: vendorOwnsOrder,
-  VENDOR_READY: vendorOwnsOrder,
-  STORE_CANCEL: vendorOwnsOrder,
-  DISPATCH_QUEUE: allowSystemOrAdmin,
-  DISPATCH_FAILED: allowSystemOrAdmin,
-  DRIVER_ASSIGNED: allowSystemOrAdmin,
-  DRIVER_EN_ROUTE_PICKUP: assignedDriver,
-  DRIVER_CANCELED: assignedDriver,
-  DRIVER_PICKED_UP: assignedDriverOrVendor,
-  DRIVER_EN_ROUTE_DROPOFF: assignedDriver,
-  DRIVER_ARRIVED: assignedDriver,
-  DRIVER_ID_SCAN_STARTED: assignedDriver,
-  ID_SCAN_PASSED: allowSystemOrAdmin,
-  ID_SCAN_FAILED: allowSystemOrAdmin,
-  DRIVER_DELIVERED: assignedDriver,
-  DRIVER_ID_SCAN_RETRY: assignedDriver,
-  DRIVER_RETURNED: assignedDriver,
-  DISPUTE_OPENED: customerOrAdmin,
-  // The customer opens a dispute; the dispensary (or an admin, for support
-  // tooling) resolves it — same authz surface as the other vendor actions.
-  DISPUTE_RESOLVED: vendorOwnsOrder,
-};
-
-/**
- * The two terminal states that still carry a documented exit edge:
- * `delivered` → `disputed` (DISPUTE_OPENED) and `disputed` → `delivered`
- * (DISPUTE_RESOLVED). Every other terminal state rejects all events. Kept as
- * a set so the guard below reads as intent rather than a chain of `!==`.
- */
-const TERMINAL_STATES_WITH_EXIT: ReadonlySet<OrderState> = new Set<OrderState>([
-  'delivered',
-  'disputed',
-]);
 
 export interface ScopedOrderRepos {
   readonly orders: OrdersRepository;
@@ -225,7 +150,6 @@ export class OrderTransitionService {
     req: TransitionRequest,
     tx: Database,
   ): Promise<DeferredTransitionResult> {
-    const authFn = AUTH_BY_EVENT[req.event];
     // The repo opens a (savepoint-or-tx) on the tx handle we pass in,
     // acquires SELECT … FOR UPDATE on the order row, and hands us the
     // locked snapshot. We resolve the transition (authz → terminal check
@@ -246,47 +170,27 @@ export class OrderTransitionService {
     // explicit `OrderError` instead of a non-null assertion.
     const fromStatusHolder: { value?: OrderState } = {};
     const repos = this.reposFactory(tx);
-    let updated;
+    let applied;
     try {
-      updated = await repos.orders.applyTransition(req.orderId, (locked) => {
-        if (
-          !authFn(req.actor, {
-            userId: locked.userId,
-            dispensaryId: locked.dispensaryId,
-            driverId: locked.driverId,
-          })
-        ) {
-          throw OrderError.actorForbidden(
-            `actor (role=${req.actor.role}) is not permitted to send ${req.event} on this order`,
-            { orderId: req.orderId, event: req.event, actorRole: req.actor.role },
-          );
-        }
-
-        const fromStatus = locked.status;
-        // Defence-in-depth: a terminal state must never accept any event,
-        // except the two documented exit edges (`delivered` → `disputed`
-        // and `disputed` → `delivered`) declared in the machine itself. The
-        // state-machine `nextOrderState` already enforces this, but checking
-        // it up here keeps the error code explicit (`ORDER_TERMINAL_STATE`)
-        // without depending on the machine to classify it.
-        if (isTerminalOrderState(fromStatus) && !TERMINAL_STATES_WITH_EXIT.has(fromStatus)) {
-          throw OrderError.terminalState(fromStatus, req.event);
-        }
-
-        const toStatus = nextOrderState(fromStatus, req.event);
-        fromStatusHolder.value = fromStatus;
-
-        return {
-          toStatus,
-          eventType: req.event,
-          actorUserId: req.actor.userId,
-          actorRole: req.actor.role,
-          payload: req.payload,
-          reason: req.reason,
-          patch: req.patch,
-          stampTimestamp: req.stampTimestamp,
-        };
-      });
+      applied = await repos.orders.applyTransitionDetailed(
+        req.orderId,
+        (locked) => {
+          const toStatus = resolveOrderTransition(locked, req.event, req.actor, req.orderId);
+          fromStatusHolder.value = locked.status;
+          return {
+            toStatus,
+            eventType: req.event,
+            actorUserId: req.actor.userId,
+            actorRole: req.actor.role,
+            actorDispensaryId: req.actor.dispensaryId,
+            payload: req.payload,
+            reason: req.reason,
+            patch: req.patch,
+            stampTimestamp: req.stampTimestamp,
+          };
+        },
+        { callerEmits: true },
+      );
     } catch (err) {
       // Translate the repo's generic NotFoundError into the order-domain
       // ORDER_NOT_FOUND code so the iOS client can render the right
@@ -310,17 +214,18 @@ export class OrderTransitionService {
       );
     }
     const result: TransitionResult = {
-      orderId: updated.id,
+      orderId: applied.order.id,
       fromStatus: resolvedFromStatus,
-      toStatus: updated.status,
+      toStatus: applied.order.status,
     };
     const deferredEvent = new OrderTransitionedEvent({
+      eventId: applied.eventId,
       orderId: result.orderId,
       fromStatus: result.fromStatus,
       toStatus: result.toStatus,
       event: req.event,
       actor: req.actor,
-      occurredAt: new Date(),
+      occurredAt: applied.occurredAt,
       ...(req.reason !== undefined ? { reason: req.reason } : {}),
     });
     return { result, deferredEvent };
@@ -341,6 +246,22 @@ export class OrderTransitionService {
       this.logger.error(
         { orderId: deferredEvent.orderId, event: deferredEvent.event, err },
         'OrderTransitionedEvent subscriber threw — transition is durable, downstream side-effects may be missed',
+      );
+    }
+    // Stamp the outbox row so the drain does not re-emit it. Best-effort:
+    // if the stamp fails the drain re-emits after the grace period and the
+    // listeners dedupe on `eventId`.
+    void this.markDispatched(deferredEvent);
+  }
+
+  private async markDispatched(deferredEvent: OrderTransitionedEvent): Promise<void> {
+    try {
+      await this.reposFactory(this.db).orders.markTransitionDispatched(deferredEvent.eventId);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.logger.warn(
+        { orderId: deferredEvent.orderId, eventId: deferredEvent.eventId, err: message },
+        'order transition outbox: failed to mark dispatched — drain will re-emit (listeners are idempotent)',
       );
     }
   }

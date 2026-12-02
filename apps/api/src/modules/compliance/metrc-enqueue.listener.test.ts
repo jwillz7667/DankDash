@@ -84,6 +84,7 @@ function makeTransitionedEvent(
   overrides: Partial<OrderTransitionedEvent> = {},
 ): OrderTransitionedEvent {
   return new OrderTransitionedEvent({
+    eventId: '01935f3d-0000-7000-8000-00000000e001',
     orderId: ORDER_ID,
     fromStatus: 'arrived_at_dropoff',
     toStatus: 'delivered',
