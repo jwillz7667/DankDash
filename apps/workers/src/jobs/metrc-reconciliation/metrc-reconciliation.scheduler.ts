@@ -1,24 +1,17 @@
 /**
  * Cron wrapper around `runMetrcReconciliationJob`.
  *
- * Schedule: `0 4 * * *` in America/Chicago — 04:00 Central, every day.
- * One hour after the existing webhook-events cleanup (also 04:00) so
- * ops can read the night's worker log as a clear sequence: payouts at
- * 03:00 → webhook cleanup + reconciliation at 04:00. Both nightly
- * jobs are bounded and short — they don't materially contend.
+ * Schedule: 04:00 America/Chicago daily. 04:00 is outside the 02:00–03:00
+ * hour that daylight-saving transitions skip or repeat, so the run fires
+ * exactly once every day.
  *
- * `runOnInit` is intentionally omitted so a worker restart at noon
- * does not retroactively fire the morning reconciliation. The next
- * tick is at most 24 hours away; missing one run only widens any
- * discrepancy window by a day, never causes data loss.
- *
- * Errors at the orchestration layer (the dispensaries.listActive
- * query itself, the listReportedSince scan) are logged and swallowed;
- * crashing the worker would just defer the outage and take the other
- * crons down with it. Per-dispensary errors are already handled
- * inside the job — they never propagate here.
+ * The tick runs through the shared `TickTracker` so a slow run (many
+ * dispensaries, a slow Metrc) is never overlapped by the next one and is
+ * awaited by graceful shutdown. Orchestration errors are logged and
+ * swallowed; per-dispensary errors are isolated inside the job.
  */
 import { type ScheduledTask, schedule } from 'node-cron';
+import { type TickTracker, guardedTick, workerTicks } from '../../lib/tick-guard.js';
 import {
   runMetrcReconciliationJob,
   type MetrcReconciliationJobDeps,
@@ -26,18 +19,28 @@ import {
 
 export const METRC_RECONCILIATION_CRON_EXPRESSION = '0 4 * * *';
 export const METRC_RECONCILIATION_CRON_TIMEZONE = 'America/Chicago';
+export const METRC_RECONCILIATION_TICK_NAME = 'metrc-reconciliation';
 
-export function scheduleMetrcReconciliationJob(deps: MetrcReconciliationJobDeps): ScheduledTask {
+export function scheduleMetrcReconciliationJob(
+  deps: MetrcReconciliationJobDeps,
+  tracker: TickTracker = workerTicks,
+): ScheduledTask {
   return schedule(
     METRC_RECONCILIATION_CRON_EXPRESSION,
     () => {
-      void runMetrcReconciliationJob({ now: new Date(), deps }).catch((err: unknown) => {
-        const message = err instanceof Error ? err.message : 'unknown error';
-        deps.logger.error(
-          { err: message, event: 'metrc.reconcile.scheduler_failed' },
-          'metrc reconciliation orchestration failed',
-        );
-      });
+      void guardedTick(
+        tracker,
+        METRC_RECONCILIATION_TICK_NAME,
+        deps.logger,
+        () => runMetrcReconciliationJob({ now: new Date(), deps }),
+        (err: unknown) => {
+          const message = err instanceof Error ? err.message : 'unknown error';
+          deps.logger.error(
+            { err: message, event: 'metrc.reconcile.scheduler_failed' },
+            'metrc reconciliation orchestration failed',
+          );
+        },
+      );
     },
     { timezone: METRC_RECONCILIATION_CRON_TIMEZONE },
   );

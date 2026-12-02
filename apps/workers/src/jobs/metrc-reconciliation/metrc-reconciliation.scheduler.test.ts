@@ -55,6 +55,7 @@ describe('scheduleMetrcReconciliationJob', () => {
     const deps = {
       metricTransactions: {} as never,
       orders: {} as never,
+      orderItems: {} as never,
       dispensaries: {} as never,
       metrc: {} as never,
       encryption: {} as never,
@@ -76,13 +77,14 @@ describe('scheduleMetrcReconciliationJob', () => {
     const listErr = new Error('postgres pool drained');
     const logger = makeLogger();
     const deps = {
-      // The very first DB call the job makes is
-      // `metricTransactions.listReportedSince`; rejecting that path
+      // The very first DB call the job makes is the backfill anti-join
+      // (`metricTransactions.listCompletedSalesWithoutRow`); rejecting it
       // exercises the `.catch` arm without needing a full DI graph.
       metricTransactions: {
-        listReportedSince: () => Promise.reject(listErr),
+        listCompletedSalesWithoutRow: () => Promise.reject(listErr),
       } as never,
       orders: {} as never,
+      orderItems: {} as never,
       dispensaries: {} as never,
       metrc: {} as never,
       encryption: {} as never,

@@ -25,6 +25,7 @@ alerts/
   db-saturation.yaml               # Pool waiters > 0 (5m) crit
   realtime-disconnect.yaml         # Disconnect rate > 5% (10m) crit
   compliance-failure-spike.yaml    # cart_validation_failed_total 5x baseline crit
+  metrc-reporting.yaml             # Metrc failure rate > 5%/1h, terminal failures, stalled job
 ```
 
 ## Prerequisites

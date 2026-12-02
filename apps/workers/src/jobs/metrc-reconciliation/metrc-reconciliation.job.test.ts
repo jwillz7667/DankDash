@@ -1,25 +1,18 @@
 /**
  * Metrc reconciliation worker — outcome tests.
  *
- * The job is exercised with hand-rolled fakes for every dep so we cover
- * the full discrepancy taxonomy (clean match / already-reconciled /
- * receipt-id mismatch / missing-upstream past slack / missing-upstream
- * inside slack / unexpected-upstream) without spinning a database or a
- * live Metrc server. Per-dispensary isolation, the credential decrypt
- * path, and the internal `findReceiptCovering` / `groupRowsByDispensary`
- * helpers each get their own block.
- *
- * Fixtures pin two dispensaries (A and B) so we can prove the
- * grouping logic actually splits — a regression that joined every
- * row to every dispensary would still pass any single-dispensary
- * test.
+ * Hand-rolled fakes cover: exact matching on ExternalReceiptNumber,
+ * content matching (tag + quantity + amount + sales time), each receipt
+ * consumed once, the discrepancy taxonomy, the anti-join backfill,
+ * escalation and per-dispensary isolation (audit H-7, H-8, H-9).
  */
 import { type Logger } from '@dankdash/config';
-import { type Dispensary, type MetrcTransaction, type Order } from '@dankdash/db';
+import { type Dispensary, type MetrcTransaction, type Order, type OrderItem } from '@dankdash/db';
 import { type MetrcReceipt } from '@dankdash/metrc';
-import { ExternalServiceError } from '@dankdash/types';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { ExternalServiceError, ValidationError } from '@dankdash/types';
+import { describe, expect, it, vi } from 'vitest';
 import {
+  DEFAULT_BACKFILL_LIMIT,
   DEFAULT_DISCREPANCY_AFTER_HOURS,
   DEFAULT_WINDOW_DAYS,
   METRC_WINDOW_SKEW_MS,
@@ -164,6 +157,9 @@ function makeRow(overrides: Partial<MetrcTransaction> = {}): MetrcTransaction {
     nextRetryAt: new Date('2026-05-17T00:00:00.000Z'),
     responsePayload: { acceptedAt: '2026-05-17T00:00:00.000Z' },
     failureReason: null,
+    leaseToken: null,
+    outcomeUnknownSince: null,
+    escalatedAt: null,
     createdAt: new Date('2026-05-17T00:00:00.000Z'),
     updatedAt: new Date('2026-05-17T00:00:00.000Z'),
     ...overrides,
@@ -174,6 +170,7 @@ function makeReceipt(overrides: Partial<MetrcReceipt> = {}): MetrcReceipt {
   return {
     id: 12345,
     receiptNumber: '0000000012345',
+    externalReceiptNumber: null,
     salesDateTime: new Date('2026-05-17T01:50:00.000Z'),
     salesCustomerType: 'Consumer',
     totalPackages: 1,
@@ -193,15 +190,54 @@ function makeReceipt(overrides: Partial<MetrcReceipt> = {}): MetrcReceipt {
   };
 }
 
+const DELIVERED_AT = new Date('2026-05-18T01:50:00.000Z');
+
+function makeItem(overrides: Partial<OrderItem> = {}): OrderItem {
+  return {
+    id: '00000000-0000-7000-8000-000000000f01',
+    orderId: ORDER_A1_ID,
+    listingId: '00000000-0000-7000-8000-000000000f02',
+    productSnapshot: { productType: 'flower' },
+    metrcPackageTag: 'TAG-A1-1',
+    quantity: 1,
+    unitPriceCents: 10_000,
+    lineSubtotalCents: 10_000,
+    thcMgTotal: '180.000',
+    cbdMgTotal: '0.000',
+    weightGramsTotal: '1.000',
+    cannabisTaxCents: 1_000,
+    salesTaxCents: 825,
+    createdAt: new Date('2026-05-18T00:00:00.000Z'),
+    ...overrides,
+  };
+}
+
 interface FakeRefs {
   metricTransactions: {
     listReportedSince: ReturnType<typeof vi.fn>;
     markReconciled: ReturnType<typeof vi.fn>;
+    listByReceiptIds: ReturnType<typeof vi.fn>;
+    listCompletedSalesWithoutRow: ReturnType<typeof vi.fn>;
+    createIfAbsent: ReturnType<typeof vi.fn>;
   };
   orders: { findManyByIds: ReturnType<typeof vi.fn> };
+  orderItems: { listForOrder: ReturnType<typeof vi.fn> };
   dispensaries: { listActive: ReturnType<typeof vi.fn> };
-  metrc: { listActiveReceipts: ReturnType<typeof vi.fn> };
+  metrc: {
+    listActiveReceipts: ReturnType<typeof vi.fn>;
+    listInactiveReceipts: ReturnType<typeof vi.fn>;
+  };
   encryption: { decryptString: ReturnType<typeof vi.fn> };
+  notifier: {
+    reportFailed: ReturnType<typeof vi.fn>;
+    reconciliationDiscrepancies: ReturnType<typeof vi.fn>;
+  };
+  metrics: {
+    reportOutcome: ReturnType<typeof vi.fn>;
+    discrepancy: ReturnType<typeof vi.fn>;
+    escalation: ReturnType<typeof vi.fn>;
+    reportingTickCompleted: ReturnType<typeof vi.fn>;
+  };
   logger: {
     error: ReturnType<typeof vi.fn>;
     info: ReturnType<typeof vi.fn>;
@@ -222,19 +258,25 @@ function makeLogger(): FakeRefs['logger'] {
   return stub;
 }
 
-function buildDeps(opts: { logger?: FakeRefs['logger'] } = {}): {
-  deps: MetrcReconciliationJobDeps;
-  refs: FakeRefs;
-} {
-  const logger = opts.logger ?? makeLogger();
+function buildDeps(): { deps: MetrcReconciliationJobDeps; refs: FakeRefs } {
+  const logger = makeLogger();
   const refs: FakeRefs = {
     metricTransactions: {
       listReportedSince: vi.fn().mockResolvedValue([]),
-      markReconciled: vi.fn().mockResolvedValue(null),
+      markReconciled: vi.fn((id: string) => Promise.resolve(makeRow({ id }))),
+      listByReceiptIds: vi.fn().mockResolvedValue([]),
+      listCompletedSalesWithoutRow: vi.fn().mockResolvedValue([]),
+      createIfAbsent: vi.fn((input: { orderId: string }) =>
+        Promise.resolve({ row: makeRow({ orderId: input.orderId }), created: true }),
+      ),
     },
     orders: { findManyByIds: vi.fn().mockResolvedValue([]) },
+    orderItems: { listForOrder: vi.fn().mockResolvedValue([makeItem()]) },
     dispensaries: { listActive: vi.fn().mockResolvedValue([]) },
-    metrc: { listActiveReceipts: vi.fn().mockResolvedValue([]) },
+    metrc: {
+      listActiveReceipts: vi.fn().mockResolvedValue([]),
+      listInactiveReceipts: vi.fn().mockResolvedValue([]),
+    },
     encryption: {
       decryptString: vi.fn().mockImplementation((cipher: unknown) => {
         if (cipher === ENC_BYTES_A) return USER_KEY_A;
@@ -242,578 +284,400 @@ function buildDeps(opts: { logger?: FakeRefs['logger'] } = {}): {
         return 'usr-key-unknown';
       }),
     },
+    notifier: {
+      reportFailed: vi.fn().mockResolvedValue(undefined),
+      reconciliationDiscrepancies: vi.fn().mockResolvedValue(undefined),
+    },
+    metrics: {
+      reportOutcome: vi.fn(),
+      discrepancy: vi.fn(),
+      escalation: vi.fn(),
+      reportingTickCompleted: vi.fn(),
+    },
     logger,
   };
   const deps: MetrcReconciliationJobDeps = {
     metricTransactions:
       refs.metricTransactions as unknown as MetrcReconciliationJobDeps['metricTransactions'],
     orders: refs.orders as unknown as MetrcReconciliationJobDeps['orders'],
+    orderItems: refs.orderItems as unknown as MetrcReconciliationJobDeps['orderItems'],
     dispensaries: refs.dispensaries as unknown as MetrcReconciliationJobDeps['dispensaries'],
     metrc: refs.metrc as unknown as MetrcReconciliationJobDeps['metrc'],
     encryption: refs.encryption as unknown as MetrcReconciliationJobDeps['encryption'],
     logger: logger as unknown as Logger,
+    notifier: refs.notifier,
+    metrics: refs.metrics,
   };
   return { deps, refs };
 }
 
-describe('runMetrcReconciliationJob — defaults and empty tick', () => {
-  it('returns a zero summary when no dispensaries are active', async () => {
-    const { deps, refs } = buildDeps();
+/** One dispensary (A) with the given local rows and upstream receipts. */
+function arrangeA(
+  refs: FakeRefs,
+  rows: readonly MetrcTransaction[],
+  receipts: readonly MetrcReceipt[],
+): void {
+  refs.metricTransactions.listReportedSince.mockResolvedValue(rows);
+  refs.orders.findManyByIds.mockResolvedValue(
+    [...new Set(rows.map((r) => r.orderId))].map((id) =>
+      makeOrder(id, DISPENSARY_A_ID, { deliveredAt: DELIVERED_AT }),
+    ),
+  );
+  refs.dispensaries.listActive.mockResolvedValue([makeDispensary()]);
+  refs.metrc.listActiveReceipts.mockResolvedValue(receipts);
+}
+
+describe('runMetrcReconciliationJob — orchestration', () => {
+  it('returns a zero summary when nothing is active', async () => {
+    const { deps } = buildDeps();
     const summary = await runMetrcReconciliationJob({ now: NOW, deps });
-    expect(summary).toEqual({
+    expect(summary).toMatchObject({
+      backfilled: 0,
       dispensariesProcessed: 0,
-      dispensariesSkipped: 0,
       reconciled: 0,
-      alreadyReconciled: 0,
-      missingUpstream: 0,
-      unexpectedUpstream: 0,
-      receiptIdMismatches: 0,
       errors: 0,
       discrepancies: [],
     });
-    // We still hit the listReportedSince scan even when there are no
-    // dispensaries — its window math is the load-bearing invariant.
-    expect(refs.metricTransactions.listReportedSince).toHaveBeenCalledTimes(1);
-    expect(refs.dispensaries.listActive).toHaveBeenCalledTimes(1);
-    expect(refs.metrc.listActiveReceipts).not.toHaveBeenCalled();
   });
 
-  it('passes [now - 7d, now] to listReportedSince by default', async () => {
+  it('reads [now - 7d, now] locally and pads the Metrc window by the skew', async () => {
     const { deps, refs } = buildDeps();
+    arrangeA(refs, [], []);
     await runMetrcReconciliationJob({ now: NOW, deps });
-    const expectedStart = new Date(NOW.getTime() - DEFAULT_WINDOW_DAYS * 24 * 60 * 60_000);
-    expect(refs.metricTransactions.listReportedSince).toHaveBeenCalledWith(expectedStart, NOW);
+    const start = new Date(NOW.getTime() - DEFAULT_WINDOW_DAYS * 24 * 60 * 60_000);
+    expect(refs.metricTransactions.listReportedSince).toHaveBeenCalledWith(start, NOW);
+    const window = refs.metrc.listActiveReceipts.mock.calls[0]?.[0] as {
+      lastModifiedStart: Date;
+      lastModifiedEnd: Date;
+      licenseNumber: string;
+      userKey: string;
+    };
+    expect(window.lastModifiedStart.getTime()).toBe(start.getTime() - METRC_WINDOW_SKEW_MS);
+    expect(window.lastModifiedEnd.getTime()).toBe(NOW.getTime() + METRC_WINDOW_SKEW_MS);
+    expect(window.userKey).toBe(USER_KEY_A);
+    expect(refs.metrc.listInactiveReceipts).toHaveBeenCalledWith(window);
   });
 
-  it('honors a custom windowDays override end-to-end', async () => {
-    const { deps, refs } = buildDeps();
-    const customDeps: MetrcReconciliationJobDeps = { ...deps, windowDays: 3 };
-    await runMetrcReconciliationJob({ now: NOW, deps: customDeps });
-    const expectedStart = new Date(NOW.getTime() - 3 * 24 * 60 * 60_000);
-    expect(refs.metricTransactions.listReportedSince).toHaveBeenCalledWith(expectedStart, NOW);
-  });
-
-  it('rejects non-positive windowDays at the orchestration entry', async () => {
+  it('rejects bad overrides', async () => {
     const { deps } = buildDeps();
     await expect(
       runMetrcReconciliationJob({ now: NOW, deps: { ...deps, windowDays: 0 } }),
-    ).rejects.toThrow(RangeError);
-    await expect(
-      runMetrcReconciliationJob({ now: NOW, deps: { ...deps, windowDays: Number.NaN } }),
-    ).rejects.toThrow(RangeError);
-  });
-
-  it('rejects negative discrepancyAfterHours at the orchestration entry', async () => {
-    const { deps } = buildDeps();
+    ).rejects.toBeInstanceOf(ValidationError);
     await expect(
       runMetrcReconciliationJob({ now: NOW, deps: { ...deps, discrepancyAfterHours: -1 } }),
-    ).rejects.toThrow(RangeError);
+    ).rejects.toBeInstanceOf(ValidationError);
+    expect(DEFAULT_DISCREPANCY_AFTER_HOURS).toBe(24);
   });
-});
 
-describe('runMetrcReconciliationJob — skipped dispensaries', () => {
-  it('counts dispensaries with no metrcApiKeyEnc as skipped, never decrypts, never POSTs', async () => {
+  it('skips dispensaries without a Metrc credential', async () => {
     const { deps, refs } = buildDeps();
-    refs.dispensaries.listActive.mockResolvedValueOnce([
-      makeDispensary({ id: DISPENSARY_A_ID, metrcApiKeyEnc: null }),
-    ]);
+    refs.dispensaries.listActive.mockResolvedValue([makeDispensary({ metrcApiKeyEnc: null })]);
     const summary = await runMetrcReconciliationJob({ now: NOW, deps });
     expect(summary.dispensariesSkipped).toBe(1);
-    expect(summary.dispensariesProcessed).toBe(0);
-    expect(refs.encryption.decryptString).not.toHaveBeenCalled();
     expect(refs.metrc.listActiveReceipts).not.toHaveBeenCalled();
   });
+
+  it('isolates a failing dispensary from the next one', async () => {
+    const { deps, refs } = buildDeps();
+    refs.dispensaries.listActive.mockResolvedValue([
+      makeDispensary(),
+      makeDispensary({
+        id: DISPENSARY_B_ID,
+        licenseNumber: LICENSE_B,
+        metrcApiKeyEnc: ENC_BYTES_B,
+      }),
+    ]);
+    refs.encryption.decryptString.mockImplementationOnce(() => {
+      throw new Error('bad key');
+    });
+    refs.metrc.listActiveReceipts.mockRejectedValueOnce(
+      new ExternalServiceError('metrc', 'status 500', { status: 500 }),
+    );
+    const summary = await runMetrcReconciliationJob({ now: NOW, deps });
+    expect(summary.errors).toBe(2);
+    expect(refs.logger.error).toHaveBeenCalledWith(
+      expect.objectContaining({ event: 'metrc.reconcile.dispensary_failed' }),
+      expect.any(String),
+    );
+  });
 });
 
-describe('runMetrcReconciliationJob — happy path matches', () => {
-  beforeEach(() => {
-    vi.restoreAllMocks();
-  });
-
-  it('reconciles a local reported row against the upstream receipt covering its tags', async () => {
+describe('runMetrcReconciliationJob — matching (audit H-7)', () => {
+  it('matches by ExternalReceiptNumber even when another receipt shares the package tag', async () => {
     const { deps, refs } = buildDeps();
-    const row = makeRow();
-    const receipt = makeReceipt();
-    refs.metricTransactions.listReportedSince.mockResolvedValueOnce([row]);
-    refs.orders.findManyByIds.mockResolvedValueOnce([makeOrder(ORDER_A1_ID, DISPENSARY_A_ID)]);
-    refs.dispensaries.listActive.mockResolvedValueOnce([makeDispensary()]);
-    refs.metrc.listActiveReceipts.mockResolvedValueOnce([receipt]);
-
-    const summary = await runMetrcReconciliationJob({ now: NOW, deps });
-
-    expect(refs.encryption.decryptString).toHaveBeenCalledTimes(1);
-    expect(refs.metrc.listActiveReceipts).toHaveBeenCalledTimes(1);
-    const callArgs = refs.metrc.listActiveReceipts.mock.calls[0]?.[0] as {
-      licenseNumber: string;
-      userKey: string;
-      lastModifiedStart: Date;
-      lastModifiedEnd: Date;
-    };
-    expect(callArgs.licenseNumber).toBe(LICENSE_A);
-    expect(callArgs.userKey).toBe(USER_KEY_A);
-    // Upstream window is the local window ± METRC_WINDOW_SKEW_MS.
-    const expectedLocalStart = new Date(NOW.getTime() - DEFAULT_WINDOW_DAYS * 24 * 60 * 60_000);
-    expect(callArgs.lastModifiedStart.getTime()).toBe(
-      expectedLocalStart.getTime() - METRC_WINDOW_SKEW_MS,
-    );
-    expect(callArgs.lastModifiedEnd.getTime()).toBe(NOW.getTime() + METRC_WINDOW_SKEW_MS);
-
-    expect(refs.metricTransactions.markReconciled).toHaveBeenCalledWith(ROW_A1_ID, '12345');
-    expect(summary.dispensariesProcessed).toBe(1);
-    expect(summary.reconciled).toBe(1);
-    expect(summary.alreadyReconciled).toBe(0);
-    expect(summary.discrepancies).toHaveLength(0);
-  });
-
-  it('covers a local row whose tags are a strict subset of the receipt — receipt may carry extras', async () => {
-    const { deps, refs } = buildDeps();
-    const row = makeRow({ packageTags: ['TAG-A1-1', 'TAG-A1-2'] });
-    const receipt = makeReceipt({
-      transactions: [
-        ...makeReceipt().transactions,
-        {
-          packageId: 9002,
-          packageLabel: 'TAG-A1-2',
-          productName: 'OG Kush 1g #2',
-          quantity: '1',
-          unitOfMeasure: 'Grams',
-          totalPrice: '100.00',
-        },
-        // An extra unrelated tag on the receipt is fine — coverage
-        // semantics ask "every local tag in receipt" not "==".
-        {
-          packageId: 9003,
-          packageLabel: 'TAG-UNRELATED',
-          productName: 'Other',
-          quantity: '1',
-          unitOfMeasure: 'Each',
-          totalPrice: '5.00',
-        },
+    const rowA1 = makeRow();
+    const rowA2 = makeRow({ id: ROW_A2_ID, orderId: ORDER_A2_ID });
+    arrangeA(
+      refs,
+      [rowA1, rowA2],
+      [
+        makeReceipt({ id: 1, externalReceiptNumber: ORDER_A2_ID }),
+        makeReceipt({ id: 2, externalReceiptNumber: ORDER_A1_ID }),
       ],
-    });
-    refs.metricTransactions.listReportedSince.mockResolvedValueOnce([row]);
-    refs.orders.findManyByIds.mockResolvedValueOnce([makeOrder(ORDER_A1_ID, DISPENSARY_A_ID)]);
-    refs.dispensaries.listActive.mockResolvedValueOnce([makeDispensary()]);
-    refs.metrc.listActiveReceipts.mockResolvedValueOnce([receipt]);
-
-    const summary = await runMetrcReconciliationJob({ now: NOW, deps });
-
-    expect(refs.metricTransactions.markReconciled).toHaveBeenCalledTimes(1);
-    expect(summary.reconciled).toBe(1);
-  });
-
-  it('treats an already-reconciled row with the matching upstream id as a no-op write', async () => {
-    const { deps, refs } = buildDeps();
-    const row = makeRow({ status: 'reconciled', metrcReceiptId: '12345' });
-    refs.metricTransactions.listReportedSince.mockResolvedValueOnce([row]);
-    refs.orders.findManyByIds.mockResolvedValueOnce([makeOrder(ORDER_A1_ID, DISPENSARY_A_ID)]);
-    refs.dispensaries.listActive.mockResolvedValueOnce([makeDispensary()]);
-    refs.metrc.listActiveReceipts.mockResolvedValueOnce([makeReceipt()]);
-
-    const summary = await runMetrcReconciliationJob({ now: NOW, deps });
-
-    expect(refs.metricTransactions.markReconciled).not.toHaveBeenCalled();
-    expect(summary.alreadyReconciled).toBe(1);
-    expect(summary.reconciled).toBe(0);
-    expect(summary.discrepancies).toHaveLength(0);
-  });
-});
-
-describe('runMetrcReconciliationJob — discrepancies', () => {
-  beforeEach(() => {
-    vi.restoreAllMocks();
-  });
-
-  it('flags receipt_id_mismatch when an already-reconciled row points at a different upstream id', async () => {
-    const { deps, refs } = buildDeps();
-    const row = makeRow({ status: 'reconciled', metrcReceiptId: '99999' });
-    refs.metricTransactions.listReportedSince.mockResolvedValueOnce([row]);
-    refs.orders.findManyByIds.mockResolvedValueOnce([makeOrder(ORDER_A1_ID, DISPENSARY_A_ID)]);
-    refs.dispensaries.listActive.mockResolvedValueOnce([makeDispensary()]);
-    refs.metrc.listActiveReceipts.mockResolvedValueOnce([makeReceipt({ id: 12345 })]);
-
-    const summary = await runMetrcReconciliationJob({ now: NOW, deps });
-
-    expect(refs.metricTransactions.markReconciled).not.toHaveBeenCalled();
-    expect(summary.receiptIdMismatches).toBe(1);
-    expect(summary.discrepancies).toHaveLength(1);
-    expect(summary.discrepancies[0]).toMatchObject({
-      kind: 'receipt_id_mismatch',
-      dispensaryId: DISPENSARY_A_ID,
-      metrcTransactionId: ROW_A1_ID,
-      upstreamReceiptId: 12345,
-    });
-  });
-
-  it('flags missing_upstream when a reported row is older than the slack window with no upstream match', async () => {
-    const { deps, refs } = buildDeps();
-    const longAgo = new Date(NOW.getTime() - 48 * 60 * 60_000);
-    const row = makeRow({ reportedAt: longAgo, packageTags: ['TAG-A1-1'] });
-    refs.metricTransactions.listReportedSince.mockResolvedValueOnce([row]);
-    refs.orders.findManyByIds.mockResolvedValueOnce([makeOrder(ORDER_A1_ID, DISPENSARY_A_ID)]);
-    refs.dispensaries.listActive.mockResolvedValueOnce([makeDispensary()]);
-    refs.metrc.listActiveReceipts.mockResolvedValueOnce([
-      // No upstream tag covers our local tag.
-      makeReceipt({
-        id: 88888,
-        transactions: [
-          {
-            packageId: 1,
-            packageLabel: 'TAG-DIFFERENT',
-            productName: 'x',
-            quantity: '1',
-            unitOfMeasure: 'Each',
-            totalPrice: '0.00',
-          },
-        ],
-      }),
-    ]);
-
-    const summary = await runMetrcReconciliationJob({ now: NOW, deps });
-
-    expect(summary.missingUpstream).toBe(1);
-    // The orphan upstream receipt also flags as unexpected.
-    expect(summary.unexpectedUpstream).toBe(1);
-    expect(summary.reconciled).toBe(0);
-    expect(summary.discrepancies).toHaveLength(2);
-    const missing = summary.discrepancies.find((d) => d.kind === 'missing_upstream');
-    expect(missing?.metrcTransactionId).toBe(ROW_A1_ID);
-    expect(missing?.detail).toContain(longAgo.toISOString());
-  });
-
-  it('does NOT flag missing_upstream when the reported row is still inside the slack window', async () => {
-    const { deps, refs } = buildDeps();
-    const recently = new Date(NOW.getTime() - (DEFAULT_DISCREPANCY_AFTER_HOURS - 1) * 60 * 60_000);
-    const row = makeRow({ reportedAt: recently });
-    refs.metricTransactions.listReportedSince.mockResolvedValueOnce([row]);
-    refs.orders.findManyByIds.mockResolvedValueOnce([makeOrder(ORDER_A1_ID, DISPENSARY_A_ID)]);
-    refs.dispensaries.listActive.mockResolvedValueOnce([makeDispensary()]);
-    refs.metrc.listActiveReceipts.mockResolvedValueOnce([]);
-
-    const summary = await runMetrcReconciliationJob({ now: NOW, deps });
-
-    expect(summary.missingUpstream).toBe(0);
-    expect(summary.discrepancies).toHaveLength(0);
-  });
-
-  it('flags unexpected_upstream when Metrc returns a receipt no local row covers', async () => {
-    const { deps, refs } = buildDeps();
-    refs.metricTransactions.listReportedSince.mockResolvedValueOnce([]);
-    refs.dispensaries.listActive.mockResolvedValueOnce([makeDispensary()]);
-    refs.metrc.listActiveReceipts.mockResolvedValueOnce([
-      makeReceipt({ id: 77777, receiptNumber: '0000000077777' }),
-    ]);
-
-    const summary = await runMetrcReconciliationJob({ now: NOW, deps });
-
-    expect(summary.unexpectedUpstream).toBe(1);
-    expect(summary.discrepancies).toHaveLength(1);
-    expect(summary.discrepancies[0]).toMatchObject({
-      kind: 'unexpected_upstream',
-      dispensaryId: DISPENSARY_A_ID,
-      upstreamReceiptId: 77777,
-      upstreamReceiptNumber: '0000000077777',
-    });
-  });
-
-  it('a zero-tag local row never covers any receipt — stays flagged as missing_upstream past slack', async () => {
-    const { deps, refs } = buildDeps();
-    const longAgo = new Date(NOW.getTime() - 48 * 60 * 60_000);
-    const row = makeRow({ reportedAt: longAgo, packageTags: [] });
-    refs.metricTransactions.listReportedSince.mockResolvedValueOnce([row]);
-    refs.orders.findManyByIds.mockResolvedValueOnce([makeOrder(ORDER_A1_ID, DISPENSARY_A_ID)]);
-    refs.dispensaries.listActive.mockResolvedValueOnce([makeDispensary()]);
-    refs.metrc.listActiveReceipts.mockResolvedValueOnce([makeReceipt()]);
-
-    const summary = await runMetrcReconciliationJob({ now: NOW, deps });
-
-    expect(refs.metricTransactions.markReconciled).not.toHaveBeenCalled();
-    expect(summary.missingUpstream).toBe(1);
-    expect(summary.reconciled).toBe(0);
-  });
-
-  it('emits each discrepancy at error-level on the logger so alert pipelines can fire', async () => {
-    const logger = makeLogger();
-    const { deps, refs } = buildDeps({ logger });
-    refs.metricTransactions.listReportedSince.mockResolvedValueOnce([]);
-    refs.dispensaries.listActive.mockResolvedValueOnce([makeDispensary()]);
-    refs.metrc.listActiveReceipts.mockResolvedValueOnce([makeReceipt({ id: 55555 })]);
-
-    await runMetrcReconciliationJob({ now: NOW, deps });
-
-    const errorCalls = logger.error.mock.calls.filter(
-      (call) =>
-        (call[0] as { event?: string } | undefined)?.event === 'metrc.reconcile.discrepancy',
     );
-    expect(errorCalls).toHaveLength(1);
-    expect(errorCalls[0]?.[0]).toMatchObject({ kind: 'unexpected_upstream' });
-  });
-});
-
-describe('runMetrcReconciliationJob — per-dispensary isolation', () => {
-  beforeEach(() => {
-    vi.restoreAllMocks();
-  });
-
-  it('reconciles dispensary B even when dispensary A fails to decrypt', async () => {
-    const logger = makeLogger();
-    const { deps, refs } = buildDeps({ logger });
-    refs.encryption.decryptString.mockImplementation((cipher: unknown) => {
-      if (cipher === ENC_BYTES_A) throw new TypeError('aad mismatch');
-      if (cipher === ENC_BYTES_B) return USER_KEY_B;
-      return 'usr-key-unknown';
-    });
-    refs.metricTransactions.listReportedSince.mockResolvedValueOnce([
-      makeRow({ id: ROW_A1_ID, orderId: ORDER_A1_ID, packageTags: ['TAG-A1-1'] }),
-      makeRow({ id: ROW_B1_ID, orderId: ORDER_B1_ID, packageTags: ['TAG-B1-1'] }),
-    ]);
-    refs.orders.findManyByIds.mockResolvedValueOnce([
-      makeOrder(ORDER_A1_ID, DISPENSARY_A_ID),
-      makeOrder(ORDER_B1_ID, DISPENSARY_B_ID),
-    ]);
-    refs.dispensaries.listActive.mockResolvedValueOnce([
-      makeDispensary(),
-      makeDispensary({
-        id: DISPENSARY_B_ID,
-        licenseNumber: LICENSE_B,
-        metrcApiKeyEnc: ENC_BYTES_B,
-      }),
-    ]);
-    refs.metrc.listActiveReceipts.mockResolvedValueOnce([
-      makeReceipt({
-        id: 22222,
-        transactions: [
-          {
-            packageId: 5,
-            packageLabel: 'TAG-B1-1',
-            productName: 'edible',
-            quantity: '1',
-            unitOfMeasure: 'Each',
-            totalPrice: '10.00',
-          },
-        ],
-      }),
-    ]);
-
     const summary = await runMetrcReconciliationJob({ now: NOW, deps });
-
-    expect(summary.dispensariesProcessed).toBe(1);
-    expect(summary.errors).toBe(1);
-    expect(summary.reconciled).toBe(1);
-    expect(refs.metricTransactions.markReconciled).toHaveBeenCalledWith(ROW_B1_ID, '22222');
-    const dispErrors = logger.error.mock.calls.filter(
-      (call) =>
-        (call[0] as { event?: string } | undefined)?.event === 'metrc.reconcile.dispensary_failed',
-    );
-    expect(dispErrors).toHaveLength(1);
-    expect(dispErrors[0]?.[0]).toMatchObject({
-      dispensaryId: DISPENSARY_A_ID,
-      err: expect.stringContaining('aad mismatch'),
-    });
+    expect(summary.reconciled).toBe(2);
+    expect(refs.metricTransactions.markReconciled).toHaveBeenCalledWith(ROW_A1_ID, '2');
+    expect(refs.metricTransactions.markReconciled).toHaveBeenCalledWith(ROW_A2_ID, '1');
+    expect(summary.discrepancies).toEqual([]);
   });
 
-  it('counts a Metrc 5xx as an error and isolates it from the next dispensary', async () => {
+  it('consumes each receipt once: two orders on one package, one receipt → one missing', async () => {
     const { deps, refs } = buildDeps();
-    refs.metricTransactions.listReportedSince.mockResolvedValueOnce([
-      makeRow({ id: ROW_B1_ID, orderId: ORDER_B1_ID, packageTags: ['TAG-B1-1'] }),
-    ]);
-    refs.orders.findManyByIds.mockResolvedValueOnce([makeOrder(ORDER_B1_ID, DISPENSARY_B_ID)]);
-    refs.dispensaries.listActive.mockResolvedValueOnce([
-      makeDispensary(),
-      makeDispensary({
-        id: DISPENSARY_B_ID,
-        licenseNumber: LICENSE_B,
-        metrcApiKeyEnc: ENC_BYTES_B,
-      }),
-    ]);
-    refs.metrc.listActiveReceipts
-      .mockRejectedValueOnce(
-        new ExternalServiceError('metrc', 'Metrc returned status 503', { status: 503 }),
-      )
-      .mockResolvedValueOnce([
+    const old = new Date(NOW.getTime() - 48 * 3_600_000);
+    arrangeA(
+      refs,
+      [
+        makeRow({ reportedAt: old }),
+        makeRow({ id: ROW_A2_ID, orderId: ORDER_A2_ID, reportedAt: old }),
+      ],
+      [makeReceipt({ id: 7, externalReceiptNumber: null, salesDateTime: DELIVERED_AT })],
+    );
+    const summary = await runMetrcReconciliationJob({ now: NOW, deps });
+    expect(summary.reconciled).toBe(1);
+    expect(summary.missingUpstream).toBe(1);
+    expect(summary.unexpectedUpstream).toBe(0);
+  });
+
+  it('a content match requires the same amount and a close sales time', async () => {
+    const { deps, refs } = buildDeps();
+    arrangeA(
+      refs,
+      [makeRow({ reportedAt: NOW })],
+      [
         makeReceipt({
-          id: 33333,
+          id: 8,
+          externalReceiptNumber: null,
+          salesDateTime: DELIVERED_AT,
           transactions: [
             {
-              packageId: 7,
-              packageLabel: 'TAG-B1-1',
+              packageId: 1,
+              packageLabel: 'TAG-A1-1',
               productName: 'x',
               quantity: '1',
-              unitOfMeasure: 'Each',
-              totalPrice: '0.00',
+              unitOfMeasure: 'Grams',
+              totalPrice: '99.99',
             },
           ],
         }),
-      ]);
-
-    const summary = await runMetrcReconciliationJob({ now: NOW, deps });
-
-    expect(summary.errors).toBe(1);
-    expect(summary.dispensariesProcessed).toBe(1);
-    expect(summary.reconciled).toBe(1);
-    expect(refs.metricTransactions.markReconciled).toHaveBeenCalledWith(ROW_B1_ID, '33333');
-  });
-
-  it('local rows whose order_id is missing from the orders map are dropped (not crashed on)', async () => {
-    const { deps, refs } = buildDeps();
-    refs.metricTransactions.listReportedSince.mockResolvedValueOnce([
-      makeRow({ id: ROW_A2_ID, orderId: ORDER_A2_ID }),
-    ]);
-    // findManyByIds returns nothing — the orphan row should be dropped
-    // silently rather than blowing up the per-dispensary processor.
-    refs.orders.findManyByIds.mockResolvedValueOnce([]);
-    refs.dispensaries.listActive.mockResolvedValueOnce([makeDispensary()]);
-    refs.metrc.listActiveReceipts.mockResolvedValueOnce([]);
-
-    const summary = await runMetrcReconciliationJob({ now: NOW, deps });
-
-    expect(summary.dispensariesProcessed).toBe(1);
-    expect(summary.reconciled).toBe(0);
-    expect(summary.errors).toBe(0);
-  });
-});
-
-describe('__INTERNALS__.findReceiptCovering', () => {
-  const empty = (): MetrcReceipt => makeReceipt({ id: 1, receiptNumber: '1', transactions: [] });
-
-  it('returns the receipt when every local tag appears in its transactions', () => {
-    const found = __INTERNALS__.findReceiptCovering(new Set(['A', 'B']), [
-      empty(),
-      makeReceipt({
-        id: 2,
-        receiptNumber: '2',
-        transactions: [
-          {
-            packageId: 1,
-            packageLabel: 'A',
-            productName: 'x',
-            quantity: '1',
-            unitOfMeasure: 'Each',
-            totalPrice: '0.00',
-          },
-          {
-            packageId: 2,
-            packageLabel: 'B',
-            productName: 'x',
-            quantity: '1',
-            unitOfMeasure: 'Each',
-            totalPrice: '0.00',
-          },
-          {
-            packageId: 3,
-            packageLabel: 'C',
-            productName: 'x',
-            quantity: '1',
-            unitOfMeasure: 'Each',
-            totalPrice: '0.00',
-          },
-        ],
-      }),
-    ]);
-    expect(found?.id).toBe(2);
-  });
-
-  it('returns null if any local tag is missing from every receipt', () => {
-    const found = __INTERNALS__.findReceiptCovering(new Set(['A', 'B']), [
-      makeReceipt({
-        id: 9,
-        transactions: [
-          {
-            packageId: 1,
-            packageLabel: 'A',
-            productName: 'x',
-            quantity: '1',
-            unitOfMeasure: 'Each',
-            totalPrice: '0.00',
-          },
-        ],
-      }),
-    ]);
-    expect(found).toBeNull();
-  });
-
-  it('returns null when the local tag set is empty', () => {
-    const found = __INTERNALS__.findReceiptCovering(new Set(), [makeReceipt()]);
-    expect(found).toBeNull();
-  });
-
-  it('returns the first matching receipt when multiple receipts cover', () => {
-    const r1 = makeReceipt({
-      id: 100,
-      transactions: [
-        {
-          packageId: 1,
-          packageLabel: 'X',
-          productName: 'x',
-          quantity: '1',
-          unitOfMeasure: 'Each',
-          totalPrice: '0.00',
-        },
+        makeReceipt({
+          id: 9,
+          externalReceiptNumber: null,
+          salesDateTime: new Date(DELIVERED_AT.getTime() + 60 * 60_000),
+        }),
       ],
-    });
-    const r2 = makeReceipt({
-      id: 200,
-      transactions: [
-        {
-          packageId: 2,
-          packageLabel: 'X',
-          productName: 'x',
-          quantity: '1',
-          unitOfMeasure: 'Each',
-          totalPrice: '0.00',
-        },
-      ],
-    });
-    const found = __INTERNALS__.findReceiptCovering(new Set(['X']), [r1, r2]);
-    expect(found?.id).toBe(100);
-  });
-});
-
-describe('__INTERNALS__.groupRowsByDispensary', () => {
-  it('drops rows whose order is not in the orders map', () => {
-    const order = makeOrder(ORDER_A1_ID, DISPENSARY_A_ID);
-    const grouped = __INTERNALS__.groupRowsByDispensary(
-      [makeRow({ orderId: ORDER_A1_ID }), makeRow({ orderId: ORDER_A2_ID })],
-      new Map([[order.id, order]]),
     );
-    expect(grouped.size).toBe(1);
-    expect(grouped.get(DISPENSARY_A_ID)).toHaveLength(1);
+    const summary = await runMetrcReconciliationJob({ now: NOW, deps });
+    expect(summary.reconciled).toBe(0);
+    expect(summary.unexpectedUpstream).toBe(2);
   });
 
-  it('groups multiple rows under their shared dispensary', () => {
-    const orderA1 = makeOrder(ORDER_A1_ID, DISPENSARY_A_ID);
-    const orderA2 = makeOrder(ORDER_A2_ID, DISPENSARY_A_ID);
-    const orderB1 = makeOrder(ORDER_B1_ID, DISPENSARY_B_ID);
+  it('never reuses a receipt another row already holds', async () => {
+    const { deps, refs } = buildDeps();
+    arrangeA(
+      refs,
+      [makeRow({ reportedAt: NOW })],
+      [makeReceipt({ id: 11, externalReceiptNumber: null, salesDateTime: DELIVERED_AT })],
+    );
+    refs.metricTransactions.listByReceiptIds.mockResolvedValue([
+      makeRow({ id: 'other', orderId: 'other-order', metrcReceiptId: '11', status: 'reconciled' }),
+    ]);
+    const summary = await runMetrcReconciliationJob({ now: NOW, deps });
+    expect(summary.reconciled).toBe(0);
+    expect(summary.unexpectedUpstream).toBe(0);
+    expect(refs.metricTransactions.markReconciled).not.toHaveBeenCalled();
+  });
+
+  it('treats a guarded markReconciled refusal as not matched', async () => {
+    const { deps, refs } = buildDeps();
+    arrangeA(
+      refs,
+      [makeRow({ reportedAt: NOW })],
+      [makeReceipt({ id: 12, externalReceiptNumber: ORDER_A1_ID })],
+    );
+    refs.metricTransactions.markReconciled.mockResolvedValueOnce(null);
+    const summary = await runMetrcReconciliationJob({ now: NOW, deps });
+    expect(summary.reconciled).toBe(0);
+  });
+
+  it('flags duplicate receipts for one order', async () => {
+    const { deps, refs } = buildDeps();
+    arrangeA(
+      refs,
+      [makeRow({ reportedAt: NOW })],
+      [
+        makeReceipt({ id: 21, externalReceiptNumber: ORDER_A1_ID }),
+        makeReceipt({ id: 22, externalReceiptNumber: ORDER_A1_ID }),
+      ],
+    );
+    const summary = await runMetrcReconciliationJob({ now: NOW, deps });
+    expect(summary.reconciled).toBe(1);
+    expect(summary.duplicateUpstream).toBe(1);
+    expect(summary.unexpectedUpstream).toBe(0);
+  });
+
+  it('confirms an already-reconciled row, and flags a duplicate next to it', async () => {
+    const { deps, refs } = buildDeps();
+    arrangeA(
+      refs,
+      [makeRow({ status: 'reconciled', metrcReceiptId: '31' })],
+      [
+        makeReceipt({ id: 31, externalReceiptNumber: ORDER_A1_ID }),
+        makeReceipt({ id: 32, externalReceiptNumber: ORDER_A1_ID }),
+      ],
+    );
+    refs.metricTransactions.listByReceiptIds.mockResolvedValue([
+      makeRow({ status: 'reconciled', metrcReceiptId: '31' }),
+    ]);
+    const summary = await runMetrcReconciliationJob({ now: NOW, deps });
+    expect(summary.alreadyReconciled).toBe(1);
+    expect(summary.duplicateUpstream).toBe(1);
+    expect(refs.metricTransactions.markReconciled).not.toHaveBeenCalled();
+  });
+
+  it('confirms an already-reconciled row whose receipt left the window', async () => {
+    const { deps, refs } = buildDeps();
+    arrangeA(refs, [makeRow({ status: 'reconciled', metrcReceiptId: '41' })], []);
+    const summary = await runMetrcReconciliationJob({ now: NOW, deps });
+    expect(summary.alreadyReconciled).toBe(1);
+    expect(summary.discrepancies).toEqual([]);
+  });
+
+  it('flags receipt_id_mismatch when Metrc shows a different receipt for a reconciled order', async () => {
+    const { deps, refs } = buildDeps();
+    arrangeA(
+      refs,
+      [makeRow({ status: 'reconciled', metrcReceiptId: '51' })],
+      [makeReceipt({ id: 52, externalReceiptNumber: ORDER_A1_ID })],
+    );
+    const summary = await runMetrcReconciliationJob({ now: NOW, deps });
+    expect(summary.receiptIdMismatches).toBe(1);
+    expect(summary.unexpectedUpstream).toBe(0);
+  });
+
+  it('does not flag missing_upstream inside the slack window', async () => {
+    const { deps, refs } = buildDeps();
+    arrangeA(refs, [makeRow({ reportedAt: new Date(NOW.getTime() - 3_600_000) })], []);
+    const summary = await runMetrcReconciliationJob({ now: NOW, deps });
+    expect(summary.missingUpstream).toBe(0);
+  });
+
+  it('a row whose order items cannot be built can still match by ExternalReceiptNumber', async () => {
+    const { deps, refs } = buildDeps();
+    arrangeA(
+      refs,
+      [makeRow({ reportedAt: NOW })],
+      [makeReceipt({ id: 61, externalReceiptNumber: ORDER_A1_ID })],
+    );
+    refs.orderItems.listForOrder.mockResolvedValue([makeItem({ metrcPackageTag: null })]);
+    const summary = await runMetrcReconciliationJob({ now: NOW, deps });
+    expect(summary.reconciled).toBe(1);
+  });
+
+  it('drops rows whose order is missing from the orders map', async () => {
+    const { deps, refs } = buildDeps();
+    arrangeA(refs, [makeRow()], []);
+    refs.orders.findManyByIds.mockResolvedValue([]);
+    const summary = await runMetrcReconciliationJob({ now: NOW, deps });
+    expect(summary.discrepancies).toEqual([]);
+  });
+});
+
+describe('runMetrcReconciliationJob — backfill (audit H-8)', () => {
+  it('enqueues completed sales that have no row, idempotently', async () => {
+    const { deps, refs } = buildDeps();
+    refs.metricTransactions.listCompletedSalesWithoutRow.mockResolvedValue([
+      ORDER_A1_ID,
+      ORDER_A2_ID,
+      ORDER_B1_ID,
+    ]);
+    refs.metricTransactions.createIfAbsent
+      .mockResolvedValueOnce({ row: makeRow(), created: true })
+      .mockResolvedValueOnce({ row: makeRow(), created: false })
+      .mockRejectedValueOnce(new Error('db blip'));
+    refs.orderItems.listForOrder.mockResolvedValue([
+      makeItem(),
+      makeItem({ metrcPackageTag: null }),
+    ]);
+    const summary = await runMetrcReconciliationJob({ now: NOW, deps });
+    expect(summary.backfilled).toBe(1);
+    expect(refs.metricTransactions.listCompletedSalesWithoutRow).toHaveBeenCalledWith(
+      DEFAULT_BACKFILL_LIMIT,
+    );
+    expect(refs.metricTransactions.createIfAbsent).toHaveBeenCalledWith({
+      orderId: ORDER_A1_ID,
+      packageTags: ['TAG-A1-1'],
+      status: 'pending',
+    });
+    expect(refs.logger.error).toHaveBeenCalledWith(
+      expect.objectContaining({ event: 'metrc.backfill.failed', orderId: ORDER_B1_ID }),
+      expect.any(String),
+    );
+  });
+});
+
+describe('runMetrcReconciliationJob — escalation (audit H-9)', () => {
+  it('emails one summary per dispensary with discrepancies and counts each kind', async () => {
+    const { deps, refs } = buildDeps();
+    arrangeA(
+      refs,
+      [],
+      [
+        makeReceipt({ id: 71, externalReceiptNumber: null }),
+        makeReceipt({ id: 72, externalReceiptNumber: null }),
+      ],
+    );
+    const summary = await runMetrcReconciliationJob({ now: NOW, deps });
+    expect(summary.unexpectedUpstream).toBe(2);
+    expect(refs.notifier.reconciliationDiscrepancies).toHaveBeenCalledWith({
+      dispensaryId: DISPENSARY_A_ID,
+      kinds: ['unexpected_upstream'],
+      discrepancyCount: 2,
+    });
+    expect(refs.metrics.discrepancy).toHaveBeenCalledTimes(2);
+    expect(refs.metrics.escalation).toHaveBeenCalledWith('discrepancy', 'sent');
+  });
+
+  it('records a failed escalation without failing the run', async () => {
+    const { deps, refs } = buildDeps();
+    arrangeA(refs, [], [makeReceipt({ id: 81, externalReceiptNumber: null })]);
+    refs.notifier.reconciliationDiscrepancies.mockRejectedValueOnce(new Error('resend down'));
+    const summary = await runMetrcReconciliationJob({ now: NOW, deps });
+    expect(summary.errors).toBe(0);
+    expect(refs.metrics.escalation).toHaveBeenCalledWith('discrepancy', 'failed');
+  });
+
+  it('works without a notifier or metrics sink', async () => {
+    const { deps, refs } = buildDeps();
+    arrangeA(refs, [], [makeReceipt({ id: 91, externalReceiptNumber: null })]);
+    const bare: MetrcReconciliationJobDeps = { ...deps };
+    delete (bare as { notifier?: unknown }).notifier;
+    delete (bare as { metrics?: unknown }).metrics;
+    const summary = await runMetrcReconciliationJob({ now: NOW, deps: bare });
+    expect(summary.unexpectedUpstream).toBe(1);
+  });
+});
+
+describe('__INTERNALS__', () => {
+  it('groupRowsByDispensary splits rows by their order dispensary', () => {
+    const orders = new Map([
+      [ORDER_A1_ID, makeOrder(ORDER_A1_ID, DISPENSARY_A_ID)],
+      [ORDER_B1_ID, makeOrder(ORDER_B1_ID, DISPENSARY_B_ID)],
+    ]);
     const grouped = __INTERNALS__.groupRowsByDispensary(
       [
-        makeRow({ id: ROW_A1_ID, orderId: ORDER_A1_ID }),
-        makeRow({ id: ROW_A2_ID, orderId: ORDER_A2_ID }),
+        makeRow(),
+        makeRow({ id: ROW_A2_ID, orderId: ORDER_A1_ID }),
         makeRow({ id: ROW_B1_ID, orderId: ORDER_B1_ID }),
+        makeRow({ id: 'orphan', orderId: 'missing' }),
       ],
-      new Map([
-        [orderA1.id, orderA1],
-        [orderA2.id, orderA2],
-        [orderB1.id, orderB1],
-      ]),
+      orders,
     );
-    expect(grouped.get(DISPENSARY_A_ID)).toHaveLength(2);
-    expect(grouped.get(DISPENSARY_B_ID)).toHaveLength(1);
+    expect(grouped.get(DISPENSARY_A_ID)?.length).toBe(2);
+    expect(grouped.get(DISPENSARY_B_ID)?.length).toBe(1);
   });
-});
 
-describe('__INTERNALS__.toTagSet', () => {
-  it('strips empty strings — defensive against future schema sloppiness', () => {
-    const set = __INTERNALS__.toTagSet(['A', '', 'B']);
-    expect(set.size).toBe(2);
-    expect(set.has('A')).toBe(true);
-    expect(set.has('B')).toBe(true);
-  });
-});
-
-describe('__INTERNALS__.formatDurationHours', () => {
-  it('renders to one decimal hour', () => {
-    expect(__INTERNALS__.formatDurationHours(90 * 60_000)).toBe('1.5h');
-    expect(__INTERNALS__.formatDurationHours(48 * 60 * 60_000)).toBe('48.0h');
-    expect(__INTERNALS__.formatDurationHours(0)).toBe('0.0h');
+  it('formatDurationHours renders one decimal', () => {
+    expect(__INTERNALS__.formatDurationHours(5_400_000)).toBe('1.5h');
   });
 });

@@ -1,0 +1,113 @@
+# Metrc reporting and reconciliation alerts (audit H-9; spec §8.4
+# "Metrc sync failure rate > 5% in 1 hour" pages someone at 3 AM).
+#
+# Every delivered order must reach Metrc. The workers count every
+# processed metrc_transactions row in metrc_report_total{outcome}:
+#   reported / recovered        — on the state's books
+#   retried / unknown_outcome    — transient, still inside the 24h ladder
+#   failed_terminal              — gave up; escalation email sent
+#   lease_lost / error           — worker-side trouble (overlap, crash)
+# Escalation emails are counted in metrc_escalations_total{kind,result}.
+
+groups:
+  - name: dankdash-metrc
+    interval: 60s
+    rules:
+      - alert: MetrcSyncFailureRateHigh
+        # Spec §8.4 threshold. Retries count as failures here on purpose:
+        # a Metrc outage shows up as retries long before rows go terminal.
+        expr: |
+          sum(increase(metrc_report_total{outcome=~"retried|unknown_outcome|failed_terminal|error"}[1h]))
+          /
+          clamp_min(sum(increase(metrc_report_total[1h])), 1)
+          > 0.05
+          and
+          sum(increase(metrc_report_total[1h])) >= 5
+        for: 5m
+        labels:
+          severity: critical
+          team: dankdash-backend
+          service: workers
+          domain: compliance
+        annotations:
+          summary: "Metrc sync failure rate above 5% over the last hour"
+          description: |
+            More than 5% of Metrc receipt attempts in the last hour
+            failed or were retried. Check Metrc's status page and the
+            workers logs for `metrc reporting:` lines; retries continue on
+            the 24h ladder, terminal failures are emailed to the
+            dispensary and admins.
+          runbook_url: "https://github.com/jwillz7667/DankDash/blob/main/docs/runbooks/metrc-api-failure.md"
+
+      - alert: MetrcReceiptTerminalFailure
+        # Any terminal failure is a sale not on the state's books.
+        expr: sum(increase(metrc_report_total{outcome="failed_terminal"}[15m])) > 0
+        labels:
+          severity: critical
+          team: dankdash-backend
+          service: workers
+          domain: compliance
+        annotations:
+          summary: "A Metrc receipt failed terminally"
+          description: |
+            At least one delivered order could not be reported to Metrc
+            after the retry ladder or was rejected outright. The sale
+            must be recorded manually in Metrc or the cause fixed and the
+            metrc_transactions row re-queued.
+          runbook_url: "https://github.com/jwillz7667/DankDash/blob/main/docs/runbooks/metrc-api-failure.md"
+
+      - alert: MetrcEscalationUndelivered
+        # The alert email itself could not be sent (no recipients, email
+        # provider down). Humans have not been told; page instead.
+        expr: sum(increase(metrc_escalations_total{result="failed"}[30m])) > 0
+        for: 10m
+        labels:
+          severity: critical
+          team: dankdash-backend
+          service: workers
+          domain: compliance
+        annotations:
+          summary: "Metrc escalation emails are failing"
+          description: |
+            The workers could not deliver a Metrc failure or
+            reconciliation escalation email. Check the workers logs for
+            `metrc.escalation_failed` / `metrc.reconcile.escalation_failed`
+            and the Resend status.
+
+      - alert: MetrcReconciliationDiscrepancies
+        expr: sum(increase(metrc_reconciliation_discrepancies_total[26h])) > 0
+        labels:
+          severity: warning
+          team: dankdash-backend
+          service: workers
+          domain: compliance
+        annotations:
+          summary: "Nightly Metrc reconciliation found discrepancies"
+          description: |
+            The nightly reconciliation found receipts missing upstream,
+            unexpected receipts, duplicates or receipt-id mismatches. The
+            dispensary and admins were emailed; see the `kind` label and
+            the workers logs (`metrc.reconcile.discrepancy`).
+
+      - alert: MetrcReportingStalled
+        # The reporting cron ticks every minute and stamps
+        # metrc_reporting_last_tick_timestamp_seconds at the end of each
+        # tick. A stale or missing stamp means nothing is being reported
+        # (ENABLE_METRC off, workers down, scheduler dead).
+        expr: |
+          (time() - max(metrc_reporting_last_tick_timestamp_seconds)) > 600
+          or
+          absent(metrc_reporting_last_tick_timestamp_seconds)
+        for: 15m
+        labels:
+          severity: critical
+          team: dankdash-backend
+          service: workers
+          domain: compliance
+        annotations:
+          summary: "Metrc reporting has not ticked for 10 minutes"
+          description: |
+            The Metrc reporting job has not completed a tick in over ten
+            minutes (or never reported one). Confirm the workers service
+            is running with ENABLE_METRC=true.
+          runbook_url: "https://github.com/jwillz7667/DankDash/blob/main/docs/runbooks/metrc-api-failure.md"

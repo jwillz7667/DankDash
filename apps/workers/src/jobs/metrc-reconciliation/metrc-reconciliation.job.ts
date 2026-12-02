@@ -1,44 +1,42 @@
 /**
- * Metrc reconciliation worker — Phase 11.4.
+ * Metrc reconciliation worker — Phase 11.4, hardened by the 2026-12-02
+ * audit (H-7, H-8, H-9, M-27).
  *
- * Runs daily at 04:00 America/Chicago (see scheduler.ts). For every
- * active dispensary with a provisioned Metrc API key:
+ * Runs nightly (see scheduler.ts). Each run:
  *
- *   1. List Metrc receipts modified in the last `windowDays` (default 7)
- *      via `GET /sales/v2/receipts/active`.
- *   2. Pull our local `reported`+`reconciled` rows for the same window,
- *      narrowed to orders owned by this dispensary.
- *   3. For each local row, find the upstream receipt whose
- *      `transactions[].packageLabel` set covers the row's `packageTags`
- *      and mark the row reconciled (`status='reconciled'`,
- *      `metricReceiptId` stamped). Rows already reconciled with a
- *      different receipt id are flagged as a discrepancy rather than
- *      overwritten — the first reconciliation is the source of truth
- *      and an admin needs to investigate the conflict.
- *   4. Build the discrepancy list:
- *        - `missing_upstream`: a local row that has stayed `reported`
- *          for longer than `discrepancyAfterHours` (default 24h) with
- *          no upstream receipt covering its tags — Metrc never recorded
- *          our POST.
- *        - `unexpected_upstream`: an upstream receipt whose tags do not
- *          intersect with any local row in the window — somebody POSTed
- *          to Metrc outside our pipeline (manual override, second
- *          integrator, etc.).
- *        - `receipt_id_mismatch`: a row is already `reconciled` against
- *          a different upstream id than we now see covering its tags.
+ *   0. Backfill (audit H-8): every completed sale (`delivered`, or
+ *      `disputed` with `delivered_at`) that has no metrc_transactions row
+ *      gets one, through the same idempotent enqueue the API listener
+ *      uses. A row created here means the post-commit listener missed the
+ *      order; it is logged at error level and counted.
  *
- * Per-dispensary errors (Metrc 5xx, decrypt failure, etc.) are logged
- * and isolated — one bad dispensary never blocks the rest of the run.
- * Discrepancies are surfaced both in the returned summary and as an
- * `error`-level log line per discrepancy so the existing log-shipping
- * alert pipeline can fire on them while the dedicated email channel
- * (Phase 12 Notifications) is still in flight.
+ *   1. For every active dispensary with a provisioned Metrc key, list the
+ *      receipts Metrc modified in the window, both `active` and `inactive`
+ *      (a finalized receipt leaves the active list). The client pages the
+ *      v2 envelope and slices the window into 24h requests (audit M-27).
  *
- * Throughput: the run iterates dispensaries sequentially. Metrc's
- * vendor guidance is ≤4 concurrent connections per integrator (spec
- * §7.3); a sequential walk over O(10) dispensaries is well under
- * that ceiling and keeps the per-dispensary log stream a single
- * coherent block instead of an interleaved mess.
+ *   2. Match local `reported`/`reconciled` rows to receipts (audit H-7):
+ *      exact match on `ExternalReceiptNumber = order id` first, for every
+ *      row, then content matches (same lines and sales time) for the
+ *      rest. Each receipt is consumed by at most one row, and a receipt
+ *      already reconciled by any row in the database is never reused.
+ *
+ *   3. Discrepancies:
+ *        - `missing_upstream`: a `reported` row older than
+ *          `discrepancyAfterHours` with no receipt.
+ *        - `unexpected_upstream`: a receipt no row consumed or holds.
+ *        - `receipt_id_mismatch`: a `reconciled` row whose stored receipt
+ *          is not the one Metrc now shows for the order.
+ *        - `duplicate_upstream`: more than one receipt carries the same
+ *          order id (a double POST).
+ *
+ *   4. Escalation (audit H-9): each dispensary with discrepancies gets a
+ *      `vendor.metrc.reconciliation_discrepancy` email to its owners and
+ *      managers and to platform admins, and every discrepancy is counted
+ *      in `metrc_reconciliation_discrepancies_total{kind}`.
+ *
+ * Per-dispensary errors are logged and isolated; one bad dispensary never
+ * blocks the rest of the run.
  */
 import { type Logger } from '@dankdash/config';
 import {
@@ -48,51 +46,57 @@ import {
   type MetrcTransaction,
   type MetrcTransactionsRepository,
   type Order,
+  type OrderItemsRepository,
   type OrdersRepository,
   ENCRYPTION_CONTEXT,
 } from '@dankdash/db';
 import { type MetrcClient, type MetrcReceipt } from '@dankdash/metrc';
-import { ExternalServiceError } from '@dankdash/types';
+import { ExternalServiceError, ValidationError } from '@dankdash/types';
+import {
+  NOOP_METRC_METRICS,
+  type MetrcDiscrepancyKind,
+  type MetrcMetrics,
+} from '../../instrumentation/metrc-metrics.js';
+import { type MetrcAlertNotifier } from '../metrc-shared/escalation.js';
+import {
+  ReceiptBuildError,
+  buildTransactions,
+  findReceiptFor,
+  matchReceipt,
+  type ExpectedReceipt,
+} from '../metrc-shared/receipt-matching.js';
 
 /**
- * How far back to look for receipts on each tick. Seven days mirrors
- * the cron cadence at which we'd notice anything missing — once a row
- * has been outside the window for a day, we'd never re-discover it,
- * so the window must be strictly longer than the run interval times
- * the longest acceptable "missing" delay. Spec §7.4 fixes this at 7d.
+ * How far back to look for receipts on each run. Seven days: a row must
+ * be re-examined on several nightly runs before it falls out of the
+ * window. The Metrc client splits this into seven 24h requests.
  */
 export const DEFAULT_WINDOW_DAYS = 7;
 
-/**
- * Once a row has been in `reported` for longer than this, the cron
- * flips it to a `missing_upstream` discrepancy. A few hours of slack
- * absorbs Metrc's own ingestion lag (which is normally seconds, but
- * we've seen multi-minute pauses during their maintenance windows).
- */
+/** Slack before a `reported` row with no receipt becomes `missing_upstream`. */
 export const DEFAULT_DISCREPANCY_AFTER_HOURS = 24;
 
-/**
- * Conservative clock-skew pad applied to the Metrc window. Our
- * `reportedAt` is wall-clock from the worker; Metrc's `LastModified`
- * is wall-clock from their side. A few minutes of buffer in both
- * directions means a row reported right at the window edge is still
- * matchable against an upstream receipt whose `LastModified` lands
- * just outside it. Strictly cosmetic — the inner matcher works on
- * tag sets, not timestamps.
- */
+/** Clock-skew pad applied to the Metrc `LastModified` window. */
 export const METRC_WINDOW_SKEW_MS = 5 * 60_000;
+
+/** Upper bound on rows the nightly backfill creates in one run. */
+export const DEFAULT_BACKFILL_LIMIT = 500;
 
 export interface MetrcReconciliationJobDeps {
   readonly metricTransactions: MetrcTransactionsRepository;
   readonly orders: OrdersRepository;
+  readonly orderItems: OrderItemsRepository;
   readonly dispensaries: DispensariesRepository;
   readonly metrc: MetrcClient;
   readonly encryption: EncryptionService;
   readonly logger: Logger;
+  readonly notifier?: MetrcAlertNotifier;
+  readonly metrics?: MetrcMetrics;
   /** Override the 7-day window. Production should leave this default. */
   readonly windowDays?: number;
   /** Override the 24h slack before flagging as missing upstream. */
   readonly discrepancyAfterHours?: number;
+  readonly backfillLimit?: number;
 }
 
 export interface MetrcReconciliationJobInput {
@@ -100,31 +104,32 @@ export interface MetrcReconciliationJobInput {
   readonly deps: MetrcReconciliationJobDeps;
 }
 
-export type DiscrepancyKind = 'missing_upstream' | 'unexpected_upstream' | 'receipt_id_mismatch';
+export type DiscrepancyKind = MetrcDiscrepancyKind;
 
 export interface MetrcReconciliationDiscrepancy {
   readonly kind: DiscrepancyKind;
   readonly dispensaryId: string;
-  /** Present for `missing_upstream` / `receipt_id_mismatch`. */
   readonly metrcTransactionId?: string;
   readonly orderId?: string;
-  /** Present for `unexpected_upstream` / `receipt_id_mismatch`. */
   readonly upstreamReceiptId?: number;
   readonly upstreamReceiptNumber?: string;
-  /** Free-form context for the log line / future email body. */
+  /** Free-form context for the log line. */
   readonly detail: string;
 }
 
 export interface MetrcReconciliationJobSummary {
+  /** Rows created by the nightly anti-join backfill. */
+  readonly backfilled: number;
   readonly dispensariesProcessed: number;
   readonly dispensariesSkipped: number;
-  /** Rows we flipped from `reported` → `reconciled` this tick. */
+  /** Rows flipped from `reported` → `reconciled` this run. */
   readonly reconciled: number;
-  /** Rows already `reconciled` whose upstream receipt id still matched — no write. */
+  /** Rows already `reconciled` that still agree with Metrc — no write. */
   readonly alreadyReconciled: number;
   readonly missingUpstream: number;
   readonly unexpectedUpstream: number;
   readonly receiptIdMismatches: number;
+  readonly duplicateUpstream: number;
   /** Dispensaries whose run threw (Metrc 5xx, decrypt fail, etc.). */
   readonly errors: number;
   readonly discrepancies: readonly MetrcReconciliationDiscrepancy[];
@@ -142,29 +147,30 @@ export async function runMetrcReconciliationJob(
   const { now, deps } = input;
   const windowDays = deps.windowDays ?? DEFAULT_WINDOW_DAYS;
   const discrepancyAfterHours = deps.discrepancyAfterHours ?? DEFAULT_DISCREPANCY_AFTER_HOURS;
+  const metrics = deps.metrics ?? NOOP_METRC_METRICS;
   const log = deps.logger.child({ job: 'metrc-reconciliation' });
 
   if (!Number.isFinite(windowDays) || windowDays < 1) {
-    throw new RangeError(`windowDays must be a positive number, got ${String(windowDays)}`);
+    throw new ValidationError(`windowDays must be a positive number, got ${String(windowDays)}`, {
+      windowDays,
+    });
   }
   if (!Number.isFinite(discrepancyAfterHours) || discrepancyAfterHours < 0) {
-    throw new RangeError(
+    throw new ValidationError(
       `discrepancyAfterHours must be a non-negative number, got ${String(discrepancyAfterHours)}`,
+      { discrepancyAfterHours },
     );
   }
+
+  const backfilled = await backfillMissingRows(deps, log);
 
   const windowEnd = now;
   const windowStart = new Date(windowEnd.getTime() - windowDays * 24 * 60 * 60_000);
 
-  // Single fetch covering every dispensary. We then group locally so
-  // each dispensary only sees its own slice. The alternative (a
-  // per-dispensary JOIN through orders) would be cleaner SQL but
-  // would add a new repo method per cron; for a daily job with a
-  // bounded row count, one-fetch-then-group is the right tradeoff.
   const allLocalRows = await deps.metricTransactions.listReportedSince(windowStart, windowEnd);
-  const rowsByOrderId = new Map(allLocalRows.map((row) => [row.orderId, row]));
-
-  const ordersByOrderId = await loadOrders(deps.orders, [...rowsByOrderId.keys()]);
+  const ordersByOrderId = await loadOrders(deps.orders, [
+    ...new Set(allLocalRows.map((r) => r.orderId)),
+  ]);
   const rowsByDispensaryId = groupRowsByDispensary(allLocalRows, ordersByOrderId);
 
   const dispensaries = await deps.dispensaries.listActive();
@@ -190,6 +196,7 @@ export async function runMetrcReconciliationJob(
       const outcome = await reconcileDispensary({
         dispensary,
         localRows,
+        ordersByOrderId,
         now,
         windowStart,
         windowEnd,
@@ -201,6 +208,9 @@ export async function runMetrcReconciliationJob(
       totalReconciled += outcome.reconciled;
       totalAlreadyReconciled += outcome.alreadyReconciled;
       aggregateDiscrepancies.push(...outcome.discrepancies);
+      if (outcome.discrepancies.length > 0) {
+        await escalateDiscrepancies(dispensary.id, outcome.discrepancies, deps, metrics, log);
+      }
     } catch (err) {
       errors += 1;
       log.error(
@@ -214,10 +224,8 @@ export async function runMetrcReconciliationJob(
     }
   }
 
-  // Emit each discrepancy at error-level so log-based alerting fires
-  // even before the email path lands. The job-level summary at info
-  // gives ops the totals at a glance.
   for (const discrepancy of aggregateDiscrepancies) {
+    metrics.discrepancy(discrepancy.kind);
     log.error(
       {
         event: 'metrc.reconcile.discrepancy',
@@ -233,35 +241,100 @@ export async function runMetrcReconciliationJob(
     );
   }
 
-  const missingUpstream = aggregateDiscrepancies.filter(
-    (d) => d.kind === 'missing_upstream',
-  ).length;
-  const unexpectedUpstream = aggregateDiscrepancies.filter(
-    (d) => d.kind === 'unexpected_upstream',
-  ).length;
-  const receiptIdMismatches = aggregateDiscrepancies.filter(
-    (d) => d.kind === 'receipt_id_mismatch',
-  ).length;
+  const count = (kind: DiscrepancyKind): number =>
+    aggregateDiscrepancies.filter((d) => d.kind === kind).length;
 
   const summary: MetrcReconciliationJobSummary = {
+    backfilled,
     dispensariesProcessed,
     dispensariesSkipped,
     reconciled: totalReconciled,
     alreadyReconciled: totalAlreadyReconciled,
-    missingUpstream,
-    unexpectedUpstream,
-    receiptIdMismatches,
+    missingUpstream: count('missing_upstream'),
+    unexpectedUpstream: count('unexpected_upstream'),
+    receiptIdMismatches: count('receipt_id_mismatch'),
+    duplicateUpstream: count('duplicate_upstream'),
     errors,
     discrepancies: aggregateDiscrepancies,
   };
 
-  log.info({ summary }, 'metrc reconciliation tick complete');
+  log.info({ summary }, 'metrc reconciliation run complete');
   return summary;
+}
+
+/**
+ * Anti-join backfill (audit H-8). Errors per order are isolated; a failed
+ * insert is retried by the next nightly run.
+ */
+async function backfillMissingRows(deps: MetrcReconciliationJobDeps, log: Logger): Promise<number> {
+  const orderIds = await deps.metricTransactions.listCompletedSalesWithoutRow(
+    deps.backfillLimit ?? DEFAULT_BACKFILL_LIMIT,
+  );
+  let created = 0;
+  for (const orderId of orderIds) {
+    try {
+      const items = await deps.orderItems.listForOrder(orderId);
+      const packageTags = items
+        .map((item) => item.metrcPackageTag)
+        .filter((tag): tag is string => tag !== null);
+      const result = await deps.metricTransactions.createIfAbsent({
+        orderId,
+        packageTags,
+        status: 'pending',
+      });
+      if (result.created) {
+        created += 1;
+        log.error(
+          { event: 'metrc.backfill.created', orderId, metrcTransactionId: result.row?.id },
+          'metrc backfill: completed sale had no metrc_transactions row; enqueued now',
+        );
+      }
+    } catch (err) {
+      log.error(
+        {
+          event: 'metrc.backfill.failed',
+          orderId,
+          err: err instanceof Error ? err.message : String(err),
+        },
+        'metrc backfill: failed to enqueue completed sale; next run retries',
+      );
+    }
+  }
+  return created;
+}
+
+async function escalateDiscrepancies(
+  dispensaryId: string,
+  discrepancies: readonly MetrcReconciliationDiscrepancy[],
+  deps: MetrcReconciliationJobDeps,
+  metrics: MetrcMetrics,
+  log: Logger,
+): Promise<void> {
+  if (deps.notifier === undefined) return;
+  try {
+    await deps.notifier.reconciliationDiscrepancies({
+      dispensaryId,
+      kinds: [...new Set(discrepancies.map((d) => d.kind))].sort(),
+      discrepancyCount: discrepancies.length,
+    });
+    metrics.escalation('discrepancy', 'sent');
+  } catch (err) {
+    metrics.escalation('discrepancy', 'failed');
+    log.error(
+      {
+        event: 'metrc.reconcile.escalation_failed',
+        dispensaryId,
+        err: err instanceof Error ? err.message : String(err),
+      },
+      'reconciliation: failed to escalate discrepancies',
+    );
+  }
 }
 
 interface ReconcileDispensaryArgs {
   readonly dispensary: Dispensary;
   readonly localRows: readonly MetrcTransaction[];
+  readonly ordersByOrderId: ReadonlyMap<string, Order>;
   readonly now: Date;
   readonly windowStart: Date;
   readonly windowEnd: Date;
@@ -274,13 +347,10 @@ async function reconcileDispensary(args: ReconcileDispensaryArgs): Promise<PerDi
   const { dispensary, localRows, now, windowStart, windowEnd, discrepancyAfterHours, deps, log } =
     args;
 
-  // metrcApiKeyEnc null check happens at the call site so the per-
-  // dispensary fast-skip stays in the orchestrator; here it's an
-  // invariant (TypeError because reaching this branch means a caller
-  // bypassed the guard, not because the dispensary itself is bad).
   if (dispensary.metrcApiKeyEnc === null) {
-    throw new TypeError(
+    throw new ValidationError(
       `reconcileDispensary called for dispensary ${dispensary.id} without a metrc credential`,
+      { dispensaryId: dispensary.id },
     );
   }
 
@@ -291,11 +361,6 @@ async function reconcileDispensary(args: ReconcileDispensaryArgs): Promise<PerDi
       ENCRYPTION_CONTEXT.DISPENSARY_METRC_API_KEY,
     );
   } catch (err) {
-    // Wrap with the upstream service tag so log shippers can route
-    // this to the same dashboard as a real Metrc call failure — both
-    // categories require admin attention on the same credential. The
-    // `details.cause` preserves the original encryption library error
-    // for forensics.
     const message = err instanceof Error ? err.message : String(err);
     throw new ExternalServiceError(
       'metrc',
@@ -305,77 +370,116 @@ async function reconcileDispensary(args: ReconcileDispensaryArgs): Promise<PerDi
     );
   }
 
-  // Pad the Metrc window with the clock-skew constant; our local
-  // listReportedSince already used the strict 7d window so the only
-  // way a row "leaks" is at the upstream LastModified boundary.
-  const upstreamStart = new Date(windowStart.getTime() - METRC_WINDOW_SKEW_MS);
-  const upstreamEnd = new Date(windowEnd.getTime() + METRC_WINDOW_SKEW_MS);
-  const upstreamReceipts = await deps.metrc.listActiveReceipts({
-    lastModifiedStart: upstreamStart,
-    lastModifiedEnd: upstreamEnd,
+  const window = {
+    lastModifiedStart: new Date(windowStart.getTime() - METRC_WINDOW_SKEW_MS),
+    lastModifiedEnd: new Date(windowEnd.getTime() + METRC_WINDOW_SKEW_MS),
     licenseNumber: dispensary.licenseNumber,
     userKey,
-  });
+  };
+  const active = await deps.metrc.listActiveReceipts(window);
+  const inactive = await deps.metrc.listInactiveReceipts(window);
+  const upstreamById = new Map<number, MetrcReceipt>();
+  for (const receipt of [...active, ...inactive]) upstreamById.set(receipt.id, receipt);
+  const upstream = [...upstreamById.values()];
 
   log.debug(
     {
       dispensaryId: dispensary.id,
       localCount: localRows.length,
-      upstreamCount: upstreamReceipts.length,
-      windowStart: upstreamStart.toISOString(),
-      windowEnd: upstreamEnd.toISOString(),
+      upstreamCount: upstream.length,
+      windowStart: window.lastModifiedStart.toISOString(),
+      windowEnd: window.lastModifiedEnd.toISOString(),
     },
     'reconciliation: fetched local + upstream',
   );
 
+  // Receipts some row in the database already holds, inside or outside
+  // this window. They are never handed to another row.
+  const held = await deps.metricTransactions.listByReceiptIds(upstream.map((r) => String(r.id)));
+  const heldBy = new Map<number, string>();
+  for (const row of held) {
+    if (row.metrcReceiptId !== null) heldBy.set(Number(row.metrcReceiptId), row.id);
+  }
+  const consumed = new Set<number>(heldBy.keys());
+
   const discrepancies: MetrcReconciliationDiscrepancy[] = [];
   let reconciled = 0;
   let alreadyReconciled = 0;
-  const matchedReceiptIds = new Set<number>();
 
+  const byExternal = new Map<string, MetrcReceipt[]>();
+  for (const receipt of upstream) {
+    if (receipt.externalReceiptNumber === null) continue;
+    const list = byExternal.get(receipt.externalReceiptNumber) ?? [];
+    list.push(receipt);
+    byExternal.set(receipt.externalReceiptNumber, list);
+  }
+
+  const flagDuplicates = (row: MetrcTransaction, extras: readonly MetrcReceipt[]): void => {
+    for (const extra of extras) {
+      consumed.add(extra.id);
+      discrepancies.push({
+        kind: 'duplicate_upstream',
+        dispensaryId: dispensary.id,
+        metrcTransactionId: row.id,
+        orderId: row.orderId,
+        upstreamReceiptId: extra.id,
+        upstreamReceiptNumber: extra.receiptNumber,
+        detail: `more than one Metrc receipt carries order ${row.orderId}; receipt ${extra.receiptNumber} is a duplicate and needs a void`,
+      });
+    }
+  };
+
+  // Rows already reconciled: confirm or flag, and keep their receipt out
+  // of everyone else's reach.
+  const pendingRows: MetrcTransaction[] = [];
   for (const row of localRows) {
-    const localTagSet = toTagSet(row.packageTags);
-    const match = findReceiptCovering(localTagSet, upstreamReceipts);
-
-    if (match === null) {
-      const reportedAt = row.reportedAt;
-      const ageMs = reportedAt === null ? 0 : now.getTime() - reportedAt.getTime();
-      const slackMs = discrepancyAfterHours * 60 * 60_000;
-      if (reportedAt !== null && ageMs >= slackMs) {
-        discrepancies.push({
-          kind: 'missing_upstream',
-          dispensaryId: dispensary.id,
-          metrcTransactionId: row.id,
-          orderId: row.orderId,
-          detail: `row reported_at=${reportedAt.toISOString()} (${formatDurationHours(ageMs)} ago) but no upstream receipt covers its tags`,
-        });
-      }
+    if (row.status !== 'reconciled') {
+      pendingRows.push(row);
       continue;
     }
-
-    matchedReceiptIds.add(match.id);
-
-    if (row.status === 'reconciled') {
-      if (row.metrcReceiptId !== null && row.metrcReceiptId === String(match.id)) {
-        alreadyReconciled += 1;
-        continue;
-      }
-      // Either the stored id is null (impossible per repo contract) or
-      // mismatched (Metrc reissued the receipt, manual edit, etc.).
-      // Don't overwrite — flag and let an admin sort it out.
+    const stored = row.metrcReceiptId === null ? null : Number(row.metrcReceiptId);
+    const external = byExternal.get(row.orderId) ?? [];
+    if (external.length === 0 || (stored !== null && external.some((r) => r.id === stored))) {
+      alreadyReconciled += 1;
+      flagDuplicates(
+        row,
+        external.filter((r) => r.id !== stored),
+      );
+      continue;
+    }
+    const [current, ...extras] = external;
+    if (current !== undefined) {
+      consumed.add(current.id);
       discrepancies.push({
         kind: 'receipt_id_mismatch',
         dispensaryId: dispensary.id,
         metrcTransactionId: row.id,
         orderId: row.orderId,
-        upstreamReceiptId: match.id,
-        upstreamReceiptNumber: match.receiptNumber,
-        detail: `row already reconciled against receipt_id=${row.metrcReceiptId ?? 'null'} but current upstream coverage is receipt_id=${String(match.id)}`,
+        upstreamReceiptId: current.id,
+        upstreamReceiptNumber: current.receiptNumber,
+        detail: `row reconciled against receipt_id=${row.metrcReceiptId ?? 'null'} but Metrc shows receipt_id=${String(current.id)} for this order`,
       });
-      continue;
     }
+    flagDuplicates(row, extras);
+  }
 
-    await deps.metricTransactions.markReconciled(row.id, String(match.id));
+  // Expected receipts for the rows still to match.
+  const expectations = new Map<string, ExpectedReceipt>();
+  for (const row of pendingRows) {
+    const expected = await expectedReceiptFor(row, args.ordersByOrderId, deps);
+    if (expected !== null) expectations.set(row.id, expected);
+  }
+
+  const assign = async (row: MetrcTransaction, receipt: MetrcReceipt): Promise<boolean> => {
+    consumed.add(receipt.id);
+    const updated = await deps.metricTransactions.markReconciled(row.id, String(receipt.id));
+    if (updated === null) {
+      log.warn(
+        { metrcTransactionId: row.id, upstreamReceiptId: receipt.id },
+        'reconciliation: receipt already held by another row; not reassigned',
+      );
+      return false;
+    }
     reconciled += 1;
     log.info(
       {
@@ -383,25 +487,75 @@ async function reconcileDispensary(args: ReconcileDispensaryArgs): Promise<PerDi
         dispensaryId: dispensary.id,
         metrcTransactionId: row.id,
         orderId: row.orderId,
-        upstreamReceiptId: match.id,
-        upstreamReceiptNumber: match.receiptNumber,
+        upstreamReceiptId: receipt.id,
+        upstreamReceiptNumber: receipt.receiptNumber,
       },
       'reconciled local row to upstream receipt',
     );
+    return true;
+  };
+
+  // Pass 1: exact ExternalReceiptNumber matches for every row, so a
+  // content match in pass 2 can never take a receipt that names its order.
+  const unmatched: MetrcTransaction[] = [];
+  for (const row of pendingRows) {
+    const external = (byExternal.get(row.orderId) ?? []).filter((r) => !consumed.has(r.id));
+    const [first, ...extras] = external;
+    if (first !== undefined && (await assign(row, first))) {
+      flagDuplicates(row, extras);
+      continue;
+    }
+    unmatched.push(row);
   }
 
-  for (const receipt of upstreamReceipts) {
-    if (matchedReceiptIds.has(receipt.id)) continue;
+  // Pass 2: content matches for receipts without an external number.
+  for (const row of unmatched) {
+    const expected = expectations.get(row.id);
+    const match = expected === undefined ? null : findReceiptFor(expected, upstream, consumed);
+    if (match !== null && (await assign(row, match.receipt))) continue;
+
+    const reportedAt = row.reportedAt;
+    const slackMs = discrepancyAfterHours * 60 * 60_000;
+    if (reportedAt !== null && now.getTime() - reportedAt.getTime() >= slackMs) {
+      discrepancies.push({
+        kind: 'missing_upstream',
+        dispensaryId: dispensary.id,
+        metrcTransactionId: row.id,
+        orderId: row.orderId,
+        detail: `row reported_at=${reportedAt.toISOString()} (${formatDurationHours(now.getTime() - reportedAt.getTime())} ago) but no Metrc receipt matches the order`,
+      });
+    }
+  }
+
+  for (const receipt of upstream) {
+    if (consumed.has(receipt.id)) continue;
     discrepancies.push({
       kind: 'unexpected_upstream',
       dispensaryId: dispensary.id,
       upstreamReceiptId: receipt.id,
       upstreamReceiptNumber: receipt.receiptNumber,
-      detail: `upstream receipt ${receipt.receiptNumber} (id=${String(receipt.id)}) has no local row covering its packages — possible out-of-band POST or pre-Phase-11 backfill`,
+      detail: `upstream receipt ${receipt.receiptNumber} (id=${String(receipt.id)}) matches no DankDash order — possible out-of-band POST`,
     });
   }
 
   return { reconciled, alreadyReconciled, discrepancies };
+}
+
+/**
+ * The receipt we expect Metrc to hold for a row: built from the order's
+ * delivered time and line items. Returns null when the order or its lines
+ * are unusable; such a row can still match by ExternalReceiptNumber.
+ */
+async function expectedReceiptFor(
+  row: MetrcTransaction,
+  ordersByOrderId: ReadonlyMap<string, Order>,
+  deps: MetrcReconciliationJobDeps,
+): Promise<ExpectedReceipt | null> {
+  const order = ordersByOrderId.get(row.orderId);
+  if (order?.deliveredAt === null || order === undefined) return null;
+  const lines = buildTransactions(await deps.orderItems.listForOrder(row.orderId));
+  if (lines instanceof ReceiptBuildError) return null;
+  return { orderId: order.id, salesDateTime: order.deliveredAt, lines };
 }
 
 async function loadOrders(
@@ -434,42 +588,6 @@ function groupRowsByDispensary(
   return byDispensary;
 }
 
-function toTagSet(tags: readonly string[]): ReadonlySet<string> {
-  return new Set(tags.filter((t) => t.length > 0));
-}
-
-/**
- * A receipt "covers" a local row when every non-empty package tag on
- * the row appears in the receipt's transaction lines. We use coverage
- * (⊇) rather than equality because Metrc occasionally splits or merges
- * receipt lines during reconciliation on their side — what matters for
- * traceability is that every package we sold appears on the receipt.
- *
- * The local row with zero tags (the listener's "untagged data integrity
- * bug" branch) never covers any receipt — `tagSet.size === 0` short-
- * circuits to null so the row stays flagged as `missing_upstream` and
- * surfaces in admin instead of silently reconciling against the first
- * receipt in the window.
- */
-function findReceiptCovering(
-  tagSet: ReadonlySet<string>,
-  receipts: readonly MetrcReceipt[],
-): MetrcReceipt | null {
-  if (tagSet.size === 0) return null;
-  for (const receipt of receipts) {
-    const receiptTags = new Set(receipt.transactions.map((t) => t.packageLabel));
-    let covers = true;
-    for (const tag of tagSet) {
-      if (!receiptTags.has(tag)) {
-        covers = false;
-        break;
-      }
-    }
-    if (covers) return receipt;
-  }
-  return null;
-}
-
 function formatDurationHours(ms: number): string {
   const hours = ms / 3_600_000;
   return `${hours.toFixed(1)}h`;
@@ -480,8 +598,7 @@ function formatDurationHours(ms: number): string {
  * touch `runMetrcReconciliationJob`.
  */
 export const __INTERNALS__ = Object.freeze({
-  findReceiptCovering,
   groupRowsByDispensary,
-  toTagSet,
   formatDurationHours,
+  matchReceipt,
 });
