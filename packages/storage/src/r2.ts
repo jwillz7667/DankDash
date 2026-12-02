@@ -16,11 +16,15 @@
  *     and the signed `Content-Type` header. Cloudflare R2 does NOT implement
  *     S3 presigned POST (it returns `501 NotImplemented` — "Presigned post
  *     requests are not yet implemented"), so presigned PUT is the only
- *     browser-direct upload mechanism R2 supports. The content type is baked
- *     into the signature so the client cannot store a different type than it
- *     declared; the byte-size ceiling is enforced client-side before the PUT
- *     (presigned PUT cannot carry a content-length-range policy the way a POST
- *     policy can).
+ *     browser-direct upload mechanism R2 supports. The content type is listed
+ *     in `X-Amz-SignedHeaders` so the client cannot store a different type
+ *     than it declared. A presigned PUT cannot carry a `content-length-range`
+ *     policy the way a POST policy can, so the size ceiling is enforced in two
+ *     server-side layers: when the caller declares the exact byte length it
+ *     is signed too (`content-length` in `X-Amz-SignedHeaders`, so R2 rejects
+ *     a body of any other size), and the binding step verifies the stored
+ *     object's size with {@link R2Storage.headObject} before persisting the
+ *     key (audit L-16).
  *   - `presignDownload` builds a presigned GET URL for restricted assets
  *     (COAs visible only to vendors/admins, ID scans visible only to
  *     compliance officers).
@@ -39,6 +43,7 @@ import {
   DeleteObjectCommand,
   GetObjectCommand,
   HeadObjectCommand,
+  type HeadObjectCommandOutput,
   PutBucketCorsCommand,
   PutObjectCommand,
   S3Client,
@@ -83,19 +88,34 @@ export interface PresignedUpload {
   readonly expiresAt: Date;
 }
 
+/** Metadata from a HEAD on a stored object. */
+export interface ObjectHead {
+  /** Stored object size in bytes. */
+  readonly contentLength: number;
+  /** Stored `Content-Type`, or null when R2 reports none. */
+  readonly contentType: string | null;
+}
+
 export interface PresignUploadOptions {
   /** Object key (no leading slash, non-empty). */
   readonly key: string;
   /** Required Content-Type the upload must declare; signed into the URL. */
   readonly contentType: string;
   /**
-   * Maximum allowed upload size in bytes. Enforced by the caller CLIENT-SIDE
-   * before issuing the PUT — a presigned PUT cannot carry the
-   * `content-length-range` policy that a presigned POST could, and R2 does
-   * not support presigned POST. Kept in the options so callers document the
-   * ceiling at the call site and validate against it.
+   * Maximum allowed upload size in bytes. A declared {@link contentLength}
+   * above it is rejected before anything is signed. A presigned PUT cannot
+   * carry a `content-length-range` policy, so callers that bind the uploaded
+   * key later must also verify the stored size with
+   * {@link R2Storage.headObject}.
    */
   readonly contentLengthMax: number;
+  /**
+   * Exact byte length the client will PUT. When present it is signed into the
+   * URL (`content-length` joins `X-Amz-SignedHeaders`), so R2 rejects a body
+   * of any other size with 403. Browsers set `Content-Length` from the body
+   * themselves, so it is not echoed in {@link PresignedUpload.headers}.
+   */
+  readonly contentLength?: number;
   /** Lifetime of the presigned URL. Defaults to 300 (5 minutes). */
   readonly expiresInSec?: number;
 }
@@ -116,6 +136,12 @@ export class R2Storage {
       // deterministic URLs and to avoid DNS-resolution issues with buckets
       // that contain characters not permitted in subdomains.
       forcePathStyle: true,
+      // SDK >= 3.729 defaults to WHEN_SUPPORTED, which makes the presigner
+      // hoist a CRC32 of the (empty) presign-time body into the URL
+      // (`x-amz-checksum-crc32=AAAAAA==`). A browser PUT of a real file then
+      // fails the checksum. Checksums stay opt-in for the operations that
+      // require them.
+      requestChecksumCalculation: 'WHEN_REQUIRED',
       credentials: {
         accessKeyId: config.accessKeyId,
         secretAccessKey: config.secretAccessKey,
@@ -133,21 +159,39 @@ export class R2Storage {
         contentLengthMax: opts.contentLengthMax,
       });
     }
+    if (opts.contentLength !== undefined) {
+      if (!Number.isSafeInteger(opts.contentLength) || opts.contentLength <= 0) {
+        throw new ValidationError('contentLength must be a positive integer', {
+          contentLength: opts.contentLength,
+        });
+      }
+      if (opts.contentLength > opts.contentLengthMax) {
+        throw new ValidationError('contentLength exceeds the upload size limit', {
+          contentLength: opts.contentLength,
+          contentLengthMax: opts.contentLengthMax,
+        });
+      }
+    }
     const expiresInSec = opts.expiresInSec ?? DEFAULT_PRESIGN_TTL_SEC;
     const expiresAt = new Date(Date.now() + expiresInSec * 1000);
 
     try {
-      // Presigned PUT — the only browser-direct upload R2 supports. Signing
-      // ContentType binds the header into the signature, so the client must
-      // PUT with exactly this Content-Type or R2 rejects with 403.
+      // Presigned PUT — the only browser-direct upload R2 supports. The
+      // presigner hoists unsigned headers out of the signature by default, so
+      // content-type (and content-length when declared) are named explicitly
+      // in `signableHeaders`: the client must PUT with exactly these values or
+      // R2 rejects with 403 SignatureDoesNotMatch.
+      const signableHeaders = new Set<string>(['content-type']);
+      if (opts.contentLength !== undefined) signableHeaders.add('content-length');
       const url = await getSignedUrl(
         this.client,
         new PutObjectCommand({
           Bucket: this.bucket,
           Key: opts.key,
           ContentType: opts.contentType,
+          ...(opts.contentLength !== undefined ? { ContentLength: opts.contentLength } : {}),
         }),
-        { expiresIn: expiresInSec },
+        { expiresIn: expiresInSec, signableHeaders },
       );
       return {
         url,
@@ -308,6 +352,30 @@ export class R2Storage {
     } catch (cause) {
       throw new ExternalServiceError(SERVICE_NAME, 'failed to delete object', { key }, cause);
     }
+  }
+
+  /**
+   * HEAD a stored object. Returns its size and content type, or null when the
+   * object does not exist. Binding paths use this to verify an uploaded
+   * object before persisting its key (size ceiling, existence).
+   */
+  async headObject(key: string): Promise<ObjectHead | null> {
+    this.assertKey(key);
+    let out: HeadObjectCommandOutput;
+    try {
+      out = await this.client.send(new HeadObjectCommand({ Bucket: this.bucket, Key: key }));
+    } catch (err) {
+      if (isNotFoundError(err)) return null;
+      throw new ExternalServiceError(SERVICE_NAME, 'failed to head object', { key }, err);
+    }
+    // Fail closed: a HEAD without a size cannot prove the object fits the
+    // ceiling, so it is treated as an upstream fault rather than "small".
+    if (out.ContentLength === undefined) {
+      throw new ExternalServiceError(SERVICE_NAME, 'HeadObject returned no ContentLength', {
+        key,
+      });
+    }
+    return { contentLength: out.ContentLength, contentType: out.ContentType ?? null };
   }
 
   async objectExists(key: string): Promise<boolean> {

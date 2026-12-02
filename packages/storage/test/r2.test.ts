@@ -94,7 +94,48 @@ describe('R2Storage', () => {
       // content-type is bound into the signature so the client cannot store a
       // different type than it declared; it is surfaced as a required header.
       expect(presigned.headers['Content-Type']).toBe('text/plain');
-      expect(presigned.url).toContain('X-Amz-Signature=');
+      const signed = new URL(presigned.url).searchParams.get('X-Amz-SignedHeaders');
+      expect(signed?.split(';')).toEqual(['content-type', 'host']);
+    });
+
+    it('signs a declared exact content-length so R2 rejects any other body size', async () => {
+      const storage = new R2Storage(baseConfig);
+      const presigned = await storage.presignUpload({
+        key: 'uploads/sized.jpg',
+        contentType: 'image/jpeg',
+        contentLengthMax: 5 * 1024 * 1024,
+        contentLength: 1234,
+      });
+      const signed = new URL(presigned.url).searchParams.get('X-Amz-SignedHeaders');
+      expect(signed?.split(';')).toEqual(['content-length', 'content-type', 'host']);
+      // Browsers set Content-Length from the body; it is not an echo header.
+      expect(presigned.headers).toEqual({ 'Content-Type': 'image/jpeg' });
+    });
+
+    it('does not hoist a precomputed body checksum into the presigned URL', async () => {
+      const storage = new R2Storage(baseConfig);
+      const presigned = await storage.presignUpload({
+        key: 'uploads/crc.jpg',
+        contentType: 'image/jpeg',
+        contentLengthMax: 5 * 1024 * 1024,
+        contentLength: 99,
+      });
+      // A CRC32 of the empty presign-time body would make R2 reject the real PUT.
+      expect(presigned.url).not.toContain('x-amz-checksum');
+    });
+
+    it('rejects a declared contentLength above the ceiling or not a positive integer', async () => {
+      const storage = new R2Storage(baseConfig);
+      for (const contentLength of [5 * 1024 * 1024 + 1, 0, -5, 1.5]) {
+        await expect(
+          storage.presignUpload({
+            key: 'uploads/huge.jpg',
+            contentType: 'image/jpeg',
+            contentLengthMax: 5 * 1024 * 1024,
+            contentLength,
+          }),
+        ).rejects.toBeInstanceOf(ValidationError);
+      }
     });
 
     it('rejects an empty key with ValidationError', async () => {
@@ -289,6 +330,55 @@ describe('R2Storage', () => {
     it('rejects an empty key with ValidationError', async () => {
       const storage = new R2Storage(baseConfig);
       await expect(storage.deleteObject('')).rejects.toBeInstanceOf(ValidationError);
+    });
+  });
+
+  describe('headObject', () => {
+    it('returns size and content type of a stored object', async () => {
+      s3Mock.on(HeadObjectCommand).resolves({ ContentLength: 4321, ContentType: 'image/png' });
+      const storage = new R2Storage(baseConfig);
+      await expect(storage.headObject('uploads/abc.png')).resolves.toEqual({
+        contentLength: 4321,
+        contentType: 'image/png',
+      });
+    });
+
+    it('reports a missing content type as null', async () => {
+      s3Mock.on(HeadObjectCommand).resolves({ ContentLength: 10 });
+      const storage = new R2Storage(baseConfig);
+      await expect(storage.headObject('uploads/abc.png')).resolves.toEqual({
+        contentLength: 10,
+        contentType: null,
+      });
+    });
+
+    it('returns null for a missing object', async () => {
+      s3Mock
+        .on(HeadObjectCommand)
+        .rejects(Object.assign(new Error('nf'), { name: 'NotFound', $metadata: {} }));
+      const storage = new R2Storage(baseConfig);
+      await expect(storage.headObject('uploads/missing.png')).resolves.toBeNull();
+    });
+
+    it('fails closed when HEAD returns no size', async () => {
+      s3Mock.on(HeadObjectCommand).resolves({});
+      const storage = new R2Storage(baseConfig);
+      await expect(storage.headObject('uploads/abc.png')).rejects.toBeInstanceOf(
+        ExternalServiceError,
+      );
+    });
+
+    it('wraps other errors in ExternalServiceError', async () => {
+      s3Mock.on(HeadObjectCommand).rejects(new Error('timeout'));
+      const storage = new R2Storage(baseConfig);
+      await expect(storage.headObject('uploads/abc.png')).rejects.toBeInstanceOf(
+        ExternalServiceError,
+      );
+    });
+
+    it('rejects an empty key with ValidationError', async () => {
+      const storage = new R2Storage(baseConfig);
+      await expect(storage.headObject('')).rejects.toBeInstanceOf(ValidationError);
     });
   });
 
