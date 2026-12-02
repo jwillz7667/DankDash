@@ -97,6 +97,25 @@ Privileged roles = `manager`, `owner`, `admin`, `superadmin` (budtender, custome
 - `POST /v1/vendor/orders/:id/cancel` body `{ reason }` fires `STORE_CANCEL`.
 - `POST /v1/driver/orders/:id/id-scan-session` returns `409 ID_SCAN_ATTEMPTS_EXHAUSTED` after 3
   failed attempts per order; the client then offers only "Return to dispensary".
+- iOS sends the return `reason` as free text (≤ 280 chars, currently
+  `"ID verification did not pass at handoff"`) and treats any 2xx as success, so the server
+  schema should be `z.string().min(1).max(280)` (not an enum) and the response body is free.
+
+## iOS hosts and Aeropay return page (owner: ios; consumer: checkout-web)
+
+- Both iOS apps read their hosts from `DankDash/Config/{Debug,Release}.xcconfig` (the driver app
+  includes the same files). Release: API `dankdashapi-production.up.railway.app`, realtime
+  `dankdashrealtime-production.up.railway.app`, checkout `app.dankdash.com`, CDN
+  `cdn.dankdash.business` (one CDN host for both apps).
+- The consumer Aeropay link (`POST /v1/payment-methods/aeropay/link`) and the driver bank link
+  both send `returnUrl = <checkout-web origin>/payment-methods/linked`
+  (`https://app.dankdash.com/payment-methods/linked` in Release,
+  `http://localhost:3002/payment-methods/linked` in Debug). **checkout-web must serve a static,
+  unauthenticated page at `/payment-methods/linked`** ("Bank account linked, return to the
+  app"); nothing served it before. The webhook stays the source of truth.
+- The checkout handoff `exchangeUrl` must be on the host of the API's `CHECKOUT_BASE_URL`, which
+  must equal the iOS checkout host above; iOS refuses to open any other host. Aeropay hosted
+  pages must be on `aeropay.com` (or a subdomain), Persona pages on `withpersona.com`.
 
 ## Order events (owner: order-events)
 

@@ -1,0 +1,24 @@
+// Debug configuration for both iOS apps (DankDasher includes this file).
+// Points at the local stack: `docker compose up` plus
+// `pnpm --filter @dankdash/api dev` (port 3000),
+// `pnpm --filter @dankdash/realtime dev` (port 4000) and
+// `pnpm --filter @dankdash/checkout-web dev` (port 3002).
+//
+// `//` starts a comment in an xcconfig, so every URL is written with `$()`
+// between the two slashes.
+
+DANKDASH_API_BASE_URL = http:/$()/localhost:3000
+DANKDASH_REALTIME_BASE_URL = http:/$()/localhost:4000
+DANKDASH_CHECKOUT_BASE_URL = http:/$()/localhost:3002/checkout
+// Aeropay redirects here after the hosted bank-link flow (consumer and
+// driver). checkout-web serves the page.
+DANKDASH_PAYMENT_LINK_RETURN_URL = http:/$()/localhost:3002/payment-methods/linked
+// One CDN host for both apps and every configuration: catalog images are
+// public, read-only objects.
+DANKDASH_CDN_BASE_URL = https:/$()/cdn.dankdash.business
+// Hosts the in-app Safari sheet may open (comma-separated; subdomains
+// included). The checkout host comes from DANKDASH_CHECKOUT_BASE_URL.
+DANKDASH_AEROPAY_HOSTS = aeropay.com
+DANKDASH_PERSONA_HOSTS = withpersona.com
+// Plain http is accepted for loopback hosts only, and only here.
+DANKDASH_ALLOW_LOOPBACK_HTTP = YES

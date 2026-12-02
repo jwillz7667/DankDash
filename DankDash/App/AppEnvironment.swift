@@ -9,16 +9,15 @@ import DankDashFeatures
 /// helper so the @main entrypoint can register the live closure-backed
 /// dependencies the reducers consume via `@Dependency`.
 ///
-/// Apple §10.4 constraint: this app is menu-only. Checkout redirects to
-/// a Safari view on `app.dankdash.com`. The `checkoutBaseURL` here is
-/// declared today so when Phase 18 wires the SFSafariViewController
-/// handoff, the URL is already centralized — no consumer-app code path
-/// should ever build a checkout surface.
+/// Hosts come from ``AppConfiguration``: `DankDash/Config/Debug.xcconfig`
+/// (local stack) or `Release.xcconfig` (production), surfaced through
+/// `$(VAR)` entries in `Info.plist`. Nothing is compiled in.
+///
+/// Apple §10.4 constraint: this app is menu-only. Checkout opens a Safari
+/// view on the checkout web host, and only that host (see
+/// ``AppConfiguration/checkoutURLPolicy``).
 struct AppEnvironment {
-  let apiBaseURL: URL
-  let realtimeBaseURL: URL
-  let checkoutBaseURL: URL
-  let cdnBaseURL: URL?
+  let configuration: AppConfiguration
   let keychain: KeychainStore
   /// Process-lifetime in-memory home of the refresh token, shared by the
   /// interceptor and `TokenStore.live` so a hot session skips the keychain
@@ -40,10 +39,7 @@ struct AppEnvironment {
   let pushRegistrar: PushTokenRegistrar
 
   static let live: AppEnvironment = {
-    let base = Self.resolvedAPIBaseURL()
-    let realtime = Self.resolvedRealtimeBaseURL()
-    let checkout = Self.resolvedCheckoutBaseURL()
-    let cdn = Self.resolvedCDNBaseURL()
+    let configuration = loadConfiguration()
     let keychain = KeychainStore(service: "com.dankdash.consumer.auth")
     let sessionTokenCache = SessionTokenCache()
     let interceptor = KeychainAuthInterceptor(
@@ -53,7 +49,7 @@ struct AppEnvironment {
     )
     let sessionEvents = SessionEventBroadcaster()
     let apiClient = APIClient(
-      baseURL: base,
+      baseURL: configuration.apiBaseURL,
       session: URLSession(configuration: .ephemeral),
       interceptor: interceptor,
       sessionEvents: sessionEvents
@@ -64,10 +60,7 @@ struct AppEnvironment {
       apiClient: apiClient
     )
     return AppEnvironment(
-      apiBaseURL: base,
-      realtimeBaseURL: realtime,
-      checkoutBaseURL: checkout,
-      cdnBaseURL: cdn,
+      configuration: configuration,
       keychain: keychain,
       sessionTokenCache: sessionTokenCache,
       interceptor: interceptor,
@@ -76,6 +69,17 @@ struct AppEnvironment {
       pushRegistrar: pushRegistrar
     )
   }()
+
+  /// A missing or malformed host is a build defect (the xcconfig is not
+  /// attached, or a value is wrong). Stop at launch instead of guessing a
+  /// host: a guess is how Debug builds ended up talking to production.
+  private static func loadConfiguration() -> AppConfiguration {
+    do {
+      return try AppConfiguration.load(from: Bundle.main.infoDictionary ?? [:])
+    } catch {
+      fatalError("DankDash build configuration is invalid: \(error)")
+    }
+  }
 
   func prepareDependencies(_ dependencies: inout DependencyValues) {
     dependencies.authAPIClient = .live(apiClient: apiClient)
@@ -91,7 +95,7 @@ struct AppEnvironment {
     dependencies.catalogCacheClient = .live()
     dependencies.locationClient = .live
     dependencies.documentDownloadClient = .live
-    dependencies.cdnBaseURL = cdnBaseURL
+    dependencies.cdnBaseURL = configuration.cdnBaseURL
 
     // Phase-18 additions: cart + orders + addresses + handoff +
     // realtime + storage + URL opener + map + push. Every reducer
@@ -103,20 +107,30 @@ struct AppEnvironment {
     dependencies.meAPIClient = .live(apiClient: apiClient)
     dependencies.addressAPIClient = .live(apiClient: apiClient)
     dependencies.favoritesAPIClient = .live(apiClient: apiClient)
+    // Aeropay redirects to a checkout-web page when the hosted bank-link
+    // flow finishes; the `bank_account.linked` webhook is the source of
+    // truth, the page only has to exist.
     dependencies.paymentMethodAPIClient = .live(
       apiClient: apiClient,
-      returnURL: Self.resolvedPaymentLinkReturnURL()
+      returnURL: configuration.paymentLinkReturnURL,
+      hostedURLPolicy: configuration.aeropayURLPolicy
     )
     dependencies.notificationPreferencesAPIClient = .live(apiClient: apiClient)
-    dependencies.handoffAPIClient = .live(apiClient: apiClient)
-    dependencies.kycAPIClient = .live(apiClient: apiClient)
+    dependencies.handoffAPIClient = .live(
+      apiClient: apiClient,
+      exchangeURLPolicy: configuration.checkoutURLPolicy
+    )
+    dependencies.kycAPIClient = .live(
+      apiClient: apiClient,
+      inquiryURLPolicy: configuration.personaURLPolicy
+    )
     // `validAccessToken()` (not a raw Keychain read): the Socket.io
     // handshake replays whatever token it was handed, with no 401-retry
     // layer, so a JWT past its 15-min TTL must be refreshed *before*
     // the handshake — otherwise the `/customer` middleware rejects with
     // TOKEN_EXPIRED every time a tracking screen opens late.
     dependencies.realtimeClient = .live(
-      baseURL: realtimeBaseURL,
+      baseURL: configuration.realtimeBaseURL,
       accessToken: { [apiClient] in try await apiClient.validAccessToken() }
     )
     dependencies.orderCacheClient = .live()
@@ -125,73 +139,5 @@ struct AppEnvironment {
     dependencies.mapClient = .live
     dependencies.pushNotificationClient = .live
     dependencies.geocodingClient = .live
-  }
-
-  /// API base URL is overridable via the `DANKDASH_API_BASE_URL`
-  /// Info.plist key so CI + staging builds can point at a different
-  /// host without recompiling. Falls back to production for Release
-  /// and the local dev API for Debug.
-  private static func resolvedAPIBaseURL() -> URL {
-    if let override = Bundle.main.object(forInfoDictionaryKey: "DANKDASH_API_BASE_URL") as? String,
-       let url = URL(string: override) {
-      return url
-    }
-    #if DEBUG
-    return URL(string: "http://localhost:3000")!
-    #else
-    return URL(string: "https://api.dankdash.com")!
-    #endif
-  }
-
-  private static func resolvedCheckoutBaseURL() -> URL {
-    if let override = Bundle.main.object(forInfoDictionaryKey: "DANKDASH_CHECKOUT_BASE_URL") as? String,
-       let url = URL(string: override) {
-      return url
-    }
-    return URL(string: "https://app.dankdash.com/checkout")!
-  }
-
-  /// Absolute URL Aeropay redirects to after the user finishes the hosted
-  /// bank-link flow. The SFSafariViewController flow doesn't intercept the
-  /// redirect — the `bank_account.linked` webhook is the source of truth —
-  /// so this just needs to be a real landing page on the app web host.
-  /// Overridable via the `DANKDASH_PAYMENT_LINK_RETURN_URL` Info.plist key
-  /// so staging / preview builds can point at a non-production host.
-  private static func resolvedPaymentLinkReturnURL() -> URL {
-    if let override = Bundle.main.object(
-      forInfoDictionaryKey: "DANKDASH_PAYMENT_LINK_RETURN_URL"
-    ) as? String, let url = URL(string: override) {
-      return url
-    }
-    return URL(string: "https://app.dankdash.com/payment-methods/linked")!
-  }
-
-  /// Socket.io endpoint for ``RealtimeClient``. Debug builds default to
-  /// the local realtime server (`apps/realtime` on port 8081);
-  /// production uses `wss://realtime.dankdash.com`. The
-  /// `DANKDASH_REALTIME_BASE_URL` Info.plist key allows staging /
-  /// preview builds to point at a non-default host.
-  private static func resolvedRealtimeBaseURL() -> URL {
-    if let override = Bundle.main.object(forInfoDictionaryKey: "DANKDASH_REALTIME_BASE_URL") as? String,
-       let url = URL(string: override) {
-      return url
-    }
-    #if DEBUG
-    return URL(string: "http://localhost:8081")!
-    #else
-    return URL(string: "https://realtime.dankdash.com")!
-    #endif
-  }
-
-  /// CDN base URL used for image / document composition. Overridable
-  /// via the `DANKDASH_CDN_BASE_URL` Info.plist key. A nil result means
-  /// the CDN isn't configured — views degrade to placeholder graphics
-  /// and the COA flow surfaces a typed error.
-  private static func resolvedCDNBaseURL() -> URL? {
-    if let override = Bundle.main.object(forInfoDictionaryKey: "DANKDASH_CDN_BASE_URL") as? String,
-       let url = URL(string: override) {
-      return url
-    }
-    return URL(string: "https://cdn.dankdash.com")
   }
 }

@@ -6,20 +6,22 @@ import DankDashFeatures
 
 /// Composition root for the DankDasher driver app. Mirrors the
 /// consumer's `AppEnvironment` shape — one shared `APIClient` with the
-/// production `LiveAuthInterceptor` and a per-target Keychain service
+/// shared `KeychainAuthInterceptor` and a per-target Keychain service
 /// name — and adds the driver-specific live bindings (location,
 /// battery, shift, heatmap, onboarding, document picker, session/draft
 /// stores). The reducers consume these via `@Dependency` so the
 /// composition is the only place that knows the live wiring.
+///
+/// Hosts come from ``AppConfiguration`` (`DankDasher/Config/*.xcconfig`,
+/// which include the consumer app's files so both apps share one set of
+/// hosts, CDN included).
 ///
 /// Keychain service is `com.dankdash.driver.auth` so a consumer app
 /// session on the same device doesn't collide with a driver session.
 /// The two binaries can both be installed during dogfooding without
 /// either flushing the other's tokens.
 struct AppEnvironment {
-  let apiBaseURL: URL
-  let realtimeBaseURL: URL
-  let cdnBaseURL: URL?
+  let configuration: AppConfiguration
   let keychain: KeychainStore
   /// Process-lifetime in-memory home of the refresh token, shared by the
   /// interceptor and `TokenStore.live` so a hot session skips the keychain
@@ -41,9 +43,7 @@ struct AppEnvironment {
   let pushRegistrar: PushTokenRegistrar
 
   static let live: AppEnvironment = {
-    let base = Self.resolvedAPIBaseURL()
-    let realtime = Self.resolvedRealtimeBaseURL()
-    let cdn = Self.resolvedCDNBaseURL()
+    let configuration = loadConfiguration()
     let keychain = KeychainStore(service: "com.dankdash.driver.auth")
     let sessionTokenCache = SessionTokenCache()
     let interceptor = KeychainAuthInterceptor(
@@ -53,7 +53,7 @@ struct AppEnvironment {
     )
     let sessionEvents = SessionEventBroadcaster()
     let apiClient = APIClient(
-      baseURL: base,
+      baseURL: configuration.apiBaseURL,
       session: URLSession(configuration: .ephemeral),
       interceptor: interceptor,
       sessionEvents: sessionEvents
@@ -64,9 +64,7 @@ struct AppEnvironment {
       apiClient: apiClient
     )
     return AppEnvironment(
-      apiBaseURL: base,
-      realtimeBaseURL: realtime,
-      cdnBaseURL: cdn,
+      configuration: configuration,
       keychain: keychain,
       sessionTokenCache: sessionTokenCache,
       interceptor: interceptor,
@@ -88,7 +86,7 @@ struct AppEnvironment {
       unregisterPushToken: { [pushRegistrar] in await pushRegistrar.unregister() },
       forgetPushToken: { [pushRegistrar] in await pushRegistrar.forget() }
     )
-    dependencies.cdnBaseURL = cdnBaseURL
+    dependencies.cdnBaseURL = configuration.cdnBaseURL
 
     // Driver-specific read/write surface (Phase 8 + Phase 20 endpoints).
     dependencies.driverAppAPIClient = .live(apiClient: apiClient)
@@ -104,9 +102,13 @@ struct AppEnvironment {
     dependencies.driverOrdersAPIClient = .live(apiClient: apiClient)
     dependencies.driverIDScanAPIClient = .live(apiClient: apiClient)
     dependencies.driverCashoutAPIClient = .live(apiClient: apiClient)
+    // Aeropay redirects to a checkout-web page when the hosted bank-link
+    // flow finishes (the old dasher.dankdash.com path was served by
+    // nothing); the `bank_account.linked` webhook is the source of truth.
     dependencies.driverPayoutAccountAPIClient = .live(
       apiClient: apiClient,
-      returnURL: Self.resolvedBankLinkReturnURL()
+      returnURL: configuration.paymentLinkReturnURL,
+      hostedURLPolicy: configuration.aeropayURLPolicy
     )
     dependencies.hapticsClient = .live
 
@@ -143,7 +145,7 @@ struct AppEnvironment {
     // the handshake — a mid-shift route open would otherwise bounce off
     // the `/driver` middleware with TOKEN_EXPIRED.
     dependencies.driverRealtimeClient = .live(
-      baseURL: realtimeBaseURL,
+      baseURL: configuration.realtimeBaseURL,
       accessToken: { [apiClient] in try await apiClient.validAccessToken() }
     )
 
@@ -154,59 +156,14 @@ struct AppEnvironment {
     dependencies.pushNotificationClient = .live
   }
 
-  /// API base URL is overridable via the `DANKDASH_API_BASE_URL`
-  /// Info.plist key so CI + staging builds can point at a different
-  /// host without recompiling. Falls back to production for Release
-  /// and the local dev API for Debug.
-  private static func resolvedAPIBaseURL() -> URL {
-    if let override = Bundle.main.object(forInfoDictionaryKey: "DANKDASH_API_BASE_URL") as? String,
-       let url = URL(string: override) {
-      return url
+  /// A missing or malformed host is a build defect (the xcconfig is not
+  /// attached, or a value is wrong). Stop at launch instead of guessing a
+  /// host: a guess is how Debug builds ended up talking to production.
+  private static func loadConfiguration() -> AppConfiguration {
+    do {
+      return try AppConfiguration.load(from: Bundle.main.infoDictionary ?? [:])
+    } catch {
+      fatalError("DankDasher build configuration is invalid: \(error)")
     }
-    #if DEBUG
-    return URL(string: "http://localhost:3000")!
-    #else
-    return URL(string: "https://api.dankdash.com")!
-    #endif
-  }
-
-  /// Socket.io endpoint for the `/driver` realtime namespace (Phase 22
-  /// activates it). The URL is resolved at composition time so the
-  /// Phase 20 client can pick it up without a second config pass.
-  private static func resolvedRealtimeBaseURL() -> URL {
-    if let override = Bundle.main.object(forInfoDictionaryKey: "DANKDASH_REALTIME_BASE_URL") as? String,
-       let url = URL(string: override) {
-      return url
-    }
-    #if DEBUG
-    return URL(string: "http://localhost:8081")!
-    #else
-    return URL(string: "https://realtime.dankdash.com")!
-    #endif
-  }
-
-  /// Absolute URL Aeropay redirects to after the driver finishes the hosted
-  /// bank-link flow. Overridable via `DANKDASH_BANK_LINK_RETURN_URL` so
-  /// staging can point at a different host; defaults to the driver web host.
-  /// The page itself just needs to exist for Safari to land on — the actual
-  /// state change happens server-side via the `bank_account.linked` webhook.
-  private static func resolvedBankLinkReturnURL() -> URL {
-    if let override = Bundle.main.object(forInfoDictionaryKey: "DANKDASH_BANK_LINK_RETURN_URL") as? String,
-       let url = URL(string: override) {
-      return url
-    }
-    return URL(string: "https://dasher.dankdash.com/payouts/bank/return")!
-  }
-
-  /// CDN base URL — same R2 bucket as the consumer app. Overridable
-  /// via `DANKDASH_CDN_BASE_URL`. `nil` means the CDN is not
-  /// configured for this build; downstream views degrade to
-  /// placeholders.
-  private static func resolvedCDNBaseURL() -> URL? {
-    if let override = Bundle.main.object(forInfoDictionaryKey: "DANKDASH_CDN_BASE_URL") as? String,
-       let url = URL(string: override) {
-      return url
-    }
-    return URL(string: "https://cdn.dankdash.com")
   }
 }

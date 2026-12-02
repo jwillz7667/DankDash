@@ -38,11 +38,12 @@ public struct CheckoutHandoffResponseDTO: Decodable, Sendable, Equatable {
 }
 
 public extension CheckoutHandoffResponseDTO {
-  /// Lossy projection — returns nil on a malformed URL or unparseable
-  /// expiry. The caller surfaces the failure as "checkout temporarily
-  /// unavailable, try again" rather than handing Safari a bad URL.
-  func toDomain() -> HandoffToken? {
-    guard let parsedURL = URL(string: exchangeUrl) else { return nil }
+  /// Lossy projection — returns nil on a URL the policy rejects
+  /// (non-https, not the checkout host) or an unparseable expiry. The
+  /// caller surfaces the failure as "checkout temporarily unavailable,
+  /// try again" rather than handing Safari a bad URL.
+  func toDomain(policy: ExternalURLPolicy = .httpsOnly) -> HandoffToken? {
+    guard let parsedURL = policy.validate(exchangeUrl) else { return nil }
     guard let parsedExpiresAt = CatalogWire.parseISO8601(expiresAt) else { return nil }
     return HandoffToken(
       token: handoffToken,

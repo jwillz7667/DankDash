@@ -102,10 +102,11 @@ public struct AeropayLinkSessionResponseDTO: Decodable, Sendable, Equatable {
     self.expiresAt = expiresAt
   }
 
-  /// `nil` if the hosted URL isn't a valid absolute URL or the expiry
-  /// timestamp is malformed — the caller treats that as a link failure.
-  public func toDomain() -> AeropayLinkSession? {
-    guard let url = URL(string: hostedUrl), url.scheme != nil else { return nil }
+  /// `nil` if the hosted URL fails the policy (non-https, unexpected host)
+  /// or the expiry timestamp is malformed — the caller treats that as a
+  /// link failure.
+  public func toDomain(policy: ExternalURLPolicy = .httpsOnly) -> AeropayLinkSession? {
+    guard let url = policy.validate(hostedUrl) else { return nil }
     guard let expires = CatalogWire.parseISO8601(expiresAt) else { return nil }
     return AeropayLinkSession(id: id, hostedUrl: url, expiresAt: expires)
   }

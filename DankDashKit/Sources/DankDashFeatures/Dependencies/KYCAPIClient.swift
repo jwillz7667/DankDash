@@ -28,12 +28,16 @@ public struct KYCAPIClient: Sendable {
 }
 
 public extension KYCAPIClient {
-  /// Production binding.
-  static func live(apiClient: APIClient) -> KYCAPIClient {
+  /// Production binding. `inquiryURLPolicy` restricts the Persona URL the
+  /// Safari sheet may open.
+  static func live(
+    apiClient: APIClient,
+    inquiryURLPolicy: ExternalURLPolicy = .httpsOnly
+  ) -> KYCAPIClient {
     KYCAPIClient(
       startInquiry: {
         let dto = try await apiClient.send(KYCEndpoints.start())
-        guard let inquiry = dto.toDomain() else {
+        guard let inquiry = dto.toDomain(policy: inquiryURLPolicy) else {
           throw KYCAPIError.malformedPayload("KYCInquiry")
         }
         return inquiry

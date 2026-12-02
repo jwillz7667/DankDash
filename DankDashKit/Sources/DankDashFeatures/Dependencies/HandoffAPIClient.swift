@@ -23,8 +23,12 @@ public struct HandoffAPIClient: Sendable {
 }
 
 public extension HandoffAPIClient {
-  /// Production binding.
-  static func live(apiClient: APIClient) -> HandoffAPIClient {
+  /// Production binding. `exchangeURLPolicy` pins the Safari exchange URL
+  /// to the configured checkout host.
+  static func live(
+    apiClient: APIClient,
+    exchangeURLPolicy: ExternalURLPolicy = .httpsOnly
+  ) -> HandoffAPIClient {
     HandoffAPIClient(
       createCheckoutHandoff: { cartId, deliveryAddressId, driverTipCents in
         let body = CheckoutHandoffRequestDTO(
@@ -35,7 +39,7 @@ public extension HandoffAPIClient {
         let dto = try await apiClient.send(
           AuthHandoffEndpoints.createCheckoutHandoff(body: body)
         )
-        guard let token = dto.toDomain() else {
+        guard let token = dto.toDomain(policy: exchangeURLPolicy) else {
           throw HandoffAPIError.malformedPayload("HandoffToken")
         }
         return token
