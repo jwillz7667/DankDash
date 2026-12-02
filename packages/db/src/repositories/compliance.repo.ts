@@ -396,6 +396,28 @@ export class AgeVerificationsRepository extends BaseRepository {
    * INSERT a no-op. Returns the existing row when a conflict happens so
    * the caller doesn't need a second SELECT.
    */
+  /**
+   * Failed verification attempts recorded against one order in one
+   * context — every Veriff session that ended in anything but `passed`
+   * (declined, resubmission, expired, or a server-side identity refusal)
+   * leaves exactly one `passed = false` row, keyed unique on the provider
+   * session id. The door ID-scan attempt cap (audit M-24) reads this
+   * count server-side; served by `age_verifications_order_idx`.
+   */
+  async countFailedForOrder(orderId: string, context: VerificationContext): Promise<number> {
+    const [row] = await this.db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(ageVerifications)
+      .where(
+        and(
+          eq(ageVerifications.orderId, orderId),
+          eq(ageVerifications.context, context),
+          eq(ageVerifications.passed, false),
+        ),
+      );
+    return row?.count ?? 0;
+  }
+
   async recordIdempotent(
     input: Omit<NewAgeVerification, 'id'> & { readonly id?: string },
   ): Promise<AgeVerification> {

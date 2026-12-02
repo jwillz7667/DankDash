@@ -1,0 +1,256 @@
+/**
+ * Driver-lifecycle remediation (audit 2026-12-02 C-1, H-12, L-1, M-24) at
+ * the repository + migration layer, against real Postgres:
+ *
+ *   - `DriversRepository.releaseFromOrder` clears the assignment and
+ *     returns the driver to a dispatchable status in one conditional
+ *     UPDATE, and refuses (no-op) when the driver no longer holds the
+ *     order.
+ *   - `DriversRepository.claimProximity` reports ST_DWithin + location
+ *     freshness for an open-pool claim.
+ *   - `OrderInventoryRestorationsRepository.restoreForOrder` puts stock
+ *     back exactly once per order.
+ *   - `AgeVerificationsRepository.countFailedForOrder` counts only failed
+ *     rows for the order + context.
+ *   - The 0030 data repair releases drivers wedged on terminal orders.
+ */
+import { readFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { beforeEach, describe, expect, it } from 'vitest';
+import {
+  AgeVerificationsRepository,
+  DriversRepository,
+  OrderInventoryRestorationsRepository,
+  OrdersRepository,
+  newId,
+  stableUuid,
+} from '../../src/index.js';
+import { getPool, seedDefault } from '../setup.js';
+
+const ALICE = stableUuid('user', 'customer-1');
+const MPLS = stableUuid('dispensary', 'mpls');
+const ADDR_ALICE = stableUuid('address', 'addr-alice-home');
+const DRIVER_1 = stableUuid('driver', 'driver-record-1');
+const DRIVER_1_USER = stableUuid('user', 'driver-1');
+const DRIVER_2 = stableUuid('driver', 'driver-record-2');
+const LISTING = stableUuid('listing', 'mpls-p-flower-bg-2');
+
+async function insertOrder(status: string, driverUserId: string | null = null): Promise<string> {
+  const pool = getPool();
+  const id = newId();
+  const shortCode = `D${String(Math.floor(Math.random() * 100_000)).padStart(5, '0')}`;
+  await pool.sql`
+    INSERT INTO orders (
+      id, short_code, user_id, dispensary_id, delivery_address_id, driver_id,
+      status, subtotal_cents, cannabis_tax_cents, sales_tax_cents,
+      delivery_fee_cents, total_cents,
+      compliance_check_payload, delivery_address_snapshot
+    )
+    VALUES (
+      ${id}, ${shortCode}, ${ALICE}, ${MPLS}, ${ADDR_ALICE}, ${driverUserId},
+      ${status}::order_status, 1000, 100, 100, 0, 1200,
+      '{}'::jsonb, '{}'::jsonb
+    )
+  `;
+  return id;
+}
+
+async function driverRow(
+  id: string,
+): Promise<{ current_order_id: string | null; current_status: string }> {
+  const [row] = await getPool().sql<{ current_order_id: string | null; current_status: string }[]>`
+    SELECT current_order_id, current_status FROM drivers WHERE id = ${id}
+  `;
+  if (row === undefined) throw new TypeError(`driver ${id} missing`);
+  return row;
+}
+
+async function quantityOf(listingId: string): Promise<number> {
+  const [row] = await getPool().sql<{ quantity_available: number }[]>`
+    SELECT quantity_available FROM dispensary_listings WHERE id = ${listingId}
+  `;
+  if (row === undefined) throw new TypeError(`listing ${listingId} missing`);
+  return row.quantity_available;
+}
+
+describe('driver lifecycle repositories', () => {
+  beforeEach(async () => {
+    await seedDefault();
+  }, 60_000);
+
+  describe('DriversRepository.releaseFromOrder', () => {
+    it('clears current_order_id and sets the status in one conditional update', async () => {
+      const pool = getPool();
+      const repo = new DriversRepository(pool.db);
+      const orderId = await insertOrder('id_scan_passed', DRIVER_1_USER);
+      await repo.setCurrentOrder(DRIVER_1, orderId);
+      await repo.setStatus(DRIVER_1, 'en_route_dropoff');
+
+      expect(await repo.releaseFromOrder(DRIVER_1, orderId)).toBe(true);
+      expect(await driverRow(DRIVER_1)).toEqual({
+        current_order_id: null,
+        current_status: 'online',
+      });
+    });
+
+    it('is a no-op when the driver no longer holds that order', async () => {
+      const pool = getPool();
+      const repo = new DriversRepository(pool.db);
+      const stale = await insertOrder('delivered', DRIVER_1_USER);
+      const current = await insertOrder('en_route_pickup', DRIVER_1_USER);
+      await repo.setCurrentOrder(DRIVER_1, current);
+      await repo.setStatus(DRIVER_1, 'en_route_pickup');
+
+      expect(await repo.releaseFromOrder(DRIVER_1, stale)).toBe(false);
+      expect(await driverRow(DRIVER_1)).toEqual({
+        current_order_id: current,
+        current_status: 'en_route_pickup',
+      });
+    });
+  });
+
+  describe('DriversRepository.claimProximity', () => {
+    it('reports in-range + freshness against the order dispensary', async () => {
+      const pool = getPool();
+      const repo = new DriversRepository(pool.db);
+      const orderId = await insertOrder('awaiting_driver');
+      const [disp] = await pool.sql<{ lng: number; lat: number }[]>`
+        SELECT ST_X(location::geometry) AS lng, ST_Y(location::geometry) AS lat
+        FROM dispensaries WHERE id = ${MPLS}
+      `;
+      const recordedAt = new Date('2026-06-01T12:00:00Z');
+      await repo.updateLocation(
+        DRIVER_1,
+        { type: 'Point', coordinates: [disp!.lng + 0.001, disp!.lat] },
+        recordedAt,
+      );
+      // ~2 degrees of longitude away: far outside a 10-mile radius.
+      await repo.updateLocation(
+        DRIVER_2,
+        { type: 'Point', coordinates: [disp!.lng + 2, disp!.lat] },
+        recordedAt,
+      );
+
+      const near = await repo.claimProximity(DRIVER_1, orderId, 16_093);
+      expect(near).toEqual({ withinRadius: true, locationUpdatedAt: recordedAt });
+      const far = await repo.claimProximity(DRIVER_2, orderId, 16_093);
+      expect(far?.withinRadius).toBe(false);
+    });
+
+    it('treats a driver with no stored location as out of range, and a missing order as null', async () => {
+      const repo = new DriversRepository(getPool().db);
+      const orderId = await insertOrder('awaiting_driver');
+      expect(await repo.claimProximity(DRIVER_1, orderId, 16_093)).toEqual({
+        withinRadius: false,
+        locationUpdatedAt: null,
+      });
+      expect(await repo.claimProximity(DRIVER_1, newId(), 16_093)).toBeNull();
+    });
+  });
+
+  describe('OrderInventoryRestorationsRepository.restoreForOrder', () => {
+    it('restores each line once, and a second call is a no-op', async () => {
+      const pool = getPool();
+      const orderId = await insertOrder('accepted');
+      await pool.sql`
+        INSERT INTO order_items (order_id, listing_id, product_snapshot, quantity,
+                                 unit_price_cents, line_subtotal_cents, thc_mg_total,
+                                 cannabis_tax_cents, sales_tax_cents)
+        VALUES (${orderId}, ${LISTING}, '{}'::jsonb, 3, 1000, 3000, '0', 0, 0)
+      `;
+      const before = await quantityOf(LISTING);
+      const orders = new OrdersRepository(pool.db);
+      await orders.applyTransition(orderId, () => ({
+        toStatus: 'canceled',
+        eventType: 'STORE_CANCEL',
+        actorRole: 'vendor',
+      }));
+
+      const repo = new OrderInventoryRestorationsRepository(pool.db);
+      expect(await repo.restoreForOrder(orderId, 'canceled')).toBe(true);
+      expect(await quantityOf(LISTING)).toBe(before + 3);
+      expect(await repo.restoreForOrder(orderId, 'canceled')).toBe(false);
+      expect(await quantityOf(LISTING)).toBe(before + 3);
+    });
+  });
+
+  describe('AgeVerificationsRepository.countFailedForOrder', () => {
+    it('counts failed delivery_handoff rows for that order only', async () => {
+      const pool = getPool();
+      const repo = new AgeVerificationsRepository(pool.db);
+      const orderId = await insertOrder('id_scan_failed', DRIVER_1_USER);
+      const other = await insertOrder('id_scan_failed', DRIVER_1_USER);
+      const base = {
+        userId: ALICE,
+        context: 'delivery_handoff' as const,
+        provider: 'veriff',
+        passedAt: null,
+        failureReason: 'declined',
+      };
+      await repo.recordIdempotent({ ...base, orderId, providerSessionId: 'a', passed: false });
+      await repo.recordIdempotent({ ...base, orderId, providerSessionId: 'b', passed: false });
+      await repo.recordIdempotent({
+        ...base,
+        orderId,
+        providerSessionId: 'c',
+        passed: true,
+        passedAt: new Date(),
+        failureReason: null,
+      });
+      await repo.recordIdempotent({
+        ...base,
+        orderId: other,
+        providerSessionId: 'd',
+        passed: false,
+      });
+
+      expect(await repo.countFailedForOrder(orderId, 'delivery_handoff')).toBe(2);
+      expect(await repo.countFailedForOrder(orderId, 'signup')).toBe(0);
+    });
+  });
+
+  describe('0030 wedged-driver data repair', () => {
+    it('releases drivers stuck on terminal orders and leaves active assignments alone', async () => {
+      const pool = getPool();
+      const repo = new DriversRepository(pool.db);
+      const delivered = await insertOrder('delivered', DRIVER_1_USER);
+      await repo.setCurrentOrder(DRIVER_1, delivered);
+      await repo.setStatus(DRIVER_1, 'en_route_pickup');
+      await pool.sql`
+        INSERT INTO driver_shifts (driver_id, started_at) VALUES (${DRIVER_1}, now())
+      `;
+      const active = await insertOrder('en_route_dropoff', stableUuid('user', 'driver-2'));
+      await repo.setCurrentOrder(DRIVER_2, active);
+      await repo.setStatus(DRIVER_2, 'en_route_dropoff');
+      const driver3 = stableUuid('driver', 'driver-record-3');
+      await repo.setStatus(driver3, 'en_route_dropoff');
+
+      await pool.sql.unsafe(await repairStatement());
+
+      expect(await driverRow(DRIVER_1)).toEqual({
+        current_order_id: null,
+        current_status: 'online',
+      });
+      expect(await driverRow(DRIVER_2)).toEqual({
+        current_order_id: active,
+        current_status: 'en_route_dropoff',
+      });
+      // No open shift: released to offline.
+      expect(await driverRow(driver3)).toEqual({
+        current_order_id: null,
+        current_status: 'offline',
+      });
+    });
+  });
+});
+
+/** The data-repair UPDATE from the 0030 migration, re-run verbatim. */
+async function repairStatement(): Promise<string> {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const file = join(here, '../../src/migrations/0030_driver_lifecycle.sql');
+  const statements = (await readFile(file, 'utf8')).split('--> statement-breakpoint');
+  const repair = statements.find((s) => s.includes('UPDATE "drivers"'));
+  if (repair === undefined) throw new TypeError('0030 repair statement not found');
+  return repair;
+}

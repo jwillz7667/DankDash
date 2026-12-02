@@ -105,3 +105,13 @@ Privileged roles = `manager`, `owner`, `admin`, `superadmin` (budtender, custome
   post-commit and marks the row dispatched; a drain loop emits anything left undispatched.
   Listeners must therefore be idempotent per `(orderId, toStatus, eventId)`.
 - `OrderTransitionedEvent` gains `eventId` (the `order_events` row id).
+
+## Inventory restoration ledger (owners: order-events, driver-lifecycle)
+
+- `order_inventory_restorations` (PK `order_id`, `event_id`, `to_status`, `restored_at`) is the
+  one-shot ledger for putting an order's stock back. Both 0029 (order-events, in-transition hook)
+  and 0030 (driver-lifecycle, explicit restore on `DRIVER_RETURNED` / `STORE_CANCEL`) write it with
+  `INSERT … ON CONFLICT (order_id) DO NOTHING` and only restock when the insert produced a row, so
+  the two paths can never double-restock.
+- 0030 creates the table with `CREATE TABLE IF NOT EXISTS` (identical shape). 0029 must also use
+  `IF NOT EXISTS` so a database that applied 0030 first still migrates.

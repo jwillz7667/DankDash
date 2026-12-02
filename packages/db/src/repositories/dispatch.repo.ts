@@ -176,6 +176,8 @@ const DRIVER_COLUMNS = {
   vehiclePlate: drivers.vehiclePlate,
   vehicleColor: drivers.vehicleColor,
   insuranceDocKey: drivers.insuranceDocKey,
+  licenseDocKey: drivers.licenseDocKey,
+  registrationDocKey: drivers.registrationDocKey,
   insuranceExpiresAt: drivers.insuranceExpiresAt,
   backgroundCheckPassedAt: drivers.backgroundCheckPassedAt,
   backgroundCheckProviderRef: drivers.backgroundCheckProviderRef,
@@ -305,6 +307,66 @@ export class DriversRepository extends BaseRepository {
       .update(drivers)
       .set({ currentOrderId: orderId, updatedAt: new Date() })
       .where(eq(drivers.id, id));
+  }
+
+  /**
+   * Release a driver from `orderId`: clear `current_order_id` and set the
+   * driver's status (`online` by default — back on shift and dispatchable)
+   * in ONE conditional UPDATE. Matches only while the driver still holds
+   * exactly that order, so a stale caller can never clear an assignment the
+   * driver picked up since. Returns whether a row was released.
+   *
+   * Callers run this in the same transaction as the order transition that
+   * ends the driver's custody (DRIVER_DELIVERED, DRIVER_RETURNED,
+   * DRIVER_CANCELED), so "order finished" and "driver free" commit together.
+   */
+  async releaseFromOrder(
+    id: string,
+    orderId: string,
+    nextStatus: DriverStatus = 'online',
+  ): Promise<boolean> {
+    const now = new Date();
+    const released = await this.db
+      .update(drivers)
+      .set({
+        currentOrderId: null,
+        currentStatus: nextStatus,
+        lastStatusChangeAt: now,
+        updatedAt: now,
+      })
+      .where(and(eq(drivers.id, id), eq(drivers.currentOrderId, orderId)))
+      .returning({ id: drivers.id });
+    return released.length > 0;
+  }
+
+  /**
+   * Proximity facts for an open-pool claim, evaluated in SQL against the
+   * driver's stored position and the order's dispensary: whether the
+   * driver is within `maxRadiusMeters` of the pickup (`ST_DWithin` on
+   * geography, meters) and when that position was last reported. A driver
+   * with no stored position is never within range. Returns `null` when the
+   * driver or the order does not exist.
+   */
+  async claimProximity(
+    id: string,
+    orderId: string,
+    maxRadiusMeters: number,
+  ): Promise<{
+    readonly withinRadius: boolean;
+    readonly locationUpdatedAt: Date | null;
+  } | null> {
+    const [row] = await this.db
+      .select({
+        withinRadius: sql<boolean>`COALESCE(ST_DWithin(${drivers.currentLocation}, ${dispensaries.location}, ${maxRadiusMeters}), false)`,
+        locationUpdatedAt: drivers.currentLocationUpdatedAt,
+      })
+      .from(drivers)
+      .innerJoin(orders, eq(orders.id, orderId))
+      .innerJoin(dispensaries, eq(dispensaries.id, orders.dispensaryId))
+      .where(eq(drivers.id, id))
+      .limit(1);
+    if (row === undefined) return null;
+    return { withinRadius: row.withinRadius, locationUpdatedAt: row.locationUpdatedAt };
   }
 
   /**
