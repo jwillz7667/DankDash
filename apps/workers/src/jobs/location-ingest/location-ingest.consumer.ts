@@ -23,16 +23,16 @@
  *     decode/enqueue logic as the live path — any stale entry that was
  *     mid-batch when a worker crashed gets re-batched here.
  *
- *   - Failures: if the writer throws inside `flushBatch`, the consumer
- *     does *not* ACK the affected entries. They remain in XPENDING and
- *     the next recovery cycle (this loop iteration or another pod) picks
- *     them up. The batcher already drops its in-memory buffer on error,
- *     so a re-delivery of the same items proceeds from scratch.
+ *   - Failures (audit H-20): if the batch write throws, the consumer
+ *     falls back to writing each entry on its own, so one poison entry
+ *     cannot hold back the rest of the batch. Entries that succeed are
+ *     ACKed. An entry that keeps failing stays in XPENDING and is retried
+ *     by recovery until it has been delivered `maxDeliveries` times; then
+ *     it is copied to the dead-letter stream with the error and ACKed, so
+ *     it can never wedge ingest for every driver again.
  *
- * Not transactional with Postgres — the writer's two operations
- * (recordBatch + per-driver updateLocation) commit independently. See
- * the writer's header comment for why the chosen order minimises
- * user-visible weirdness on a mid-batch crash.
+ * The writer persists history and `current_location` in one transaction,
+ * idempotently per stream entry, so a redelivery is harmless.
  */
 import { hostname } from 'node:os';
 import { type Logger } from '@dankdash/config';
@@ -70,6 +70,13 @@ export interface LocationIngestConsumerOptions {
   /** Max entries pulled per XREADGROUP / XPENDING round. */
   readonly readChunkSize?: number;
   /**
+   * Deliveries after which a still-failing entry is dead-lettered and
+   * ACKed. Defaults to {@link DEFAULT_MAX_DELIVERIES}.
+   */
+  readonly maxDeliveries?: number;
+  /** Stream that receives dead-lettered entries. */
+  readonly deadLetterStreamKey?: string;
+  /**
    * Persistence handler — the writer in production, a fake in tests. The
    * consumer awaits this; throwing here is the signal to not-ACK the
    * batch.
@@ -84,6 +91,11 @@ export interface LocationIngestConsumerOptions {
    */
   readonly onCommitted?: (item: LocationIngestItem) => Promise<void>;
 }
+
+export const DEFAULT_MAX_DELIVERIES = 5;
+export const LOCATION_INGEST_DEAD_LETTER_STREAM = 'dankdash:realtime:dead-letter:location-ingest';
+/** Approximate cap on the dead-letter stream so it cannot grow without bound. */
+const DEAD_LETTER_MAXLEN = 10_000;
 
 type RedisStreamReply = ReadonlyArray<[string, ReadonlyArray<[string, string[]]>]> | null;
 type RedisXPendingExtendedReply = ReadonlyArray<readonly [string, string, number, number]>;
@@ -101,6 +113,10 @@ export class LocationIngestConsumer {
   private readonly blockMs: number;
   private readonly recoverIdleMs: number;
   private readonly readChunkSize: number;
+  private readonly maxDeliveries: number;
+  private readonly deadLetterStreamKey: string;
+  /** Delivery counts learned from XPENDING, by stream id. */
+  private readonly deliveries = new Map<string, number>();
   private readonly batcher: LocationBatcher<PendingEntry>;
   private readonly flushBatch: (items: readonly LocationIngestItem[]) => Promise<void>;
   private readonly onCommitted: ((item: LocationIngestItem) => Promise<void>) | undefined;
@@ -115,6 +131,8 @@ export class LocationIngestConsumer {
     this.blockMs = options.blockMs ?? 250;
     this.recoverIdleMs = options.recoverIdleMs ?? 60_000;
     this.readChunkSize = options.readChunkSize ?? 100;
+    this.maxDeliveries = options.maxDeliveries ?? DEFAULT_MAX_DELIVERIES;
+    this.deadLetterStreamKey = options.deadLetterStreamKey ?? LOCATION_INGEST_DEAD_LETTER_STREAM;
     this.flushBatch = options.flushBatch;
     this.onCommitted = options.onCommitted;
 
@@ -244,6 +262,10 @@ export class LocationIngestConsumer {
       this.readChunkSize,
     )) as RedisXPendingExtendedReply;
     if (summary.length === 0) return;
+    for (const row of summary) {
+      // XCLAIM below increments the delivery counter once more.
+      this.deliveries.set(row[0], row[3] + 1);
+    }
     const ids = summary.map((row) => row[0]);
     const claimed = (await this.redis.xclaim(
       REALTIME_STREAM_KEY,
@@ -293,43 +315,118 @@ export class LocationIngestConsumer {
 
   private async handleFlush(entries: readonly PendingEntry[]): Promise<void> {
     if (entries.length === 0) return;
-    const items = entries.map((e) => e.item);
+    let committed: readonly PendingEntry[];
     try {
-      await this.flushBatch(items);
+      await this.flushBatch(entries.map((e) => e.item));
+      committed = entries;
+      await this.ackMany(entries.map((e) => e.streamId));
     } catch (err) {
-      // Persistence failed — DO NOT ACK. XPENDING + XCLAIM will redeliver
-      // these entries; the batcher has already cleared its internal buffer
-      // so the next read round will see them fresh and re-buffer them.
-      this.logger.error(
+      this.logger.warn(
         {
           event: 'location-ingest.flush_failed',
           batch: entries.length,
           err: err instanceof Error ? err.message : String(err),
         },
-        'location-ingest: batch persistence failed; entries will be redelivered',
+        'location-ingest: batch persistence failed; retrying entries one by one',
+      );
+      committed = await this.flushEachOnItsOwn(entries);
+    }
+    for (const entry of committed) this.deliveries.delete(entry.streamId);
+    await this.notifyCommitted(committed);
+  }
+
+  /**
+   * Per-entry fallback after a failed batch. Returns the entries that were
+   * persisted (and ACKed). A failing entry is dead-lettered once it has
+   * been delivered `maxDeliveries` times, otherwise left pending.
+   */
+  private async flushEachOnItsOwn(entries: readonly PendingEntry[]): Promise<PendingEntry[]> {
+    const committed: PendingEntry[] = [];
+    for (const entry of entries) {
+      try {
+        await this.flushBatch([entry.item]);
+        await this.ack(entry.streamId);
+        committed.push(entry);
+      } catch (err) {
+        const deliveries = this.deliveries.get(entry.streamId) ?? 1;
+        const message = err instanceof Error ? err.message : String(err);
+        if (deliveries >= this.maxDeliveries) {
+          await this.deadLetter(entry, deliveries, message);
+        } else {
+          this.logger.warn(
+            {
+              event: 'location-ingest.entry_failed',
+              streamId: entry.streamId,
+              deliveries,
+              maxDeliveries: this.maxDeliveries,
+              err: message,
+            },
+            'location-ingest: entry persistence failed; will be redelivered',
+          );
+        }
+      }
+    }
+    return committed;
+  }
+
+  private async deadLetter(entry: PendingEntry, deliveries: number, error: string): Promise<void> {
+    try {
+      await this.redis.xadd(
+        this.deadLetterStreamKey,
+        'MAXLEN',
+        '~',
+        DEAD_LETTER_MAXLEN,
+        '*',
+        'streamId',
+        entry.streamId,
+        'payload',
+        JSON.stringify(entry.item.payload),
+        'error',
+        error,
+        'deliveries',
+        String(deliveries),
+      );
+    } catch (err) {
+      // Could not park it: leave it pending rather than drop it unseen.
+      this.logger.error(
+        {
+          event: 'location-ingest.dead_letter_failed',
+          streamId: entry.streamId,
+          err: err instanceof Error ? err.message : String(err),
+        },
+        'location-ingest: dead-letter write failed; entry stays pending',
       );
       return;
     }
+    await this.ack(entry.streamId);
+    this.deliveries.delete(entry.streamId);
+    this.logger.error(
+      {
+        event: 'location-ingest.dead_lettered',
+        streamId: entry.streamId,
+        driverId: entry.item.payload.driverId,
+        deliveries,
+        err: error,
+      },
+      'location-ingest: poison entry moved to dead-letter stream',
+    );
+  }
 
-    // ACK the whole batch in a single round-trip — XACK accepts variadic
-    // ids and Postgres has already committed by this point.
-    await this.ackMany(entries.map((e) => e.streamId));
-
-    if (this.onCommitted !== undefined) {
-      const observer = this.onCommitted;
-      // Fan out post-commit observers in parallel; failures don't block
-      // ACK (already done) and don't poison the next batch.
-      const results = await Promise.allSettled(items.map((item) => observer(item)));
-      for (const r of results) {
-        if (r.status === 'rejected') {
-          this.logger.warn(
-            {
-              event: 'location-ingest.observer_failed',
-              err: r.reason instanceof Error ? r.reason.message : String(r.reason),
-            },
-            'location-ingest: post-commit observer failed',
-          );
-        }
+  private async notifyCommitted(entries: readonly PendingEntry[]): Promise<void> {
+    if (this.onCommitted === undefined || entries.length === 0) return;
+    const observer = this.onCommitted;
+    // Fan out post-commit observers in parallel; failures don't block
+    // ACK (already done) and don't poison the next batch.
+    const results = await Promise.allSettled(entries.map((e) => observer(e.item)));
+    for (const r of results) {
+      if (r.status === 'rejected') {
+        this.logger.warn(
+          {
+            event: 'location-ingest.observer_failed',
+            err: r.reason instanceof Error ? r.reason.message : String(r.reason),
+          },
+          'location-ingest: post-commit observer failed',
+        );
       }
     }
   }

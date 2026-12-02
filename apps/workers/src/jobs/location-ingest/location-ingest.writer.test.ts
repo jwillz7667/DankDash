@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { writeLocationBatch } from './location-ingest.writer.js';
 import type { LocationIngestItem } from './types.js';
-import type { DriversRepository, DriverLocationHistoryRepository, GeoPoint } from '@dankdash/db';
+import type { DriverLocationHistoryRepository, GeoPoint } from '@dankdash/db';
 
 function item(args: {
   readonly streamId?: string;
@@ -39,22 +39,18 @@ interface UpdateCall {
 }
 
 function buildDeps() {
-  const recordBatch = vi.fn().mockResolvedValue(undefined);
   const updateCalls: UpdateCall[] = [];
-  const updateLocation = vi
-    .fn<(driverId: string, location: GeoPoint, recordedAt?: Date) => Promise<void>>()
-    .mockImplementation((driverId, location, recordedAt) => {
-      updateCalls.push({
-        driverId,
-        location,
-        recordedAt: recordedAt ?? new Date(0),
-      });
-      return Promise.resolve();
+  // Mirrors the repo contract: rows + current locations in one call (one tx).
+  const recordIngestBatch = vi
+    .fn<(rows: readonly unknown[], current: readonly UpdateCall[]) => Promise<number>>()
+    .mockImplementation((rows, current) => {
+      updateCalls.push(...current);
+      return Promise.resolve(rows.length);
     });
-
-  const drivers = { updateLocation } as unknown as DriversRepository;
-  const history = { recordBatch } as unknown as DriverLocationHistoryRepository;
-  return { drivers, history, recordBatch, updateLocation, updateCalls };
+  const history = { recordIngestBatch } as unknown as DriverLocationHistoryRepository;
+  // Kept for call-site symmetry with the old two-repo signature.
+  const recordBatch = recordIngestBatch;
+  return { history, recordBatch, updateCalls };
 }
 
 const DRIVER_A = '00000000-0000-0000-0000-00000000000a';
@@ -62,17 +58,16 @@ const DRIVER_B = '00000000-0000-0000-0000-00000000000b';
 
 describe('writeLocationBatch', () => {
   it('is a no-op for empty input', async () => {
-    const { drivers, history, recordBatch, updateLocation } = buildDeps();
+    const { history, recordBatch } = buildDeps();
 
-    const summary = await writeLocationBatch({ drivers, history }, []);
+    const summary = await writeLocationBatch({ history }, []);
 
     expect(summary).toEqual({ historyRows: 0, driversUpdated: 0 });
     expect(recordBatch).not.toHaveBeenCalled();
-    expect(updateLocation).not.toHaveBeenCalled();
   });
 
   it('bulk-inserts every item and updates each driver once with the latest point', async () => {
-    const { drivers, history, recordBatch, updateLocation, updateCalls } = buildDeps();
+    const { history, recordBatch, updateCalls } = buildDeps();
 
     const items = [
       item({
@@ -99,7 +94,7 @@ describe('writeLocationBatch', () => {
       }),
     ];
 
-    const summary = await writeLocationBatch({ drivers, history }, items);
+    const summary = await writeLocationBatch({ history }, items);
 
     expect(summary).toEqual({ historyRows: 3, driversUpdated: 2 });
     expect(recordBatch).toHaveBeenCalledOnce();
@@ -119,7 +114,7 @@ describe('writeLocationBatch', () => {
     expect(recordedRows[1]?.headingDeg).toBe('270.00');
     expect(recordedRows[2]?.accuracyMeters).toBeNull();
 
-    expect(updateLocation).toHaveBeenCalledTimes(2);
+    expect(updateCalls).toHaveLength(2);
     const byDriver = new Map(updateCalls.map((c) => [c.driverId, c]));
 
     expect(byDriver.get(DRIVER_A)?.location).toEqual({
@@ -141,9 +136,9 @@ describe('writeLocationBatch', () => {
     // NOT be gated on orderId — dispatch's candidate query reads
     // `drivers.current_location` (WHERE current_order_id IS NULL), so
     // dropping this write would make idle drivers invisible to scoring.
-    const { drivers, history, recordBatch, updateLocation, updateCalls } = buildDeps();
+    const { history, recordBatch, updateCalls } = buildDeps();
 
-    const summary = await writeLocationBatch({ drivers, history }, [
+    const summary = await writeLocationBatch({ history }, [
       item({
         driverId: DRIVER_A,
         orderId: null,
@@ -154,7 +149,7 @@ describe('writeLocationBatch', () => {
     ]);
 
     expect(summary).toEqual({ historyRows: 1, driversUpdated: 1 });
-    expect(updateLocation).toHaveBeenCalledOnce();
+    expect(updateCalls).toHaveLength(1);
     expect(updateCalls[0]?.driverId).toBe(DRIVER_A);
     expect(updateCalls[0]?.location).toEqual({ type: 'Point', coordinates: [-93.273, 44.987] });
 
@@ -167,9 +162,9 @@ describe('writeLocationBatch', () => {
   });
 
   it('picks the latest ping per driver even when out-of-order in the batch', async () => {
-    const { drivers, history, updateCalls } = buildDeps();
+    const { history, updateCalls } = buildDeps();
 
-    await writeLocationBatch({ drivers, history }, [
+    await writeLocationBatch({ history }, [
       item({ driverId: DRIVER_A, lat: 1, lng: 1, recordedAt: '2026-05-19T12:00:05.000Z' }),
       item({ driverId: DRIVER_A, lat: 2, lng: 2, recordedAt: '2026-05-19T12:00:01.000Z' }),
       item({ driverId: DRIVER_A, lat: 3, lng: 3, recordedAt: '2026-05-19T12:00:09.000Z' }),
@@ -179,5 +174,53 @@ describe('writeLocationBatch', () => {
     expect(updateCalls).toHaveLength(1);
     expect(updateCalls[0]?.location).toEqual({ type: 'Point', coordinates: [3, 3] });
     expect(updateCalls[0]?.recordedAt).toEqual(new Date('2026-05-19T12:00:09.000Z'));
+  });
+
+  it('keys every history row by its stream entry id (audit L-5)', async () => {
+    const { history, recordBatch } = buildDeps();
+    await writeLocationBatch({ history }, [
+      item({
+        streamId: '1700-0',
+        driverId: DRIVER_A,
+        lat: 1,
+        lng: 1,
+        recordedAt: '2026-05-19T12:00:00.000Z',
+      }),
+      item({
+        streamId: '1700-1',
+        driverId: DRIVER_B,
+        lat: 1,
+        lng: 1,
+        recordedAt: '2026-05-19T12:00:00.000Z',
+      }),
+    ]);
+    const rows = recordBatch.mock.calls[0]?.[0] as ReadonlyArray<{ ingestKey: string }>;
+    expect(rows.map((r) => r.ingestKey)).toEqual(['1700-0', '1700-1']);
+  });
+
+  it('writes NULL for telemetry that would overflow the numeric columns (audit H-20)', async () => {
+    const { history, recordBatch } = buildDeps();
+    await writeLocationBatch({ history }, [
+      item({
+        driverId: DRIVER_A,
+        lat: 1,
+        lng: 1,
+        accuracyMeters: 5_000_000,
+        speedMps: 12_000,
+        headingDeg: 400,
+        recordedAt: '2026-05-19T12:00:00.000Z',
+      }),
+    ]);
+    const rows = recordBatch.mock.calls[0]?.[0] as ReadonlyArray<Record<string, unknown>>;
+    expect(rows[0]).toMatchObject({ accuracyMeters: null, speedMps: null, headingDeg: null });
+  });
+
+  it('reports only newly inserted rows (replays are skipped by the repo)', async () => {
+    const { history, recordBatch } = buildDeps();
+    recordBatch.mockResolvedValueOnce(0);
+    const summary = await writeLocationBatch({ history }, [
+      item({ driverId: DRIVER_A, lat: 1, lng: 1, recordedAt: '2026-05-19T12:00:00.000Z' }),
+    ]);
+    expect(summary).toEqual({ historyRows: 0, driversUpdated: 1 });
   });
 });
