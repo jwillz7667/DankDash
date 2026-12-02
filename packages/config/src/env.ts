@@ -57,6 +57,11 @@ export const EnvSchema = z
     R2_ACCESS_KEY_ID: z.string().min(1),
     R2_SECRET_ACCESS_KEY: z.string().min(1),
     R2_BUCKET_NAME: z.string().min(1),
+    // Private (never publicly served) bucket for sensitive objects: driver
+    // GPS archives (audit H-19) and driver documents. Must not be the
+    // public product-image bucket. Optional so dev/preview boots without
+    // it; consumers fail closed when it is missing.
+    R2_PRIVATE_BUCKET_NAME: z.string().min(1).optional(),
     R2_PUBLIC_BASE_URL: z.string().url().optional(),
 
     AEROPAY_CLIENT_ID: z.string().min(1),
@@ -102,6 +107,9 @@ export const EnvSchema = z
     APNS_TEAM_ID: z.string().min(1),
     APNS_BUNDLE_ID: z.string().min(1),
     APNS_PRIVATE_KEY_BASE64: z.string().min(1),
+    // APNs environment, set explicitly per deployment (audit L-18). TestFlight
+    // and App Store builds hold production tokens whatever NODE_ENV says.
+    APNS_PRODUCTION: booleanFromString.default(false),
 
     SENTRY_DSN: z.string().url().optional(),
     OTEL_EXPORTER_OTLP_ENDPOINT: z.string().url().optional(),
