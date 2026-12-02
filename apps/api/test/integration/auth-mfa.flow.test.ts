@@ -10,12 +10,16 @@
  *   - Logout kills the access token immediately (sid revocation).
  *   - Socket tickets are issued for the session and are not HTTP tokens.
  *   - Per-account lockout catches whitespace/case email variants.
+ *   - Account deletion kills the access token at once and publishes a
+ *     realtime session eviction (M-6).
  *   - A staff promotion to manager raises the global role, so the next
  *     login requires MFA enrollment and mints a manager-role pwd-only token,
  *     which the realtime privileged gate refuses (H-15, C-6).
  */
 import { randomUUID } from 'node:crypto';
+import { REALTIME_CONTROL_CHANNEL } from '@dankdash/realtime-events';
 import { type NestFastifyApplication } from '@nestjs/platform-fastify';
+import { Redis } from 'ioredis';
 import speakeasy from 'speakeasy';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { buildTestApp } from '../helpers/build-app.js';
@@ -228,6 +232,58 @@ describe('auth hardening flow (H-15, H-16, L-5, M-6)', () => {
     expect((locked.body['error'] as { details: { policy: string } }).details.policy).toBe(
       'auth-login-account',
     );
+  });
+
+  it('account deletion revokes the access token at once and evicts its sockets (M-6)', async () => {
+    const email = `deleting.${randomUUID()}@example.com`;
+    const hash = await app.get(PasswordService).hash(PASSWORD);
+    await getPool().sql.unsafe(
+      `INSERT INTO users (id, email, password_hash, role, status)
+       VALUES ($1::uuid, $2, $3, 'customer', 'active')`,
+      [randomUUID(), email, hash],
+    );
+    const signedIn = await login(email);
+    expect(signedIn.status).toBe(200);
+    const { accessToken } = signedIn.body['tokens'] as Tokens;
+    // Prime the 'active' revocation cache entry: without an explicit
+    // revocation marker the deleted user's token would keep passing for its TTL.
+    const before = await app.inject({ method: 'GET', url: '/v1/me', headers: bearer(accessToken) });
+    expect(before.statusCode).toBe(200);
+
+    const subscriber = new Redis(process.env['REDIS_URL'] ?? '', { maxRetriesPerRequest: 1 });
+    const messages: string[] = [];
+    subscriber.on('message', (_channel: string, raw: string) => {
+      messages.push(raw);
+    });
+    await subscriber.subscribe(REALTIME_CONTROL_CHANNEL);
+    try {
+      const del = await app.inject({
+        method: 'DELETE',
+        url: '/v1/me',
+        headers: { authorization: `Bearer ${accessToken}` },
+      });
+      expect(del.statusCode, del.body).toBe(200);
+
+      const after = await app.inject({
+        method: 'GET',
+        url: '/v1/me',
+        headers: bearer(accessToken),
+      });
+      expect(after.statusCode).toBe(401);
+      expect(after.json<{ error: { code: string } }>().error.code).toBe('TOKEN_REVOKED');
+
+      const sid = claimsOf(accessToken)['sid'];
+      const deadline = Date.now() + 3_000;
+      while (Date.now() < deadline && !messages.some((m) => m.includes(String(sid)))) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 25));
+      }
+      expect(messages.map((m) => JSON.parse(m) as unknown)).toContainEqual({
+        type: 'session_revoked',
+        sessionIds: [sid],
+      });
+    } finally {
+      await subscriber.quit();
+    }
   });
 
   it('promoting a budtender to manager makes the next login require MFA (H-15, C-6)', async () => {

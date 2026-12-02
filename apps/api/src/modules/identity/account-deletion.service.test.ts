@@ -18,6 +18,8 @@
  *   - unknown user → NotFoundError, no writes
  *   - already-deleted user → NotFoundError (idempotent re-delete), no writes
  *   - concurrent-delete race (anonymize returns null) → NotFoundError
+ *   - revoked session ids are handed to markRevoked only after the
+ *     transaction resolves, and never when it fails (M-6)
  */
 import { ConflictError, NotFoundError } from '@dankdash/types';
 import { beforeEach, describe, expect, it } from 'vitest';
@@ -104,12 +106,27 @@ class FakeOrdersRepo {
   };
 }
 
+const SESSION_IDS = [
+  '01935f3d-0000-7000-8000-0000000005a1',
+  '01935f3d-0000-7000-8000-0000000005a2',
+];
+
 class FakeSessionsRepo {
   public revokeCalls: string[] = [];
   constructor(private readonly rec: Recorder) {}
-  revokeAllForUser = (userId: string): Promise<void> => {
+  revokeAllForUser = (userId: string): Promise<readonly string[]> => {
     this.rec.log.push('sessions.revokeAllForUser');
     this.revokeCalls.push(userId);
+    return Promise.resolve(SESSION_IDS);
+  };
+}
+
+class FakeRevocation {
+  public marked: Array<readonly string[]> = [];
+  constructor(private readonly rec: Recorder) {}
+  markRevoked = (ids: readonly string[]): Promise<void> => {
+    this.rec.log.push('revocation.markRevoked');
+    this.marked.push(ids);
     return Promise.resolve();
   };
 }
@@ -164,6 +181,7 @@ interface Rig {
   readonly addresses: FakeAddressesRepo;
   readonly paymentMethods: FakePaymentMethodsRepo;
   readonly favorites: FakeFavoritesRepo;
+  readonly revocation: FakeRevocation;
 }
 
 function makeRig(): Rig {
@@ -175,9 +193,14 @@ function makeRig(): Rig {
   const addresses = new FakeAddressesRepo(rec);
   const paymentMethods = new FakePaymentMethodsRepo(rec);
   const favorites = new FakeFavoritesRepo(rec);
+  const revocation = new FakeRevocation(rec);
 
   const fakeDb = {
-    transaction: <T>(fn: (tx: unknown) => Promise<T>): Promise<T> => fn({}),
+    transaction: async <T>(fn: (tx: unknown) => Promise<T>): Promise<T> => {
+      const out = await fn({});
+      rec.log.push('tx.commit');
+      return out;
+    },
   } as unknown as Database;
 
   const factory: AccountDeletionScopedReposFactory = () =>
@@ -192,7 +215,7 @@ function makeRig(): Rig {
     }) satisfies AccountDeletionScopedRepos;
 
   return {
-    service: new AccountDeletionService(fakeDb, factory),
+    service: new AccountDeletionService(fakeDb, factory, revocation),
     rec,
     users,
     orders,
@@ -201,6 +224,7 @@ function makeRig(): Rig {
     addresses,
     paymentMethods,
     favorites,
+    revocation,
   };
 }
 
@@ -229,7 +253,20 @@ describe('AccountDeletionService.deleteAccount', () => {
     // Sessions revoke is the first destructive step; the count must precede it.
     expect(rig.orders.countCalls).toEqual([USER_ID]);
     expect(rig.rec.log[0]).toBe('sessions.revokeAllForUser');
-    expect(rig.rec.log[rig.rec.log.length - 1]).toBe('users.anonymizeAndSoftDelete');
+    expect(rig.rec.log.slice(-3)).toEqual([
+      'users.anonymizeAndSoftDelete',
+      'tx.commit',
+      'revocation.markRevoked',
+    ]);
+  });
+
+  it('marks the revoked sessions only after commit so tokens and sockets die at once (M-6)', async () => {
+    await rig.service.deleteAccount(USER_ID);
+
+    expect(rig.revocation.marked).toEqual([SESSION_IDS]);
+    expect(rig.rec.log.indexOf('revocation.markRevoked')).toBeGreaterThan(
+      rig.rec.log.indexOf('tx.commit'),
+    );
   });
 
   it('refuses with 409 when an order is still in flight, touching nothing', async () => {
@@ -244,6 +281,7 @@ describe('AccountDeletionService.deleteAccount', () => {
 
     expect(rig.rec.log).toEqual([]);
     expect(rig.users.anonymizeCalls).toEqual([]);
+    expect(rig.revocation.marked).toEqual([]);
   });
 
   it('returns 404 for an unknown user and writes nothing', async () => {
@@ -270,5 +308,7 @@ describe('AccountDeletionService.deleteAccount', () => {
 
     // The destructive prelude still ran (same tx, rolled back in prod).
     expect(rig.users.anonymizeCalls).toEqual([USER_ID]);
+    // A rolled-back deletion publishes no eviction.
+    expect(rig.revocation.marked).toEqual([]);
   });
 });

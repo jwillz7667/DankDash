@@ -33,6 +33,7 @@ import {
 import { Module, type FactoryProvider } from '@nestjs/common';
 import { DRIZZLE_DB } from '../../infrastructure/drizzle.module.js';
 import { AuthModule } from '../auth/auth.module.js';
+import { SessionRevocationService } from '../auth/jwt/session-revocation.service.js';
 import {
   AccountDeletionService,
   type AccountDeletionScopedRepos,
@@ -101,8 +102,8 @@ const addressesServiceProvider: FactoryProvider<AddressesService> = {
 
 const accountDeletionServiceProvider: FactoryProvider<AccountDeletionService> = {
   provide: AccountDeletionService,
-  inject: [DRIZZLE_DB],
-  useFactory: (db: Database): AccountDeletionService =>
+  inject: [DRIZZLE_DB, SessionRevocationService],
+  useFactory: (db: Database, revocation: SessionRevocationService): AccountDeletionService =>
     new AccountDeletionService(
       db,
       (scopedDb): AccountDeletionScopedRepos => ({
@@ -114,6 +115,7 @@ const accountDeletionServiceProvider: FactoryProvider<AccountDeletionService> = 
         orders: new OrdersRepository(scopedDb),
         favorites: new FavoritesRepository(scopedDb),
       }),
+      revocation,
     ),
 };
 
