@@ -270,12 +270,15 @@ function makeStaff(overrides: Partial<DispensaryStaffMember> = {}): DispensarySt
 class FakeUsersRepo {
   public readonly byEmail = new Map<string, User>();
   public promotions: Array<{ id: string; to: string }> = [];
+  /** Forces promoteRole to fail (simulated DB error mid-provisioning). */
+  public failPromote = false;
 
   findByEmail(email: string): Promise<User | null> {
     return Promise.resolve(this.byEmail.get(email) ?? null);
   }
 
   promoteRole(id: string, to: User['role'], from: readonly User['role'][]): Promise<User | null> {
+    if (this.failPromote) return Promise.reject(new TypeError('connection reset'));
     const user = [...this.byEmail.values()].find((u) => u.id === id);
     if (user === undefined || !from.includes(user.role)) return Promise.resolve(null);
     this.promotions.push({ id, to });
@@ -296,6 +299,7 @@ interface Rig {
   readonly dispensaries: FakeDispensariesRepo;
   readonly staff: FakeStaffRepo;
   readonly users: FakeUsersRepo;
+  readonly tx: { count: number };
 }
 
 function makeRig(): Rig {
@@ -304,13 +308,36 @@ function makeRig(): Rig {
   const users = new FakeUsersRepo();
   users.byEmail.set(OWNER_USER.email, OWNER_USER);
   const cache = new CatalogCacheService(new MemoryCatalogCacheStore());
+  const tx = { count: 0 };
   const service = new AdminDispensariesService(
     dispensaries as unknown as DispensariesRepository,
     staff as unknown as DispensaryStaffRepository,
     cache,
     users,
+    // Models a DB transaction over the fakes: on failure the writes made
+    // inside it are rolled back, exactly as Postgres would.
+    async (fn) => {
+      tx.count += 1;
+      const rows = new Map(dispensaries.rows);
+      const byLicense = new Map(dispensaries.byLicense);
+      const byDispensary = new Map(staff.byDispensary);
+      const owners = [...staff.owners];
+      try {
+        return await fn({
+          dispensaries: dispensaries as unknown as DispensariesRepository,
+          staff: staff as unknown as DispensaryStaffRepository,
+          users,
+        });
+      } catch (err) {
+        dispensaries.rows = rows;
+        dispensaries.byLicense = byLicense;
+        staff.byDispensary = byDispensary;
+        staff.owners = owners;
+        throw err;
+      }
+    },
   );
-  return { service, dispensaries, staff, users };
+  return { service, dispensaries, staff, users, tx };
 }
 
 describe('AdminDispensariesService.create', () => {
@@ -372,6 +399,24 @@ describe('AdminDispensariesService owner provisioning (C-6)', () => {
     );
     expect(rig.staff.owners).toEqual([
       { dispensaryId: res.id, userId: OWNER_USER.id, invitedBy: 'admin-1' },
+    ]);
+    expect(rig.users.promotions).toEqual([{ id: OWNER_USER.id, to: 'owner' }]);
+  });
+
+  it('create + owner grant + promotion are one transaction; a failed grant leaves no row (C-6)', async () => {
+    const rig = makeRig();
+    rig.users.failPromote = true;
+    const body = { ...makeCreateBody(), ownerEmail: OWNER_USER.email };
+    await expect(rig.service.create(body)).rejects.toBeInstanceOf(TypeError);
+    expect(rig.tx.count).toBe(1);
+    expect(rig.dispensaries.rows.size).toBe(0);
+    expect(rig.staff.owners).toEqual([]);
+
+    // The retry is not blocked by a license-number conflict.
+    rig.users.failPromote = false;
+    const res = await rig.service.create(body);
+    expect(rig.staff.owners).toEqual([
+      { dispensaryId: res.id, userId: OWNER_USER.id, invitedBy: null },
     ]);
     expect(rig.users.promotions).toEqual([{ id: OWNER_USER.id, to: 'owner' }]);
   });

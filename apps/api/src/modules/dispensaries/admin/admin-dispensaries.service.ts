@@ -5,7 +5,10 @@
  *                 status='onboarding'. An optional `ownerEmail` attaches that
  *                 existing user as an accepted owner in the same call (C-6),
  *                 so a new dispensary has someone who can invite staff and
- *                 can be activated. Status transitions go through
+ *                 can be activated. The insert, the owner row and the owner's
+ *                 global-role promotion commit in ONE transaction: a failed
+ *                 owner grant leaves no ownerless dispensary behind (and so
+ *                 no license-number conflict on the retry). Status transitions go through
  *                 activate/suspend so the audit trail records the operator.
  *                 Licence number uniqueness is enforced by the DB unique
  *                 index; the service translates the duplicate-key error into
@@ -66,13 +69,26 @@ import type {
   PatchDispensaryRequest,
 } from './dto/index.js';
 
+/** Repos bound to one transaction for the provisioning writes (C-6). */
+export interface AdminDispensaryTxRepos {
+  readonly dispensaries: Pick<DispensariesRepository, 'create'>;
+  readonly staff: Pick<DispensaryStaffRepository, 'upsertAcceptedOwner'>;
+  readonly users: Pick<UsersRepository, 'promoteRole'>;
+}
+
+/** Runs `fn` in one database transaction (production: `db.transaction`). */
+export type AdminDispensaryTransaction = <T>(
+  fn: (repos: AdminDispensaryTxRepos) => Promise<T>,
+) => Promise<T>;
+
 @Injectable()
 export class AdminDispensariesService {
   constructor(
     private readonly dispensaries: DispensariesRepository,
     private readonly staff: DispensaryStaffRepository,
     private readonly cache: CatalogCacheService,
-    private readonly users: Pick<UsersRepository, 'findByEmail' | 'promoteRole'>,
+    private readonly users: Pick<UsersRepository, 'findByEmail'>,
+    private readonly transaction: AdminDispensaryTransaction,
   ) {}
 
   async create(
@@ -113,8 +129,11 @@ export class AdminDispensariesService {
       heroImageKey: body.heroImageKey ?? null,
       brandColorHex: body.brandColorHex ?? null,
     };
-    const row = await this.dispensaries.create(input);
-    if (owner !== null) await this.grantOwner(row.id, owner, actorUserId, now);
+    const row = await this.transaction(async (tx) => {
+      const created = await tx.dispensaries.create(input);
+      if (owner !== null) await grantOwner(tx, created.id, owner, actorUserId, now);
+      return created;
+    });
     return projectDispensary(row, now);
   }
 
@@ -134,7 +153,7 @@ export class AdminDispensariesService {
       });
     }
     const user = await this.requireUser(email);
-    const member = await this.grantOwner(id, user, actorUserId, now);
+    const member = await this.transaction((tx) => grantOwner(tx, id, user, actorUserId, now));
     return {
       dispensaryId: id,
       userId: user.id,
@@ -149,22 +168,6 @@ export class AdminDispensariesService {
       throw new NotFoundError('User', 'ownerEmail');
     }
     return user;
-  }
-
-  private async grantOwner(
-    dispensaryId: string,
-    user: User,
-    actorUserId: string | null,
-    now: Date,
-  ): Promise<{ readonly acceptedAt: Date | null }> {
-    const member = await this.staff.upsertAcceptedOwner({
-      dispensaryId,
-      userId: user.id,
-      invitedBy: actorUserId,
-      at: now,
-    });
-    await this.users.promoteRole(user.id, 'owner', promotableFrom('owner'));
-    return member;
   }
 
   async patch(
@@ -297,6 +300,29 @@ export class AdminDispensariesService {
     await this.cache.invalidateDispensary(id);
     return projectDispensary(updated, now);
   }
+}
+
+/**
+ * Attaches `user` as an accepted owner and raises their global role to
+ * `owner` when it is a lower vendor tier. Both writes go through the same
+ * transaction-bound repos, so an accepted owner never exists without the
+ * matching global role (C-6).
+ */
+async function grantOwner(
+  tx: AdminDispensaryTxRepos,
+  dispensaryId: string,
+  user: User,
+  actorUserId: string | null,
+  now: Date,
+): Promise<{ readonly acceptedAt: Date | null }> {
+  const member = await tx.staff.upsertAcceptedOwner({
+    dispensaryId,
+    userId: user.id,
+    invitedBy: actorUserId,
+    at: now,
+  });
+  await tx.users.promoteRole(user.id, 'owner', promotableFrom('owner'));
+  return member;
 }
 
 function projectDispensary(row: Dispensary, now: Date): DispensaryResponse {

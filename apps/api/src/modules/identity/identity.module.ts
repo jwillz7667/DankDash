@@ -40,7 +40,7 @@ import {
 import { AddressesController } from './addresses.controller.js';
 import { AddressesService, type AddressesScopedRepos } from './addresses.service.js';
 import { IdentityController } from './identity.controller.js';
-import { IdentityService } from './identity.service.js';
+import { IdentityService, type AcceptInviteTransaction } from './identity.service.js';
 import { KycWebhookController } from './kyc-webhook.controller.js';
 import { PersonaModule } from './persona/persona.module.js';
 import { PersonaService } from './persona/persona.service.js';
@@ -66,13 +66,25 @@ const webhookEventsRepositoryProvider: FactoryProvider<WebhookEventsProcessedRep
 
 const identityServiceProvider: FactoryProvider<IdentityService> = {
   provide: IdentityService,
-  inject: [UsersRepository, PersonaService, DispensaryStaffRepository, DispensariesRepository],
+  inject: [
+    UsersRepository,
+    PersonaService,
+    DispensaryStaffRepository,
+    DispensariesRepository,
+    DRIZZLE_DB,
+  ],
   useFactory: (
     users: UsersRepository,
     persona: PersonaService,
     dispensaryStaff: DispensaryStaffRepository,
     dispensaries: DispensariesRepository,
-  ): IdentityService => new IdentityService(users, persona, dispensaryStaff, dispensaries),
+    db: Database,
+  ): IdentityService =>
+    new IdentityService(users, persona, dispensaryStaff, dispensaries, ((fn) =>
+      // Invite acceptance + global-role promotion commit together (C-6).
+      db.transaction((tx) =>
+        fn({ staff: new DispensaryStaffRepository(tx), users: new UsersRepository(tx) }),
+      )) satisfies AcceptInviteTransaction),
 };
 
 const addressesServiceProvider: FactoryProvider<AddressesService> = {

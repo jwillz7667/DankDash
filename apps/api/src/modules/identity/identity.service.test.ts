@@ -107,7 +107,11 @@ class FakeUsers implements Pick<
     });
   }
 
+  /** Forces promoteRole to fail (simulated DB error mid-accept). */
+  public failPromote = false;
+
   promoteRole(id: string, to: User['role'], from: readonly User['role'][]): Promise<User | null> {
+    if (this.failPromote) return Promise.reject(new TypeError('connection reset'));
     const existing = this.rows.get(id);
     if (existing === undefined || !from.includes(existing.role)) return Promise.resolve(null);
     return this.update(id, { role: to });
@@ -199,6 +203,18 @@ function makeRig(): TestRig {
     persona as unknown as PersonaService,
     staff as unknown as DispensaryStaffRepository,
     dispensaries as unknown as DispensariesRepository,
+    // Models a DB transaction over the fakes: staff writes made inside it
+    // are rolled back when it fails.
+    async (fn) => {
+      const snapshot = new Map([...staff.byUser].map(([k, v]) => [k, [...v]]));
+      try {
+        return await fn({ staff, users });
+      } catch (err) {
+        staff.byUser.clear();
+        for (const [k, v] of snapshot) staff.byUser.set(k, v);
+        throw err;
+      }
+    },
   );
   return { service, users, persona, staff, dispensaries };
 }
@@ -696,6 +712,19 @@ describe('IdentityService.acceptInvite (C-6)', () => {
     seedInvite(admin, 'owner', 'admin');
     await admin.service.acceptInvite('u1', 'd1');
     expect(admin.users.rows.get('u1')?.role).toBe('admin');
+  });
+
+  it('rolls the accept back when the role promotion fails, so a retry succeeds', async () => {
+    const rig = makeRig();
+    seedInvite(rig, 'manager', 'customer');
+    rig.users.failPromote = true;
+    await expect(rig.service.acceptInvite('u1', 'd1')).rejects.toBeInstanceOf(TypeError);
+    expect(rig.staff.byUser.get('u1')?.[0]?.acceptedAt).toBeNull();
+    rig.users.failPromote = false;
+    await expect(rig.service.acceptInvite('u1', 'd1')).resolves.toMatchObject({
+      staffRole: 'manager',
+    });
+    expect(rig.users.rows.get('u1')?.role).toBe('manager');
   });
 
   it('404s when there is no pending invite, it was already accepted, or the store is closed', async () => {

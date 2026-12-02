@@ -30,7 +30,10 @@ import { DRIZZLE_DB } from '../../infrastructure/drizzle.module.js';
 import { AuthModule } from '../auth/auth.module.js';
 import { CatalogCacheService } from '../catalog-cache/catalog-cache.service.js';
 import { AdminDispensariesController } from './admin/admin-dispensaries.controller.js';
-import { AdminDispensariesService } from './admin/admin-dispensaries.service.js';
+import {
+  AdminDispensariesService,
+  type AdminDispensaryTransaction,
+} from './admin/admin-dispensaries.service.js';
 import { DispensariesController } from './dispensaries.controller.js';
 import { DispensariesService } from './dispensaries.service.js';
 
@@ -64,13 +67,29 @@ const dispensariesServiceProvider: FactoryProvider<DispensariesService> = {
 
 const adminDispensariesServiceProvider: FactoryProvider<AdminDispensariesService> = {
   provide: AdminDispensariesService,
-  inject: [DispensariesRepository, DispensaryStaffRepository, CatalogCacheService, UsersRepository],
+  inject: [
+    DispensariesRepository,
+    DispensaryStaffRepository,
+    CatalogCacheService,
+    UsersRepository,
+    DRIZZLE_DB,
+  ],
   useFactory: (
     dispensaries: DispensariesRepository,
     staff: DispensaryStaffRepository,
     cache: CatalogCacheService,
     users: UsersRepository,
-  ): AdminDispensariesService => new AdminDispensariesService(dispensaries, staff, cache, users),
+    db: Database,
+  ): AdminDispensariesService =>
+    new AdminDispensariesService(dispensaries, staff, cache, users, ((fn) =>
+      // Dispensary insert + owner row + owner role promotion commit together.
+      db.transaction((tx) =>
+        fn({
+          dispensaries: new DispensariesRepository(tx),
+          staff: new DispensaryStaffRepository(tx),
+          users: new UsersRepository(tx),
+        }),
+      )) satisfies AdminDispensaryTransaction),
 };
 
 @Module({

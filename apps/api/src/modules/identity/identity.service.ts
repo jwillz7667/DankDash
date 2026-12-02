@@ -31,6 +31,7 @@
  *   acceptInvite(userId, dispensaryId) — accepts the caller's own pending
  *                              staff invite and raises their global role to the
  *                              accepted staff role when that is higher (C-6).
+ *                              Both writes commit in one transaction.
  */
 import {
   DispensariesRepository,
@@ -60,6 +61,17 @@ const OPERATING_DISPENSARY_STATUSES: ReadonlySet<Dispensary['status']> = new Set
   'active',
 ]);
 
+/** Repos bound to one transaction for invite acceptance (C-6). */
+export interface AcceptInviteTxRepos {
+  readonly staff: Pick<DispensaryStaffRepository, 'acceptInvite'>;
+  readonly users: Pick<UsersRepository, 'promoteRole'>;
+}
+
+/** Runs `fn` in one database transaction (production: `db.transaction`). */
+export type AcceptInviteTransaction = <T>(
+  fn: (repos: AcceptInviteTxRepos) => Promise<T>,
+) => Promise<T>;
+
 @Injectable()
 export class IdentityService {
   private readonly logger = new Logger(IdentityService.name);
@@ -69,6 +81,7 @@ export class IdentityService {
     private readonly persona: PersonaService,
     private readonly dispensaryStaff: DispensaryStaffRepository,
     private readonly dispensaries: DispensariesRepository,
+    private readonly transaction: AcceptInviteTransaction,
   ) {}
 
   async getMe(userId: string): Promise<MeResponse> {
@@ -166,11 +179,17 @@ export class IdentityService {
     if (access?.deletedAt !== null || !OPERATING_DISPENSARY_STATUSES.has(access.status)) {
       throw new NotFoundError('StaffInvite', dispensaryId);
     }
-    const accepted = await this.dispensaryStaff.acceptInvite(dispensaryId, userId, new Date());
-    if (accepted?.acceptedAt == null) {
-      throw new NotFoundError('StaffInvite', dispensaryId);
-    }
-    await this.users.promoteRole(userId, accepted.role, promotableFrom(accepted.role));
+    // Accept + promotion in one transaction: an accepted member whose global
+    // role was never raised would skip the login MFA requirement and the
+    // realtime privileged-role gate (C-6, H-15).
+    const accepted = await this.transaction(async (tx) => {
+      const row = await tx.staff.acceptInvite(dispensaryId, userId, new Date());
+      if (row?.acceptedAt == null) {
+        throw new NotFoundError('StaffInvite', dispensaryId);
+      }
+      await tx.users.promoteRole(userId, row.role, promotableFrom(row.role));
+      return { ...row, acceptedAt: row.acceptedAt };
+    });
     return {
       dispensaryId: accepted.dispensaryId,
       staffRole: accepted.role,
