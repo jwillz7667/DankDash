@@ -20,13 +20,16 @@ import {
 } from './aeropay-driver-payout.gateway.js';
 import type { AeropayClientLike } from '../../payments/tokens.js';
 
+const NOW = new Date('2026-05-18T08:00:00.000Z');
+const PERIOD = new Date('2026-05-18T00:00:00.000Z');
+
 const PAYLOAD = {
   payoutId: '01935f3d-0000-7000-8000-000000000801',
   driverUserId: '01935f3d-0000-7000-8000-000000000802',
   amountCents: 5_000,
+  periodStart: PERIOD,
+  periodEnd: PERIOD,
 };
-
-const NOW = new Date('2026-05-18T08:00:00.000Z');
 
 function driverWithRef(aeropayAccountRef: string | null): Driver {
   return { aeropayAccountRef } as unknown as Driver;
@@ -71,7 +74,6 @@ describe('LiveAeropayDriverPayoutGateway', () => {
     const gateway = new LiveAeropayDriverPayoutGateway({
       aeropay: aeropay as unknown as AeropayClientLike,
       drivers: driversRepo({ [PAYLOAD.driverUserId]: driverWithRef('bank_driver_ref') }),
-      clock: () => NOW,
     });
 
     const ref = await gateway.requestPayout(PAYLOAD);
@@ -83,8 +85,10 @@ describe('LiveAeropayDriverPayoutGateway', () => {
     expect(call?.amountCents).toBe(5_000);
     expect(call?.recipientRef).toBe(`driver:${PAYLOAD.driverUserId}`);
     expect(call?.idempotencyKey).toBe(`payout:${PAYLOAD.payoutId}`);
-    expect(call?.periodStart.toISOString()).toBe(NOW.toISOString());
-    expect(call?.periodEnd.toISOString()).toBe(NOW.toISOString());
+    // The window comes from the persisted row, not the clock, so a retry of
+    // the same payout sends an identical body under the same idempotency key.
+    expect(call?.periodStart.toISOString()).toBe(PERIOD.toISOString());
+    expect(call?.periodEnd.toISOString()).toBe(PERIOD.toISOString());
   });
 
   it('rejects with PAYMENT_METHOD_INVALID when the driver has no linked bank ref', async () => {
@@ -92,7 +96,6 @@ describe('LiveAeropayDriverPayoutGateway', () => {
     const gateway = new LiveAeropayDriverPayoutGateway({
       aeropay: aeropay as unknown as AeropayClientLike,
       drivers: driversRepo({ [PAYLOAD.driverUserId]: driverWithRef(null) }),
-      clock: () => NOW,
     });
 
     const promise = gateway.requestPayout(PAYLOAD);
@@ -110,7 +113,6 @@ describe('LiveAeropayDriverPayoutGateway', () => {
     const gateway = new LiveAeropayDriverPayoutGateway({
       aeropay: aeropay as unknown as AeropayClientLike,
       drivers: driversRepo({}),
-      clock: () => NOW,
     });
 
     const promise = gateway.requestPayout(PAYLOAD);
