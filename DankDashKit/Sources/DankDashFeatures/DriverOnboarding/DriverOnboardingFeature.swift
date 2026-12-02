@@ -239,8 +239,8 @@ public struct DriverOnboardingFeature: Sendable {
           await send(.draftHydrated(stored))
         }
 
-      case .draftHydrated(let stored):
-        guard var stored else { return .none }
+      case .draftHydrated(let hydrated):
+        guard var stored = hydrated else { return .none }
         // Only documents the server acknowledged survive a relaunch. A
         // draft entry without a storage key is a local file that never
         // finished uploading (or predates real uploads): drop it and its
