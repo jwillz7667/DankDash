@@ -33,6 +33,7 @@ import { z } from 'zod';
 import {
   createAuthMiddleware,
   getSocketData,
+  revalidateAfterJoin,
   type SessionRevocationLookup,
 } from '../auth-middleware.js';
 import { TokenBucket } from '../rate-limit.js';
@@ -185,6 +186,9 @@ export function registerDriverNamespace(nsp: Namespace, options: DriverNamespace
         'realtime: driver disconnected',
       );
     });
+
+    // Close the connect-window eviction race (M-6).
+    revalidateAfterJoin(socket, { sessions: options.sessions, logger: options.logger });
   });
 }
 

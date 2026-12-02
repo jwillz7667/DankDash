@@ -10,6 +10,7 @@
 import {
   createAuthMiddleware,
   getSocketData,
+  revalidateAfterJoin,
   type SessionRevocationLookup,
 } from '../auth-middleware.js';
 import { userRoom } from '../rooms.js';
@@ -58,5 +59,8 @@ export function registerCustomerNamespace(nsp: Namespace, options: CustomerNames
         'realtime: customer disconnected',
       );
     });
+
+    // Close the connect-window eviction race (M-6).
+    revalidateAfterJoin(socket, { sessions: options.sessions, logger: options.logger });
   });
 }

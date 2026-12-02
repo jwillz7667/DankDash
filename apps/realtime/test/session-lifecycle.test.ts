@@ -26,6 +26,15 @@ function waitForDisconnect(socket: ClientSocket, timeoutMs: number): Promise<str
   });
 }
 
+/**
+ * Lets the server's control subscriber receive and apply a just-published
+ * message, so the window tests deterministically deliver the eviction while
+ * the socket is still in its middleware (where a room broadcast misses it).
+ */
+function settleControlDelivery(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 150));
+}
+
 async function connectError(p: Promise<ClientSocket>): Promise<unknown> {
   try {
     await p;
@@ -157,5 +166,67 @@ describe('realtime session lifecycle', () => {
         harness.connect('/vendor', { token, extraAuth: { dispensaryId: storeA } }),
       ),
     ).toEqual({ code: 'FORBIDDEN' });
+  });
+
+  it('drops a socket whose session is revoked between the auth lookup and the join (M-6)', async () => {
+    const sid = uuidv7();
+    const membership = harness.membership;
+    const original = membership.isSessionRevoked.bind(membership);
+    let calls = 0;
+    membership.isSessionRevoked = async (sessionId: string): Promise<boolean> => {
+      const answer = await original(sessionId);
+      calls += 1;
+      if (calls === 1) {
+        // The revocation commits and is published while the socket is still
+        // in the middleware: the room broadcast cannot reach it yet.
+        membership.revokeSession(sessionId);
+        await publishRealtimeControl(harness.publisher, {
+          type: 'session_revoked',
+          sessionIds: [sessionId],
+        });
+        await settleControlDelivery();
+      }
+      return answer;
+    };
+    const socket = await harness.connect('/customer', {
+      token: harness.signToken({ sub: uuidv7(), role: 'customer', sid }),
+    });
+    await waitForDisconnect(socket, 3_000);
+    expect(socket.connected).toBe(false);
+    expect(calls).toBeGreaterThanOrEqual(2);
+  });
+
+  it('drops a vendor socket whose membership is removed before it joins its rooms (M-6)', async () => {
+    const userId = uuidv7();
+    const store = uuidv7();
+    const membership = harness.membership;
+    membership.addStaff(userId, store);
+    const original = membership.listStaffDispensariesForUser.bind(membership);
+    membership.listStaffDispensariesForUser = async (id: string): Promise<string[]> => {
+      const answer = await original(id);
+      membership.removeStaff(userId, store);
+      await publishRealtimeControl(harness.publisher, {
+        type: 'staff_removed',
+        dispensaryId: store,
+        userId,
+      });
+      await settleControlDelivery();
+      return answer;
+    };
+    const socket = await harness.connect('/vendor', {
+      token: harness.signToken({ sub: userId, role: 'manager' }),
+    });
+    await waitForDisconnect(socket, 3_000);
+    expect(socket.connected).toBe(false);
+  });
+
+  it('keeps a socket whose session and membership are unchanged after connect', async () => {
+    const userId = uuidv7();
+    harness.membership.addStaff(userId, uuidv7());
+    const socket = await harness.connect('/vendor', {
+      token: harness.signToken({ sub: userId, role: 'manager' }),
+    });
+    await new Promise<void>((resolve) => setTimeout(resolve, 200));
+    expect(socket.connected).toBe(true);
   });
 });

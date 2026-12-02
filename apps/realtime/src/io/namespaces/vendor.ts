@@ -20,6 +20,7 @@ import { ForbiddenError } from '@dankdash/types';
 import {
   createAuthMiddleware,
   getSocketData,
+  revalidateAfterJoin,
   type SessionRevocationLookup,
 } from '../auth-middleware.js';
 import { dispensaryRoom, vendorMemberRoom } from '../rooms.js';
@@ -102,6 +103,21 @@ export function registerVendorNamespace(nsp: Namespace, options: VendorNamespace
         },
         'realtime: vendor disconnected',
       );
+    });
+
+    // Close the connect-window eviction race (M-6): now that the socket is
+    // in its session and member rooms, re-check the session and every
+    // joined membership. A staff removal that landed in between drops the
+    // socket; a reconnect re-resolves memberships without that store.
+    revalidateAfterJoin(socket, {
+      sessions: options.sessions,
+      logger: options.logger,
+      stillAuthorized: async () => {
+        const checks = await Promise.all(
+          dispensaryIds.map((id) => options.membership.isStaffOfDispensary(claims.sub, id)),
+        );
+        return checks.every(Boolean);
+      },
     });
   });
 }

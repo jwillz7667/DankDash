@@ -28,6 +28,16 @@
  *   - the socket joins `session:<sid>` so a `session_revoked` control
  *     message drops it, and it is disconnected when its token (or, for a
  *     socket ticket, the backing access token) expires.
+ *
+ * Connect-window race (M-6): an eviction is a room broadcast, and a room
+ * broadcast only reaches sockets that have finished connecting. A
+ * `session_revoked` / `staff_removed` published after the middleware's
+ * lookup but before the namespace's `connection` handler would therefore be
+ * missed. Every namespace calls {@link revalidateAfterJoin} at the end of
+ * its connection handler, once the socket is connected and in all its
+ * eviction rooms: the revocation is then seen either by that second lookup
+ * (it committed before the read) or by the room broadcast (it is published
+ * after the join, because the API publishes only after commit).
  */
 import { AuthError, ConfigError, ForbiddenError } from '@dankdash/types';
 import { sessionRoom } from './rooms.js';
@@ -115,6 +125,61 @@ async function authenticate(
     throw new AuthError('TOKEN_REVOKED', 'session has been revoked');
   }
   return claims;
+}
+
+export interface RevalidateOptions {
+  readonly sessions: SessionRevocationLookup;
+  readonly logger: Logger;
+  /**
+   * Namespace-specific re-check run after the session check, e.g. the vendor
+   * memberships the socket joined. Resolving false disconnects the socket.
+   */
+  readonly stillAuthorized?: () => Promise<boolean>;
+}
+
+/**
+ * Re-runs the revocation (and optional authorization) lookup once the
+ * socket is connected and has joined its eviction rooms; disconnects on a
+ * revoked session, a lost authorization, or a lookup failure (fail
+ * closed). See the module comment for why this closes the connect window.
+ */
+export function revalidateAfterJoin(socket: Socket, options: RevalidateOptions): void {
+  const { claims } = getSocketData(socket);
+  const check = async (): Promise<'ok' | 'revoked' | 'unauthorized'> => {
+    if (await options.sessions.isSessionRevoked(claims.sid, claims.sub)) return 'revoked';
+    if (options.stillAuthorized !== undefined && !(await options.stillAuthorized())) {
+      return 'unauthorized';
+    }
+    return 'ok';
+  };
+  check()
+    .then((outcome) => {
+      if (outcome === 'ok') return;
+      options.logger.info(
+        {
+          event: 'realtime.auth.revalidate_failed',
+          reason: outcome,
+          userId: claims.sub,
+          socketId: socket.id,
+          namespace: socket.nsp.name,
+        },
+        'realtime: access lost while connecting; disconnecting socket',
+      );
+      socket.disconnect(true);
+    })
+    .catch((err: unknown) => {
+      options.logger.error(
+        {
+          event: 'realtime.auth.revalidate_error',
+          userId: claims.sub,
+          socketId: socket.id,
+          namespace: socket.nsp.name,
+          err: err instanceof Error ? err.message : String(err),
+        },
+        'realtime: post-connect revalidation failed; disconnecting socket',
+      );
+      socket.disconnect(true);
+    });
 }
 
 /** Drops the socket when its credential lapses (M-6). */
