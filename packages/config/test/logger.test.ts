@@ -11,7 +11,7 @@
  */
 import { type DestinationStream } from 'pino';
 import { describe, expect, it } from 'vitest';
-import { createLogger } from '../src/logger.js';
+import { createLogger, logFingerprint } from '../src/logger.js';
 
 const CENSOR = '[REDACTED]';
 
@@ -183,5 +183,20 @@ describe('createLogger redaction', () => {
     expect(headers['persona-signature']).toBe(CENSOR);
     expect(headers['aeropay-signature']).toBe(CENSOR);
     expect(headers['content-type']).toBe('application/json');
+  });
+});
+
+describe('logFingerprint', () => {
+  it('is stable, short and does not contain the input', () => {
+    const a = logFingerprint('veriff-session-123');
+    expect(a).toMatch(/^[0-9a-f]{12}$/);
+    expect(logFingerprint('veriff-session-123')).toBe(a);
+    expect(logFingerprint('veriff-session-124')).not.toBe(a);
+  });
+
+  it('returns null for absent values', () => {
+    expect(logFingerprint(null)).toBeNull();
+    expect(logFingerprint(undefined)).toBeNull();
+    expect(logFingerprint('')).toBeNull();
   });
 });

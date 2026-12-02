@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   pino,
   type DestinationStream,
@@ -127,6 +128,9 @@ export const SENSITIVE_LEAF_KEYS: readonly string[] = [
   'documentDobValueEnc',
   'kyc_provider_ref',
   'kycProviderRef',
+  // Veriff session id == orders.delivery_id_scan_ref (see above).
+  'verification_id',
+  'verificationId',
 ];
 
 /**
@@ -212,6 +216,19 @@ export const PII_REDACT_PATHS: readonly string[] = [
   ...PAYLOAD_REDACT_PATHS,
   ...HEADER_REDACT_PATHS,
 ];
+
+/**
+ * Stable, non-reversible correlation handle for a high-entropy external
+ * identifier (Veriff session id, Aeropay payout/bank ref) so operators can
+ * match log lines without the raw value ever being written (audit M-18).
+ * 12 hex chars of SHA-256: enough to correlate, too short to be a useful
+ * lookup key. Do NOT use for low-entropy values (DOB, last4) — a hash of a
+ * small domain is trivially brute-forced; omit those entirely.
+ */
+export function logFingerprint(value: string | null | undefined): string | null {
+  if (value === null || value === undefined || value.length === 0) return null;
+  return createHash('sha256').update(value, 'utf8').digest('hex').slice(0, 12);
+}
 
 export function createLogger(options: LoggerOptions): Logger {
   const env = options.environment ?? (process.env['NODE_ENV'] as LoggerOptions['environment']);

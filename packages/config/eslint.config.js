@@ -146,6 +146,16 @@ export default tseslint.config(
           message:
             'Use a DomainError subclass from @dankdash/types instead of `throw new Error(...)`.',
         },
+        {
+          // Audit M-18: interpolating a Restricted identifier into a log
+          // message string bypasses pino's key-based redaction entirely
+          // (redaction only sees structured fields). Log it as a structured
+          // field, or log a fingerprint instead.
+          selector:
+            "CallExpression[callee.type='MemberExpression'][callee.property.name=/^(trace|debug|info|log|warn|error|fatal|verbose)$/] TemplateLiteral Identifier[name=/(?:[Rr]ef|[Vv]erificationId|[Dd]ob|[Dd]ateOfBirth|[Ss]ecret|[Ss]ecretBase32|[Pp]assword|[Bb]ankAccountId|[Aa]ccountRef|[Ss]essionToken|[Rr]efreshToken|[Aa]ccessToken)$/]",
+          message:
+            'Do not interpolate Restricted identifiers (refs, verification ids, DOB, secrets, tokens) into log messages; pass them as structured fields so pino redaction applies, or log a fingerprint.',
+        },
       ],
     },
     settings: {

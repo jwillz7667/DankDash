@@ -53,6 +53,7 @@
  * acquires; the second one re-reads the now-flipped status and the
  * state machine rejects the repeat transition.
  */
+import { logFingerprint } from '@dankdash/config';
 import {
   type AgeVerificationsRepository,
   type Database,
@@ -205,7 +206,7 @@ export class DriverIdScanService {
   async applyWebhookDecision(decision: VeriffDecision): Promise<void> {
     if (decision.type === 'pending') {
       this.logger.warn(
-        { verificationId: decision.verificationId },
+        { verificationRefFingerprint: logFingerprint(decision.verificationId) },
         'Veriff webhook arrived in pending state — ignoring',
       );
       return;
@@ -223,7 +224,10 @@ export class DriverIdScanService {
     order ??= await scoped.orders.findByDeliveryIdScanRef(decision.verificationId);
     if (order === null) {
       this.logger.warn(
-        { verificationId: decision.verificationId, orderId: decision.orderId },
+        {
+          verificationRefFingerprint: logFingerprint(decision.verificationId),
+          orderId: decision.orderId,
+        },
         'Veriff webhook did not match any order — ignoring',
       );
       return;
@@ -232,8 +236,8 @@ export class DriverIdScanService {
       this.logger.warn(
         {
           orderId: order.id,
-          expected: order.deliveryIdScanRef,
-          received: decision.verificationId,
+          expectedRefFingerprint: logFingerprint(order.deliveryIdScanRef),
+          receivedRefFingerprint: logFingerprint(decision.verificationId),
         },
         'Veriff webhook verification id does not match order session — ignoring',
       );
@@ -334,7 +338,7 @@ export class DriverIdScanService {
     this.logger.log(
       {
         orderId: order.id,
-        verificationId: decision.verificationId,
+        verificationRefFingerprint: logFingerprint(decision.verificationId),
         type: decision.type,
       },
       'Veriff decision did not transition order — driver can retry',
