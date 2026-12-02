@@ -3,10 +3,11 @@
  *
  *   listForUser(userId)              → all non-deleted addresses, default
  *                                       first, then most recently created.
- *   create(userId, body)             → insert + optional default flip in
- *                                       one transaction. Coordinates come
- *                                       from the iOS MapKit geocoder; this
- *                                       service does not geocode itself.
+ *   create(userId, body)             → server-side geocode + insert +
+ *                                       optional default flip. The stored
+ *                                       location comes from the API's own
+ *                                       geocoder (audit H-2); the client's
+ *                                       coordinates are only a drift check.
  *   update(userId, id, patch)        → partial update. `isDefault: true`
  *                                       routes through the atomic singleton
  *                                       flip so two rows can never both be
@@ -29,18 +30,26 @@
  * to publish a `address.created` event), the closure already keys repos
  * to the `tx` Database the wrapper hands in.
  *
- * Geocoding intentionally lives client-side. The Phase-8 reverse
- * geocoder client never shipped, and MapKit's CLGeocoder gives the iOS
- * client a lat/lng pair directly from the user's typed-or-picked
- * address — round-tripping through a server geocoder would cost a
- * network hop and provide no compliance benefit (the dispensary's
- * delivery-polygon test runs against `location` regardless of how it
- * was acquired). ADR 0006 captures the decision alongside the MapKit
- * choice for tracking.
+ * Server-side geocoding (audit H-2, supersedes ADR 0006's client-only
+ * decision): trusting the client's coordinates let a Hudson, WI street
+ * address with Twin Cities coordinates pass the delivery geofence, so a
+ * driver would carry cannabis across state lines. Every create, and every
+ * PATCH that touches a location-bearing field (or edits a not-yet-validated
+ * row), now runs `verifyDeliveryAddress`: the street address is geocoded by
+ * the API, rejected unless it resolves inside Minnesota, rejected if the
+ * client's pin drifts too far from it, and the GEOCODED point is what gets
+ * stored, with `is_validated = true`. Checkout refuses addresses that are
+ * not validated.
  */
 import { type Database, type UserAddress, type UserAddressesRepository } from '@dankdash/db';
 import { NotFoundError } from '@dankdash/types';
 import { Injectable } from '@nestjs/common';
+import {
+  verifyDeliveryAddress,
+  type AddressVerificationOptions,
+  type VerifiedDeliveryAddress,
+} from '../geocoding/address-verification.js';
+import type { GeocodingService } from '../geocoding/geocoding.types.js';
 import type {
   CreateAddressRequestDto,
   ListAddressesResponse,
@@ -59,6 +68,10 @@ export class AddressesService {
   constructor(
     private readonly db: Database,
     private readonly reposFor: AddressesScopedReposFactory,
+    private readonly geocoder: GeocodingService,
+    private readonly verification: AddressVerificationOptions,
+    /** Test seam. */
+    private readonly clock: () => Date = (): Date => new Date(),
   ) {}
 
   async listForUser(userId: string): Promise<ListAddressesResponse> {
@@ -67,6 +80,20 @@ export class AddressesService {
   }
 
   async create(userId: string, body: CreateAddressRequestDto): Promise<UserAddressResponse> {
+    // Geocode before touching the DB: a rejected address writes nothing.
+    const verified = await verifyDeliveryAddress(
+      this.geocoder,
+      {
+        line1: body.line1,
+        line2: body.line2 ?? null,
+        city: body.city,
+        region: body.region,
+        postalCode: body.postalCode,
+        country: body.country,
+        clientLocation: { latitude: body.latitude, longitude: body.longitude },
+      },
+      this.verification,
+    );
     const repos = this.reposFor(this.db).userAddresses;
     const created = await repos.create({
       userId,
@@ -74,10 +101,12 @@ export class AddressesService {
       line1: body.line1,
       line2: body.line2 ?? null,
       city: body.city,
-      region: body.region,
+      region: verified.region,
       postalCode: body.postalCode,
-      country: body.country,
-      location: { type: 'Point', coordinates: [body.longitude, body.latitude] },
+      country: verified.country,
+      location: toGeoPoint(verified),
+      isValidated: true,
+      validatedAt: this.clock(),
       deliveryInstructions: body.deliveryInstructions ?? null,
       // `isDefault` is never set inline — even when `setAsDefault` is true
       // the canonical path is repo.setDefault, which atomically clears the
@@ -109,39 +138,50 @@ export class AddressesService {
       throw new NotFoundError('UserAddress', id);
     }
 
-    const hasFieldEdits =
-      patch.label !== undefined ||
+    const touchesLocation =
       patch.line1 !== undefined ||
-      patch.line2 !== undefined ||
       patch.city !== undefined ||
       patch.region !== undefined ||
       patch.postalCode !== undefined ||
       patch.country !== undefined ||
-      patch.latitude !== undefined ||
+      patch.latitude !== undefined;
+    const hasFieldEdits =
+      touchesLocation ||
+      patch.label !== undefined ||
+      patch.line2 !== undefined ||
       patch.deliveryInstructions !== undefined;
 
+    // Re-verify whenever the location could have changed, and also on any
+    // field edit of a row that was never validated (legacy rows saved before
+    // server-side geocoding): that is how such a row becomes usable at
+    // checkout again. The merged address is what gets geocoded.
+    const verified =
+      hasFieldEdits && (touchesLocation || !existing.isValidated)
+        ? await this.verifyMerged(existing, patch)
+        : null;
+
     if (hasFieldEdits) {
-      const updated = await repos.update(id, {
-        ...(patch.label !== undefined ? { label: patch.label } : {}),
-        ...(patch.line1 !== undefined ? { line1: patch.line1 } : {}),
-        ...(patch.line2 !== undefined ? { line2: patch.line2 } : {}),
-        ...(patch.city !== undefined ? { city: patch.city } : {}),
-        ...(patch.region !== undefined ? { region: patch.region } : {}),
-        ...(patch.postalCode !== undefined ? { postalCode: patch.postalCode } : {}),
-        ...(patch.country !== undefined ? { country: patch.country } : {}),
-        ...(patch.deliveryInstructions !== undefined
-          ? { deliveryInstructions: patch.deliveryInstructions }
-          : {}),
-        // The DTO refine guarantees latitude/longitude move together.
-        ...(patch.latitude !== undefined && patch.longitude !== undefined
-          ? {
-              location: {
-                type: 'Point' as const,
-                coordinates: [patch.longitude, patch.latitude],
-              },
-            }
-          : {}),
-      });
+      const updated = await repos.update(
+        id,
+        {
+          ...(patch.label !== undefined ? { label: patch.label } : {}),
+          ...(patch.line1 !== undefined ? { line1: patch.line1 } : {}),
+          ...(patch.line2 !== undefined ? { line2: patch.line2 } : {}),
+          ...(patch.city !== undefined ? { city: patch.city } : {}),
+          ...(patch.postalCode !== undefined ? { postalCode: patch.postalCode } : {}),
+          ...(patch.deliveryInstructions !== undefined
+            ? { deliveryInstructions: patch.deliveryInstructions }
+            : {}),
+          ...(verified !== null
+            ? {
+                region: verified.region,
+                country: verified.country,
+                location: toGeoPoint(verified),
+              }
+            : {}),
+        },
+        verified !== null ? { validatedAt: this.clock() } : undefined,
+      );
       if (updated === null) {
         throw new NotFoundError('UserAddress', id);
       }
@@ -156,6 +196,35 @@ export class AddressesService {
       throw new NotFoundError('UserAddress', id);
     }
     return toResponse(refreshed);
+  }
+
+  /**
+   * Geocodes the address as it will look after `patch` is applied. When the
+   * patch carries no new pin, the row's stored (previously geocoded) point
+   * stands in for the client's location, so a street change that moves the
+   * address far away is rejected until the client sends the new pin.
+   */
+  private async verifyMerged(
+    existing: UserAddress,
+    patch: PatchAddressRequestDto,
+  ): Promise<VerifiedDeliveryAddress> {
+    const [storedLng, storedLat] = existing.location.coordinates;
+    return verifyDeliveryAddress(
+      this.geocoder,
+      {
+        line1: patch.line1 ?? existing.line1,
+        line2: patch.line2 !== undefined ? patch.line2 : existing.line2,
+        city: patch.city ?? existing.city,
+        region: patch.region ?? existing.region,
+        postalCode: patch.postalCode ?? existing.postalCode,
+        country: patch.country ?? existing.country,
+        clientLocation: {
+          latitude: patch.latitude ?? storedLat,
+          longitude: patch.longitude ?? storedLng,
+        },
+      },
+      this.verification,
+    );
   }
 
   async remove(userId: string, id: string): Promise<void> {
@@ -175,6 +244,13 @@ export class AddressesService {
     // auto-promote a different row (that would be a surprising mutation).
     await repos.softDelete(id);
   }
+}
+
+function toGeoPoint(verified: VerifiedDeliveryAddress): UserAddress['location'] {
+  return {
+    type: 'Point',
+    coordinates: [verified.location.longitude, verified.location.latitude],
+  };
 }
 
 function toResponse(row: UserAddress): UserAddressResponse {

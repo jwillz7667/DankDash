@@ -23,9 +23,12 @@
  *   - update + isDefault: routes through setDefault
  *   - update with field edits + isDefault: both happen
  */
-import { NotFoundError } from '@dankdash/types';
+import { ExternalServiceError, NotFoundError } from '@dankdash/types';
 import { describe, expect, it } from 'vitest';
+import { AddressValidationError } from '../geocoding/address-verification.js';
+import { FakeGeocodingService } from '../geocoding/fake-geocoding.service.js';
 import { AddressesService, type AddressesScopedRepos } from './addresses.service.js';
+import type { GeocodeResult, GeocodingService } from '../geocoding/geocoding.types.js';
 import type {
   CreateUserAddressInput,
   Database,
@@ -77,7 +80,11 @@ class FakeUserAddressesRepo implements Pick<
   public byId = new Map<string, UserAddress>();
 
   public createCalls: CreateUserAddressInput[] = [];
-  public updateCalls: { id: string; patch: UpdateUserAddressPatch }[] = [];
+  public updateCalls: {
+    id: string;
+    patch: UpdateUserAddressPatch;
+    verification: { readonly validatedAt: Date } | undefined;
+  }[] = [];
   public setDefaultCalls: { userId: string; addressId: string }[] = [];
   public softDeleteCalls: string[] = [];
 
@@ -95,8 +102,12 @@ class FakeUserAddressesRepo implements Pick<
     return Promise.resolve(this.createResponse);
   };
 
-  update = (id: string, patch: UpdateUserAddressPatch): Promise<UserAddress | null> => {
-    this.updateCalls.push({ id, patch });
+  update = (
+    id: string,
+    patch: UpdateUserAddressPatch,
+    verification?: { readonly validatedAt: Date },
+  ): Promise<UserAddress | null> => {
+    this.updateCalls.push({ id, patch, verification });
     if (this.updateResponse !== null) this.byId.set(id, this.updateResponse);
     return Promise.resolve(this.updateResponse);
   };
@@ -112,13 +123,44 @@ class FakeUserAddressesRepo implements Pick<
   };
 }
 
-function makeService(): { service: AddressesService; repo: FakeUserAddressesRepo } {
+const NOW = new Date('2026-12-02T18:00:00.000Z');
+
+function makeService(geocoder: GeocodingService = new FakeGeocodingService()): {
+  service: AddressesService;
+  repo: FakeUserAddressesRepo;
+} {
   const repo = new FakeUserAddressesRepo();
   const scoped: AddressesScopedRepos = {
     userAddresses: repo as unknown as UserAddressesRepository,
   };
-  const service = new AddressesService(FAKE_DB, () => scoped);
+  const service = new AddressesService(
+    FAKE_DB,
+    () => scoped,
+    geocoder,
+    { maxDriftMeters: 300 },
+    () => NOW,
+  );
   return { service, repo };
+}
+
+const NICOLLET = {
+  line1: '100 Nicollet Mall',
+  city: 'Minneapolis',
+  region: 'MN',
+  postalCode: '55401',
+  country: 'US',
+  latitude: 44.97,
+  longitude: -93.27,
+} as const;
+
+function geocoded(overrides: Partial<GeocodeResult> = {}): GeocodeResult {
+  return {
+    location: { latitude: 44.9701, longitude: -93.2701 },
+    countryCode: 'US',
+    stateCode: 'MN',
+    precision: 'rooftop',
+    ...overrides,
+  };
 }
 
 describe('AddressesService.listForUser', () => {
@@ -291,7 +333,7 @@ describe('AddressesService.create', () => {
 describe('AddressesService.update', () => {
   it('forwards only provided fields — absent fields are NOT spread as undefined', async () => {
     const { service, repo } = makeService();
-    repo.byId.set(ADDRESS_ID, makeAddress());
+    repo.byId.set(ADDRESS_ID, makeAddress({ isValidated: true, validatedAt: NOW }));
     repo.updateResponse = makeAddress({ label: 'Renamed' });
 
     await service.update(USER_ID, ADDRESS_ID, { label: 'Renamed' });
@@ -333,7 +375,7 @@ describe('AddressesService.update', () => {
 
   it('does both repo.update and repo.setDefault when patch carries both', async () => {
     const { service, repo } = makeService();
-    repo.byId.set(ADDRESS_ID, makeAddress());
+    repo.byId.set(ADDRESS_ID, makeAddress({ isValidated: true, validatedAt: NOW }));
     repo.updateResponse = makeAddress({ label: 'Renamed' });
 
     await service.update(USER_ID, ADDRESS_ID, { label: 'Renamed', isDefault: true });
@@ -384,6 +426,189 @@ describe('AddressesService.update', () => {
 
     expect(result.label).toBe('Renamed');
     expect(result.city).toBe('Saint Paul');
+  });
+});
+
+describe('AddressesService server-side geocoding (H-2)', () => {
+  it('stores the GEOCODED location, not the client pin, and marks the row validated', async () => {
+    const geocoder = new FakeGeocodingService([
+      { line1: NICOLLET.line1, postalCode: NICOLLET.postalCode, result: geocoded() },
+    ]);
+    const { service, repo } = makeService(geocoder);
+
+    await service.create(USER_ID, NICOLLET);
+
+    expect(repo.createCalls[0]?.location).toEqual({
+      type: 'Point',
+      coordinates: [-93.2701, 44.9701],
+    });
+    expect(repo.createCalls[0]?.isValidated).toBe(true);
+    expect(repo.createCalls[0]?.validatedAt).toEqual(NOW);
+    expect(geocoder.calls[0]?.clientLocation).toEqual({ latitude: 44.97, longitude: -93.27 });
+  });
+
+  it('rejects a Hudson, WI street address submitted with Twin Cities coordinates', async () => {
+    const geocoder = new FakeGeocodingService([
+      {
+        line1: '500 2nd St',
+        postalCode: '54016',
+        result: geocoded({
+          location: { latitude: 44.9747, longitude: -92.7568 },
+          stateCode: 'WI',
+        }),
+      },
+    ]);
+    const { service, repo } = makeService(geocoder);
+
+    const attempt = service.create(USER_ID, {
+      ...NICOLLET,
+      line1: '500 2nd St',
+      city: 'Hudson',
+      postalCode: '54016',
+    });
+    await expect(attempt).rejects.toBeInstanceOf(AddressValidationError);
+    await expect(attempt).rejects.toMatchObject({ code: 'ADDRESS_OUT_OF_STATE', statusCode: 422 });
+    expect(repo.createCalls).toEqual([]);
+  });
+
+  it('rejects a submitted region other than Minnesota before geocoding', async () => {
+    const geocoder = new FakeGeocodingService();
+    const { service, repo } = makeService(geocoder);
+
+    await expect(service.create(USER_ID, { ...NICOLLET, region: 'WI' })).rejects.toMatchObject({
+      code: 'ADDRESS_REGION_NOT_SERVED',
+    });
+    expect(geocoder.calls).toEqual([]);
+    expect(repo.createCalls).toEqual([]);
+  });
+
+  it('normalises "Minnesota" to MN', async () => {
+    const { service, repo } = makeService();
+    await service.create(USER_ID, { ...NICOLLET, region: 'Minnesota' });
+    expect(repo.createCalls[0]?.region).toBe('MN');
+  });
+
+  it('rejects a non-US country', async () => {
+    const { service } = makeService();
+    await expect(service.create(USER_ID, { ...NICOLLET, country: 'CA' })).rejects.toMatchObject({
+      code: 'ADDRESS_COUNTRY_NOT_SERVED',
+    });
+  });
+
+  it('rejects when the geocoder places the address outside the US', async () => {
+    const geocoder = new FakeGeocodingService([
+      {
+        line1: NICOLLET.line1,
+        postalCode: NICOLLET.postalCode,
+        result: geocoded({ countryCode: 'CA' }),
+      },
+    ]);
+    const { service } = makeService(geocoder);
+    await expect(service.create(USER_ID, NICOLLET)).rejects.toMatchObject({
+      code: 'ADDRESS_COUNTRY_NOT_SERVED',
+    });
+  });
+
+  it('rejects an address the geocoder cannot find', async () => {
+    const geocoder = new FakeGeocodingService([
+      { line1: NICOLLET.line1, postalCode: NICOLLET.postalCode, result: null },
+    ]);
+    const { service } = makeService(geocoder);
+    await expect(service.create(USER_ID, NICOLLET)).rejects.toMatchObject({
+      code: 'ADDRESS_NOT_GEOCODABLE',
+    });
+  });
+
+  it('rejects an approximate (ZIP-centroid) match', async () => {
+    const geocoder = new FakeGeocodingService([
+      {
+        line1: NICOLLET.line1,
+        postalCode: NICOLLET.postalCode,
+        result: geocoded({ precision: 'approximate' }),
+      },
+    ]);
+    const { service } = makeService(geocoder);
+    await expect(service.create(USER_ID, NICOLLET)).rejects.toMatchObject({
+      code: 'ADDRESS_IMPRECISE',
+    });
+  });
+
+  it('rejects when the client pin drifts beyond the threshold from the geocode', async () => {
+    const geocoder = new FakeGeocodingService([
+      {
+        line1: NICOLLET.line1,
+        postalCode: NICOLLET.postalCode,
+        // About 1.1 km north of the submitted pin.
+        result: geocoded({ location: { latitude: 44.98, longitude: -93.27 } }),
+      },
+    ]);
+    const { service, repo } = makeService(geocoder);
+    await expect(service.create(USER_ID, NICOLLET)).rejects.toMatchObject({
+      code: 'ADDRESS_LOCATION_MISMATCH',
+    });
+    expect(repo.createCalls).toEqual([]);
+  });
+
+  it('propagates a geocoder outage and saves nothing (fail closed)', async () => {
+    const geocoder: GeocodingService = {
+      geocode: () => Promise.reject(new ExternalServiceError('google-geocoding', 'down')),
+    };
+    const { service, repo } = makeService(geocoder);
+    await expect(service.create(USER_ID, NICOLLET)).rejects.toBeInstanceOf(ExternalServiceError);
+    expect(repo.createCalls).toEqual([]);
+  });
+
+  it('re-verifies on a street edit, using the stored point when no new pin is sent', async () => {
+    const geocoder = new FakeGeocodingService([
+      {
+        line1: '200 Nicollet Mall',
+        postalCode: '55401',
+        result: geocoded({ location: { latitude: 44.9712, longitude: -93.2712 } }),
+      },
+    ]);
+    const { service, repo } = makeService(geocoder);
+    repo.byId.set(ADDRESS_ID, makeAddress({ isValidated: true, validatedAt: NOW }));
+
+    await service.update(USER_ID, ADDRESS_ID, { line1: '200 Nicollet Mall' });
+
+    expect(geocoder.calls[0]?.clientLocation).toEqual({ latitude: 44.97, longitude: -93.27 });
+    expect(repo.updateCalls[0]?.patch.location).toEqual({
+      type: 'Point',
+      coordinates: [-93.2712, 44.9712],
+    });
+    expect(repo.updateCalls[0]?.verification).toEqual({ validatedAt: NOW });
+  });
+
+  it('rejects a PATCH that moves the street out of state', async () => {
+    const geocoder = new FakeGeocodingService();
+    const { service, repo } = makeService(geocoder);
+    repo.byId.set(ADDRESS_ID, makeAddress({ isValidated: true, validatedAt: NOW }));
+
+    await expect(
+      service.update(USER_ID, ADDRESS_ID, { city: 'Hudson', postalCode: '54016' }),
+    ).rejects.toMatchObject({ code: 'ADDRESS_OUT_OF_STATE' });
+    expect(repo.updateCalls).toEqual([]);
+  });
+
+  it('validates a legacy (never validated) row on any field edit', async () => {
+    const { service, repo } = makeService();
+    repo.byId.set(ADDRESS_ID, makeAddress({ isValidated: false }));
+
+    await service.update(USER_ID, ADDRESS_ID, { label: 'Home' });
+
+    expect(repo.updateCalls[0]?.verification).toEqual({ validatedAt: NOW });
+    expect(repo.updateCalls[0]?.patch.region).toBe('MN');
+  });
+
+  it('does not geocode a label-only edit of a validated row', async () => {
+    const geocoder = new FakeGeocodingService();
+    const { service, repo } = makeService(geocoder);
+    repo.byId.set(ADDRESS_ID, makeAddress({ isValidated: true, validatedAt: NOW }));
+
+    await service.update(USER_ID, ADDRESS_ID, { label: 'Work', line2: 'Suite 4' });
+
+    expect(geocoder.calls).toEqual([]);
+    expect(repo.updateCalls[0]?.verification).toBeUndefined();
   });
 });
 
