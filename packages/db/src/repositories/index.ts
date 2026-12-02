@@ -20,6 +20,8 @@ export {
   AgeVerificationsRepository,
   ComplianceChecksRepository,
   MetrcTransactionsRepository,
+  type MetrcCreateIfAbsentResult,
+  type MetrcRetryInput,
 } from './compliance.repo.js';
 export {
   FavoritesRepository,

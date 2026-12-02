@@ -1793,55 +1793,88 @@ describe('repository coverage', () => {
       const pending = await metrc.listByStatus('pending');
       expect(pending.length).toBeGreaterThanOrEqual(3);
 
-      // Claim a batch — the lease pushes next_retry_at forward by the
-      // configured window so a concurrent claim doesn't re-pick the row.
+      // Claim one row at a time: each claim stamps its own lease token
+      // and pushes next_retry_at forward by the lease window.
       const claimNow = new Date();
       const leaseMs = 60_000;
-      const claimed = await metrc.claimDueForReporting(claimNow, 10, leaseMs);
-      const claimedIds = new Set(claimed.map((r) => r.id));
-      expect(claimedIds.has(tA.id)).toBe(true);
-      expect(claimedIds.has(tB.id)).toBe(true);
-      expect(claimedIds.has(tC.id)).toBe(true);
-      for (const row of claimed) {
+      const claimed = new Map<string, string>();
+      for (;;) {
+        const row = await metrc.claimNextDue(claimNow, leaseMs);
+        if (row === null) break;
+        expect(row.leaseToken).not.toBeNull();
         expect(row.nextRetryAt.getTime()).toBe(claimNow.getTime() + leaseMs);
+        claimed.set(row.id, row.leaseToken ?? '');
       }
+      expect(claimed.has(tA.id)).toBe(true);
+      expect(claimed.has(tB.id)).toBe(true);
+      expect(claimed.has(tC.id)).toBe(true);
+      const tokenA = claimed.get(tA.id) ?? '';
+      const tokenB = claimed.get(tB.id) ?? '';
+      const tokenC = claimed.get(tC.id) ?? '';
 
-      // A second claim at the same instant finds nothing — the lease
-      // covers every row we just took.
-      const secondClaim = await metrc.claimDueForReporting(claimNow, 10, leaseMs);
-      const secondClaimIds = new Set(secondClaim.map((r) => r.id));
-      expect(secondClaimIds.has(tA.id)).toBe(false);
-      expect(secondClaimIds.has(tB.id)).toBe(false);
-      expect(secondClaimIds.has(tC.id)).toBe(false);
+      // A second claim at the same instant finds nothing — every row is
+      // under lease.
+      expect(await metrc.claimNextDue(claimNow, leaseMs)).toBeNull();
+
+      // Fencing: a write with a stale lease token is a no-op.
+      expect(await metrc.markReported(tA.id, tokenB, { ok: true })).toBeNull();
+      expect((await metrc.findById(tA.id))?.status).toBe('pending');
 
       // markReported leaves metricReceiptId NULL — Metrc's POST returns
       // an empty body and the receipt id only surfaces later via the
       // reconciliation cron's /receipts/active query.
-      const reported = await metrc.markReported(tA.id, { ok: true });
+      const reported = await metrc.markReported(tA.id, tokenA, { ok: true });
       expect(reported?.status).toBe('reported');
       expect(reported?.metrcReceiptId).toBeNull();
       expect(reported?.failureReason).toBeNull();
+      expect(reported?.leaseToken).toBeNull();
+      // The lease is spent: a replay of the same write does nothing.
+      expect(await metrc.markReported(tA.id, tokenA, { ok: true })).toBeNull();
 
       // Transient failure → row stays in pending, retry_count bumps,
-      // nextRetryAt advances to the caller-supplied window.
-      const retryAt1 = new Date(claimNow.getTime() + 60_000);
-      const retried = await metrc.scheduleRetry(tB.id, retryAt1, 'timeout', { code: 504 });
+      // nextRetryAt advances to the caller-supplied window, and the
+      // unknown-outcome marker keeps its earliest value.
+      const retryAt1 = new Date(claimNow.getTime() + 30_000);
+      const unknownSince = new Date(claimNow.getTime() - 1_000);
+      const retried = await metrc.scheduleRetry(tB.id, tokenB, {
+        nextRetryAt: retryAt1,
+        failureReason: 'timeout',
+        responsePayload: { code: 504 },
+        outcomeUnknownSince: unknownSince,
+      });
       expect(retried?.status).toBe('pending');
       expect(retried?.retryCount).toBe(1);
       expect(retried?.nextRetryAt.getTime()).toBe(retryAt1.getTime());
+      expect(retried?.outcomeUnknownSince?.getTime()).toBe(unknownSince.getTime());
 
+      const reclaimed = await metrc.claimNextDue(new Date(retryAt1.getTime() + 1), leaseMs);
+      expect(reclaimed?.id).toBe(tB.id);
       const retryAt2 = new Date(claimNow.getTime() + 300_000);
-      const retried2 = await metrc.scheduleRetry(tB.id, retryAt2, 'timeout');
+      const retried2 = await metrc.scheduleRetry(tB.id, reclaimed?.leaseToken ?? '', {
+        nextRetryAt: retryAt2,
+        failureReason: 'timeout',
+        outcomeUnknownSince: new Date(claimNow.getTime() + 5_000),
+      });
       expect(retried2?.status).toBe('pending');
       expect(retried2?.retryCount).toBe(2);
+      expect(retried2?.outcomeUnknownSince?.getTime()).toBe(unknownSince.getTime());
 
       // Terminal failure on tC (e.g. 422) — status flips to failed,
       // retry_count still increments so the alert payload shows the
       // full attempt count.
-      const failed = await metrc.markFailedTerminal(tC.id, 'invalid package tag', { code: 422 });
+      const failed = await metrc.markFailedTerminal(tC.id, tokenC, 'invalid package tag', {
+        code: 422,
+      });
       expect(failed?.status).toBe('failed');
       expect(failed?.failureReason).toBe('invalid package tag');
       expect(failed?.retryCount).toBe(1);
+
+      // Escalation fires once per failed row.
+      const unescalated = await metrc.listUnescalatedFailed();
+      expect(unescalated.some((r) => r.id === tC.id)).toBe(true);
+      expect(await metrc.markEscalated(tC.id, new Date())).toBe(true);
+      expect(await metrc.markEscalated(tC.id, new Date())).toBe(false);
+      expect((await metrc.listUnescalatedFailed()).some((r) => r.id === tC.id)).toBe(false);
 
       // Reconciliation cron matched the reported row to an upstream
       // receipt; markReconciled stamps the receipt id and flips status.
@@ -1864,13 +1897,111 @@ describe('repository coverage', () => {
       expect(inWindowIds.has(tC.id)).toBe(false);
     });
 
-    it('MetrcTransactionsRepository.claimDueForReporting: validates limit and leaseMs', async () => {
+    it('MetrcTransactionsRepository.claimNextDue: validates leaseMs', async () => {
       const pool = getPool();
       const metrc = new MetrcTransactionsRepository(pool.db);
       const now = new Date();
-      await expect(metrc.claimDueForReporting(now, 0, 1_000)).rejects.toThrow(/limit/);
-      await expect(metrc.claimDueForReporting(now, 1, 0)).rejects.toThrow(/leaseMs/);
-      await expect(metrc.claimDueForReporting(now, 1.5, 1_000)).rejects.toThrow(/limit/);
+      await expect(metrc.claimNextDue(now, 0)).rejects.toThrow(/leaseMs/);
+      await expect(metrc.claimNextDue(now, 1.5)).rejects.toThrow(/leaseMs/);
+      await expect(metrc.listCompletedSalesWithoutRow(0)).rejects.toThrow(/limit/);
+    });
+
+    it('MetrcTransactionsRepository.claimNextDue: concurrent claimers never share a row', async () => {
+      const pool = getPool();
+      const metrc = new MetrcTransactionsRepository(pool.db);
+      for (let i = 0; i < 4; i += 1) {
+        const shortCode = `MC${Math.floor(Math.random() * 1_000_000)}`;
+        const [order] = await pool.sql<{ id: string }[]>`
+          INSERT INTO orders (
+            short_code, user_id, dispensary_id, delivery_address_id,
+            subtotal_cents, cannabis_tax_cents, sales_tax_cents,
+            delivery_fee_cents, total_cents,
+            compliance_check_payload, delivery_address_snapshot
+          )
+          VALUES (
+            ${shortCode}, ${ALICE}, ${MPLS}, ${ADDR_ALICE},
+            1_000, 0, 0, 0, 1_000,
+            '{}'::jsonb, '{}'::jsonb
+          )
+          RETURNING id
+        `;
+        await metrc.create({ orderId: order!.id, packageTags: ['T'] });
+      }
+      const now = new Date(Date.now() + 1_000);
+      const results = await Promise.all(
+        Array.from({ length: 8 }, () => metrc.claimNextDue(now, 60_000)),
+      );
+      const ids = results.filter((r) => r !== null).map((r) => r.id);
+      expect(ids.length).toBeGreaterThanOrEqual(4);
+      expect(new Set(ids).size).toBe(ids.length);
+    });
+
+    it('MetrcTransactionsRepository: each receipt id is consumed by one row only', async () => {
+      const pool = getPool();
+      const metrc = new MetrcTransactionsRepository(pool.db);
+      async function makeOrder(): Promise<string> {
+        const shortCode = `MR${Math.floor(Math.random() * 1_000_000)}`;
+        const [order] = await pool.sql<{ id: string }[]>`
+          INSERT INTO orders (
+            short_code, user_id, dispensary_id, delivery_address_id,
+            subtotal_cents, cannabis_tax_cents, sales_tax_cents,
+            delivery_fee_cents, total_cents,
+            compliance_check_payload, delivery_address_snapshot
+          )
+          VALUES (
+            ${shortCode}, ${ALICE}, ${MPLS}, ${ADDR_ALICE},
+            1_000, 0, 0, 0, 1_000,
+            '{}'::jsonb, '{}'::jsonb
+          )
+          RETURNING id
+        `;
+        return order!.id;
+      }
+      const a = await metrc.create({ orderId: await makeOrder(), packageTags: ['T'] });
+      const b = await metrc.create({ orderId: await makeOrder(), packageTags: ['T'] });
+      const receiptId = `rcpt-${String(Math.floor(Math.random() * 1_000_000))}`;
+      expect((await metrc.markReconciled(a.id, receiptId))?.metrcReceiptId).toBe(receiptId);
+      expect(await metrc.markReconciled(b.id, receiptId)).toBeNull();
+      // Idempotent for the row that already holds it.
+      expect((await metrc.markReconciled(a.id, receiptId))?.id).toBe(a.id);
+      const holders = await metrc.listByReceiptIds([receiptId]);
+      expect(holders.map((r) => r.id)).toEqual([a.id]);
+      expect(await metrc.listByReceiptIds([])).toEqual([]);
+    });
+
+    it('MetrcTransactionsRepository: anti-join finds completed sales without a row; createIfAbsent is idempotent', async () => {
+      const pool = getPool();
+      const metrc = new MetrcTransactionsRepository(pool.db);
+      const shortCode = `MS${Math.floor(Math.random() * 1_000_000)}`;
+      const [order] = await pool.sql<{ id: string }[]>`
+        INSERT INTO orders (
+          short_code, user_id, dispensary_id, delivery_address_id,
+          subtotal_cents, cannabis_tax_cents, sales_tax_cents,
+          delivery_fee_cents, total_cents,
+          compliance_check_payload, delivery_address_snapshot
+        )
+        VALUES (
+          ${shortCode}, ${ALICE}, ${MPLS}, ${ADDR_ALICE},
+          1_000, 0, 0, 0, 1_000,
+          '{}'::jsonb, '{}'::jsonb
+        )
+        RETURNING id
+      `;
+      const orderId = order!.id;
+      // Status changes outside OrderTransitionService are only acceptable
+      // in a repository fixture; the anti-join reads status + delivered_at.
+      await pool.sql`
+        UPDATE orders SET status = 'disputed', delivered_at = now() WHERE id = ${orderId}
+      `;
+      const missing = await metrc.listCompletedSalesWithoutRow(10_000);
+      expect(missing).toContain(orderId);
+
+      const first = await metrc.createIfAbsent({ orderId, packageTags: ['T'] });
+      expect(first.created).toBe(true);
+      const second = await metrc.createIfAbsent({ orderId, packageTags: ['T'] });
+      expect(second.created).toBe(false);
+      expect(second.row?.id).toBe(first.row?.id);
+      expect(await metrc.listCompletedSalesWithoutRow(10_000)).not.toContain(orderId);
     });
 
     it('AgeVerificationsRepository: latestPassed + findForOrder + findByProviderSessionId', async () => {

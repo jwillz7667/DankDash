@@ -152,6 +152,7 @@ const LOCATION_HISTORY_COLUMNS = {
   headingDeg: driverLocationHistory.headingDeg,
   batteryPct: driverLocationHistory.batteryPct,
   recordedAt: driverLocationHistory.recordedAt,
+  ingestKey: driverLocationHistory.ingestKey,
 } as const;
 
 function inflateShift(row: DriverShiftRow): DriverShift {

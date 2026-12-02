@@ -109,6 +109,13 @@ export const driverLocationHistory = pgTable(
     headingDeg: numeric('heading_deg', { precision: 5, scale: 2 }),
     batteryPct: smallint('battery_pct'),
     recordedAt: timestamp('recorded_at', { withTimezone: true, mode: 'date' }).notNull(),
+    /**
+     * Redis stream entry id that produced the row (migration 0032). Unique
+     * together with `recorded_at` (`dlh_ingest_key_unique`, declared in raw
+     * SQL because the table is partitioned) so a redelivered entry is a
+     * no-op. NULL for rows written before 0032.
+     */
+    ingestKey: text('ingest_key'),
   },
   () => [
     // PK and partition declared in raw migration SQL.

@@ -72,10 +72,30 @@ export const metrcTransactions = pgTable(
       .defaultNow(),
     responsePayload: jsonb('response_payload'),
     failureReason: text('failure_reason'),
+    /**
+     * Per-row claim token (migration 0032). Set by `claimNextDue`, cleared
+     * by the outcome write. Every outcome write is fenced on it so a
+     * worker whose lease expired cannot clobber the re-claimer's result.
+     */
+    leaseToken: uuid('lease_token'),
+    /**
+     * Set when an attempt may have reached Metrc without a definitive
+     * answer (post-send timeout/reset, 502/504). While set, the worker
+     * looks the receipt up before re-POSTing.
+     */
+    outcomeUnknownSince: timestamp('outcome_unknown_since', { withTimezone: true, mode: 'date' }),
+    /** When a terminal failure was escalated to a human; escalation fires once. */
+    escalatedAt: timestamp('escalated_at', { withTimezone: true, mode: 'date' }),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
   },
   (table) => [
+    index('metrc_transactions_receipt_id_idx')
+      .on(table.metrcReceiptId)
+      .where(sql`${table.metrcReceiptId} IS NOT NULL`),
+    index('metrc_transactions_unescalated_failed_idx')
+      .on(table.updatedAt)
+      .where(sql`${table.status} = 'failed' AND ${table.escalatedAt} IS NULL`),
     index('metrc_transactions_due_idx')
       .on(table.nextRetryAt)
       .where(sql`${table.status} = 'pending'`),
