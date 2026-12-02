@@ -13,6 +13,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import { VendorOrdersController } from './vendor-orders.controller.js';
+import type { VendorOrderCancelService } from './vendor-order-cancel.service.js';
 import type { OrderTransitionService } from './order-transition.service.js';
 import type { OrdersService } from './orders.service.js';
 import type { VendorContext } from '../listings/vendor/vendor-context.types.js';
@@ -160,22 +161,64 @@ class FakeTransitionService {
   };
 }
 
+class FakeCancelService {
+  public calls: {
+    actor: { userId: string; dispensaryId: string };
+    orderId: string;
+    reason: string;
+  }[] = [];
+
+  cancel = (
+    actor: { userId: string; dispensaryId: string },
+    orderId: string,
+    reason: string,
+  ): Promise<{ orderId: string; fromStatus: Order['status']; toStatus: Order['status'] }> => {
+    this.calls.push({ actor, orderId, reason });
+    return Promise.resolve({ orderId, fromStatus: 'prepping', toStatus: 'canceled' });
+  };
+}
+
 function makeController(): {
   controller: VendorOrdersController;
   svc: FakeOrdersService;
   tx: FakeTransitionService;
+  cancel: FakeCancelService;
 } {
   const svc = new FakeOrdersService();
   const tx = new FakeTransitionService();
+  const cancel = new FakeCancelService();
   return {
     controller: new VendorOrdersController(
       tx as unknown as OrderTransitionService,
       svc as unknown as OrdersService,
+      cancel as unknown as VendorOrderCancelService,
     ),
     svc,
     tx,
+    cancel,
   };
 }
+
+describe('VendorOrdersController.cancel (STORE_CANCEL, audit H-12)', () => {
+  it('pre-checks ownership, then cancels through the cancel service with the vendor actor', async () => {
+    const { controller, svc, cancel, tx } = makeController();
+
+    const res = await controller.cancel(CTX, ORDER_ID, { reason: 'out of stock' });
+
+    expect(svc.findForDispensaryCalls).toEqual([
+      { dispensaryId: DISPENSARY_ID, orderId: ORDER_ID },
+    ]);
+    expect(cancel.calls).toEqual([
+      {
+        actor: { userId: CTX.userId, dispensaryId: DISPENSARY_ID },
+        orderId: ORDER_ID,
+        reason: 'out of stock',
+      },
+    ]);
+    expect(tx.calls).toHaveLength(0);
+    expect(res).toMatchObject({ id: ORDER_ID, status: 'canceled' });
+  });
+});
 
 describe('VendorOrdersController', () => {
   describe('list (queue feed)', () => {

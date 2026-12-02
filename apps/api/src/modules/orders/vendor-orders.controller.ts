@@ -1,5 +1,5 @@
 /**
- * /v1/vendor/orders/:id/{accept,reject,prepped,ready,handoff} — vendor
+ * /v1/vendor/orders/:id/{accept,reject,prepped,ready,handoff,cancel} — vendor
  * lifecycle controls. Each endpoint funnels through OrderTransitionService;
  * the controller's job is parsing the path, attaching the actor, and
  * projecting the response.
@@ -47,6 +47,7 @@ import {
   projectVendorQueueOrder,
 } from './order.projection.js';
 import { OrdersService } from './orders.service.js';
+import { VendorOrderCancelService } from './vendor-order-cancel.service.js';
 import type { VendorContext } from '../listings/vendor/vendor-context.types.js';
 
 @Controller('vendor/orders')
@@ -56,6 +57,7 @@ export class VendorOrdersController {
   constructor(
     private readonly transitions: OrderTransitionService,
     private readonly orders: OrdersService,
+    private readonly cancelService: VendorOrderCancelService,
   ) {}
 
   /**
@@ -162,6 +164,33 @@ export class VendorOrdersController {
     @Param('id', new ParseUUIDPipe()) id: string,
   ): Promise<TransitionResponse> {
     return this.fire(ctx, id, 'DRIVER_PICKED_UP');
+  }
+
+  /**
+   * Vendor cancels an order it already accepted (STORE_CANCEL), from
+   * `accepted` through `awaiting_driver`. Expires live dispatch offers and
+   * restocks in the same transaction. Same staff allow-list as the other
+   * queue actions.
+   */
+  @Post(':id/cancel')
+  @HttpCode(HttpStatus.OK)
+  @RateLimit({ name: 'vendor-order-cancel', tracker: 'user', limit: 60, windowMs: 60_000 })
+  async cancel(
+    @CurrentDispensary() ctx: VendorContext,
+    @Param('id', new ParseUUIDPipe()) id: string,
+    @Body() body: RejectOrderRequestDto,
+  ): Promise<TransitionResponse> {
+    await this.orders.findForDispensary(ctx.dispensaryId, id);
+    const result = await this.cancelService.cancel(
+      { userId: ctx.userId, dispensaryId: ctx.dispensaryId },
+      id,
+      body.reason,
+    );
+    return {
+      id: result.orderId,
+      status: result.toStatus,
+      statusChangedAt: new Date().toISOString(),
+    };
   }
 
   private async fire(
