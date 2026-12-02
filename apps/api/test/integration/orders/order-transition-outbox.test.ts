@@ -8,8 +8,12 @@
  *     outbox row that the API drain turns into an `OrderTransitionedEvent`
  *     carrying the `order_events` id, then stamps dispatched. A second
  *     drain pass emits nothing.
+ *   - Crash recovery: an API transition that committed (`callerEmits`) but
+ *     never emitted or stamped (process died after commit) is held back
+ *     for the grace period, then drained exactly once with its original
+ *     eventId and actor, vendor dispensaryId included.
  */
-import { OrdersRepository, stableUuid } from '@dankdash/db';
+import { OUTBOX_CALLER_EMIT_GRACE_MS, OrdersRepository, stableUuid } from '@dankdash/db';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -101,6 +105,63 @@ describe('order transition outbox (M-14)', () => {
     const summary = await drainer.drainOnce();
     expect(received.filter((e) => e.orderId === orderId)).toHaveLength(1);
     expect(summary.claimed).toBe(0);
+  });
+
+  it('recovers an API transition whose inline emit never happened, once, after the grace', async () => {
+    const orderId = await seedOrder('OBX003', 'placed');
+    const service = app.get(OrderTransitionService);
+
+    // The composer path commits the transition but the process "dies"
+    // before `emitDeferred`: no inline emit, no dispatched stamp.
+    const { deferredEvent } = await getPool().db.transaction((tx) =>
+      service.transitionWithinTx(
+        {
+          orderId,
+          event: 'VENDOR_ACCEPT',
+          actor: { role: 'vendor', dispensaryId: SEED_IDS.dispensary.mpls },
+          reason: 'accepted by store',
+        },
+        tx,
+      ),
+    );
+    const [row] = await outboxFor(orderId);
+    expect(row!.id).toBe(deferredEvent.eventId);
+    expect(row!.dispatched_at).toBeNull();
+    expect(received.filter((e) => e.orderId === orderId)).toHaveLength(0);
+
+    const committedAt = deferredEvent.occurredAt.getTime();
+    let nowMs = committedAt + OUTBOX_CALLER_EMIT_GRACE_MS - 1_000;
+    const recovery = new OrderTransitionOutboxDrainer({
+      orders: new OrdersRepository(getPool().db),
+      events: app.get(EventEmitter2),
+      now: () => new Date(nowMs),
+    });
+
+    // Inside the grace window the drain leaves it to the (dead) caller.
+    await recovery.drainOnce();
+    expect(received.filter((e) => e.orderId === orderId)).toHaveLength(0);
+
+    // Past the grace window the drain recovers it.
+    nowMs = committedAt + OUTBOX_CALLER_EMIT_GRACE_MS + 1_000;
+    await recovery.drainOnce();
+    const mine = received.filter((e) => e.orderId === orderId);
+    expect(mine).toHaveLength(1);
+    expect(mine[0]).toMatchObject({
+      eventId: deferredEvent.eventId,
+      fromStatus: 'placed',
+      toStatus: 'accepted',
+      event: 'VENDOR_ACCEPT',
+      actor: { role: 'vendor', dispensaryId: SEED_IDS.dispensary.mpls },
+      reason: 'accepted by store',
+    });
+    expect(mine[0]!.occurredAt.getTime()).toBe(committedAt);
+    const [after] = await outboxFor(orderId);
+    expect(after!.dispatched_at).not.toBeNull();
+
+    // A later pass, even far in the future, emits nothing more.
+    nowMs += 10 * 60_000;
+    await recovery.drainOnce();
+    expect(received.filter((e) => e.orderId === orderId)).toHaveLength(1);
   });
 
   it('a worker-originated transition reaches listeners through the drain, exactly once', async () => {

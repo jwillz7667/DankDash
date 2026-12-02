@@ -1,9 +1,13 @@
 import { type OrdersRepository, type OrderTransitionOutboxRow } from '@dankdash/db';
-import { EventEmitter2 } from '@nestjs/event-emitter';
+import { Injectable, Logger } from '@nestjs/common';
+import { EventEmitter2, EventEmitterModule, OnEvent } from '@nestjs/event-emitter';
+import { Test } from '@nestjs/testing';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  OUTBOX_PURGE_BATCH_SIZE,
+  OUTBOX_PURGE_INTERVAL_MS,
+  OUTBOX_RETENTION_MS,
   OrderTransitionOutboxDrainer,
-  outboxRetryDelayMs,
   toEvent,
 } from './order-transition-outbox.drainer.js';
 import {
@@ -39,7 +43,9 @@ function row(overrides: Partial<OrderTransitionOutboxRow> = {}): OrderTransition
 class FakeOutboxRepo {
   public claimCalls = 0;
   public readonly dispatched: string[] = [];
-  public readonly failures: { id: string; error: string; at: Date }[] = [];
+  public readonly failures: { id: string; error: string }[] = [];
+  public readonly purges: { before: Date; limit: number }[] = [];
+  public purgeResults: number[] = [];
   constructor(public pending: OrderTransitionOutboxRow[]) {}
 
   claimUndispatchedTransitions(): Promise<readonly OrderTransitionOutboxRow[]> {
@@ -54,9 +60,14 @@ class FakeOutboxRepo {
     return Promise.resolve(true);
   }
 
-  recordTransitionDispatchFailure(id: string, error: string, at: Date): Promise<void> {
-    this.failures.push({ id, error, at });
+  recordTransitionDispatchFailure(id: string, error: string): Promise<void> {
+    this.failures.push({ id, error });
     return Promise.resolve();
+  }
+
+  purgeDispatchedTransitions(before: Date, limit: number): Promise<number> {
+    this.purges.push({ before, limit });
+    return Promise.resolve(this.purgeResults.shift() ?? 0);
   }
 }
 
@@ -97,7 +108,7 @@ describe('OrderTransitionOutboxDrainer', () => {
     expect(repo.dispatched).toEqual([row().id]);
   });
 
-  it('records a failure with backoff and leaves the row undispatched when emit rejects', async () => {
+  it('records the error and leaves the row undispatched (lease retry) when emit rejects', async () => {
     const repo = new FakeOutboxRepo([row({ attempts: 3 })]);
     const events = new EventEmitter2();
     events.on(ORDER_TRANSITIONED_EVENT, () => Promise.reject(new TypeError('listener down')));
@@ -107,9 +118,7 @@ describe('OrderTransitionOutboxDrainer', () => {
 
     expect(summary.failed).toBe(1);
     expect(repo.dispatched).toEqual([]);
-    expect(repo.failures).toEqual([
-      { id: row().id, error: 'listener down', at: new Date(NOW.getTime() + 20_000) },
-    ]);
+    expect(repo.failures).toEqual([{ id: row().id, error: 'listener down' }]);
   });
 
   it('discards (stamps) a row whose event type is not an order-machine event', async () => {
@@ -191,11 +200,137 @@ describe('toEvent', () => {
   });
 });
 
-describe('outboxRetryDelayMs', () => {
-  it('backs off exponentially from 5s and caps at 10 minutes', () => {
-    expect(outboxRetryDelayMs(1)).toBe(5_000);
-    expect(outboxRetryDelayMs(2)).toBe(10_000);
-    expect(outboxRetryDelayMs(3)).toBe(20_000);
-    expect(outboxRetryDelayMs(50)).toBe(600_000);
+describe('OrderTransitionOutboxDrainer retention', () => {
+  it('purges dispatched rows older than the retention window, then waits an interval', async () => {
+    let nowMs = NOW.getTime();
+    const repo = new FakeOutboxRepo([]);
+    const drainer = new OrderTransitionOutboxDrainer({
+      orders: repo as unknown as OrdersRepository,
+      events: new EventEmitter2(),
+      now: () => new Date(nowMs),
+    });
+    repo.purgeResults = [OUTBOX_PURGE_BATCH_SIZE, 12];
+
+    expect(await drainer.purgeIfDue()).toBe(OUTBOX_PURGE_BATCH_SIZE + 12);
+    expect(repo.purges).toEqual([
+      { before: new Date(NOW.getTime() - OUTBOX_RETENTION_MS), limit: OUTBOX_PURGE_BATCH_SIZE },
+      { before: new Date(NOW.getTime() - OUTBOX_RETENTION_MS), limit: OUTBOX_PURGE_BATCH_SIZE },
+    ]);
+
+    nowMs += OUTBOX_PURGE_INTERVAL_MS - 1;
+    expect(await drainer.purgeIfDue()).toBeNull();
+    expect(repo.purges).toHaveLength(2);
+
+    nowMs += 1;
+    expect(await drainer.purgeIfDue()).toBe(0);
+    expect(repo.purges).toHaveLength(3);
+  });
+
+  it('a scheduled tick drains and then purges; a purge failure does not fail the drain', async () => {
+    const repo = new FakeOutboxRepo([row()]);
+    repo.purgeDispatchedTransitions = (): Promise<number> =>
+      Promise.reject(new TypeError('statement timeout'));
+    const errors = vi.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+    const { drainer } = makeDrainer(repo);
+
+    drainer.tick();
+    await drainer.onApplicationShutdown();
+
+    expect(repo.dispatched).toEqual([row().id]);
+    expect(errors).toHaveBeenCalledWith(
+      expect.stringContaining('order transition outbox purge failed: statement timeout'),
+    );
+    errors.mockRestore();
+  });
+});
+
+/**
+ * Real Nest listeners, registered the way production registers them.
+ * Pins the documented delivery guarantee: the outbox delivers onto the
+ * bus; it does not retry a listener that suppresses its own errors.
+ */
+@Injectable()
+class SuppressingListener {
+  public calls = 0;
+  @OnEvent(ORDER_TRANSITIONED_EVENT, { suppressErrors: true })
+  onTransitioned(): Promise<void> {
+    this.calls += 1;
+    return Promise.reject(new TypeError('redis down'));
+  }
+}
+
+@Injectable()
+class RethrowingListener {
+  public calls = 0;
+  // Nest defaults `suppressErrors` to true; only an explicit false rethrows.
+  @OnEvent(ORDER_TRANSITIONED_EVENT, { suppressErrors: false })
+  onTransitioned(): Promise<void> {
+    this.calls += 1;
+    return Promise.reject(new TypeError('provider 503'));
+  }
+}
+
+async function nestBus<T>(listener: new () => T): Promise<{
+  events: EventEmitter2;
+  instance: T;
+  close: () => Promise<void>;
+}> {
+  const moduleRef = await Test.createTestingModule({
+    imports: [EventEmitterModule.forRoot()],
+    providers: [listener],
+  }).compile();
+  // `init()` runs the lifecycle hooks, which is when EventEmitterModule
+  // binds the `@OnEvent` handlers to the emitter.
+  await moduleRef.init();
+  return {
+    events: moduleRef.get(EventEmitter2),
+    instance: moduleRef.get(listener),
+    close: () => moduleRef.close(),
+  };
+}
+
+describe('OrderTransitionOutboxDrainer with real Nest listeners', () => {
+  it('stamps a row dispatched even when a suppressErrors listener fails (bus-only delivery)', async () => {
+    const bus = await nestBus(SuppressingListener);
+    try {
+      const repo = new FakeOutboxRepo([row()]);
+      const drainer = new OrderTransitionOutboxDrainer({
+        orders: repo as unknown as OrdersRepository,
+        events: bus.events,
+        now: () => NOW,
+      });
+
+      const summary = await drainer.drainOnce();
+
+      expect(bus.instance.calls).toBe(1);
+      expect(summary).toEqual({ claimed: 1, emitted: 1, failed: 0, discarded: 0 });
+      expect(repo.dispatched).toEqual([row().id]);
+      expect(repo.failures).toEqual([]);
+    } finally {
+      await bus.close();
+    }
+  });
+
+  it('leaves the row for lease retry when a listener rethrows', async () => {
+    const bus = await nestBus(RethrowingListener);
+    const errors = vi.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+    try {
+      const repo = new FakeOutboxRepo([row()]);
+      const drainer = new OrderTransitionOutboxDrainer({
+        orders: repo as unknown as OrdersRepository,
+        events: bus.events,
+        now: () => NOW,
+      });
+
+      const summary = await drainer.drainOnce();
+
+      expect(bus.instance.calls).toBe(1);
+      expect(summary.failed).toBe(1);
+      expect(repo.dispatched).toEqual([]);
+      expect(repo.failures).toEqual([{ id: row().id, error: 'provider 503' }]);
+    } finally {
+      errors.mockRestore();
+      await bus.close();
+    }
   });
 });

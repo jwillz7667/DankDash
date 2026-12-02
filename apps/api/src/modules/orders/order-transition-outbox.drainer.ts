@@ -14,8 +14,33 @@
  *     dispatched-stamp: those rows become due after
  *     `OUTBOX_CALLER_EMIT_GRACE_MS` and are emitted here.
  *
- * Delivery is at-least-once. Listeners dedupe per (orderId, toStatus,
- * eventId), which is why the event carries `eventId`.
+ * Delivery guarantee: at-least-once ONTO THE IN-PROCESS BUS, not
+ * at-least-once listener success. A row is stamped dispatched as soon as
+ * `emitAsync` resolves. Every production `ORDER_TRANSITIONED_EVENT`
+ * listener (realtime, notifications, metrc-enqueue, dispatch-queue) is
+ * registered with `@OnEvent(..., { suppressErrors: true })` and catches
+ * internally, so a listener's own transient failure (Redis down, provider
+ * 5xx) is logged by that listener and is NOT retried by the outbox. Each
+ * listener owns its own recovery: the realtime stream has the iOS poll
+ * backstop, Metrc has the nightly reconcile, dispatch has the worker's
+ * ASAP ready sweep, notifications are best-effort. If a listener ever
+ * needs outbox-level retry it must register with `suppressErrors: false`
+ * (Nest defaults it to true, so omitting the option is not enough) and
+ * rethrow;
+ * the drain then records `last_error` and the row is claimed again once
+ * its lease (`OUTBOX_DRAIN_LEASE_MS`) runs out.
+ *
+ * Duplicates are possible (inline emit plus a drain re-emit after a lost
+ * dispatched stamp), so listeners dedupe per (orderId, toStatus,
+ * eventId), which is why the event carries `eventId`. Ordering is NOT
+ * guaranteed: a drained worker event can reach listeners after a later
+ * inline API event for the same order. Consumers order by the event's
+ * `occurredAt` (the realtime envelope's `payload.changedAt`), never by
+ * arrival.
+ *
+ * Retention: dispatched rows older than `OUTBOX_RETENTION_MS` are deleted
+ * in bounded batches, at most once per `OUTBOX_PURGE_INTERVAL_MS` per
+ * process. Undispatched rows are never purged.
  *
  * Claiming is lease-based (`FOR UPDATE SKIP LOCKED` + `next_attempt_at`
  * pushed forward), so several API pods can drain concurrently without
@@ -37,8 +62,14 @@ export const OUTBOX_DRAIN_INTERVAL_MS = 2_000;
 export const OUTBOX_DRAIN_BATCH_SIZE = 50;
 /** How long a claimed row is invisible to other drainers. */
 export const OUTBOX_DRAIN_LEASE_MS = 60_000;
-const RETRY_BASE_MS = 5_000;
-const RETRY_MAX_MS = 10 * 60_000;
+/** Dispatched outbox rows are kept this long (the audit lives in order_events). */
+export const OUTBOX_RETENTION_MS = 7 * 24 * 60 * 60_000;
+/** Minimum gap between retention purges in one process. */
+export const OUTBOX_PURGE_INTERVAL_MS = 60 * 60_000;
+/** Max rows deleted per purge statement; a pass loops until a short batch. */
+export const OUTBOX_PURGE_BATCH_SIZE = 5_000;
+/** Upper bound on purge statements per pass so one pass stays short. */
+const OUTBOX_PURGE_MAX_BATCHES = 20;
 
 export interface OrderTransitionOutboxDrainerDeps {
   readonly orders: OrdersRepository;
@@ -57,18 +88,13 @@ export interface OutboxDrainSummary {
   readonly discarded: number;
 }
 
-/** Exponential backoff for a row that failed `attempts` times. */
-export function outboxRetryDelayMs(attempts: number): number {
-  const exponent = Math.max(0, attempts - 1);
-  return Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** Math.min(exponent, 16));
-}
-
 @Injectable()
 export class OrderTransitionOutboxDrainer implements OnApplicationBootstrap, OnApplicationShutdown {
   private readonly logger = new Logger(OrderTransitionOutboxDrainer.name);
   private readonly now: () => Date;
   private timer: NodeJS.Timeout | null = null;
   private inFlight: Promise<OutboxDrainSummary> | null = null;
+  private lastPurgeAt: number | null = null;
 
   constructor(private readonly deps: OrderTransitionOutboxDrainerDeps) {
     this.now = deps.now ?? ((): Date => new Date());
@@ -100,6 +126,17 @@ export class OrderTransitionOutboxDrainer implements OnApplicationBootstrap, OnA
       return;
     }
     const run = this.drainOnce()
+      .then(async (summary) => {
+        try {
+          await this.purgeIfDue();
+        } catch (err) {
+          // Retention is housekeeping: a failed purge is retried on the
+          // next interval and never affects delivery.
+          const message = err instanceof Error ? err.message : String(err);
+          this.logger.error(`order transition outbox purge failed: ${message}`);
+        }
+        return summary;
+      })
       .catch((err: unknown): OutboxDrainSummary => {
         const message = err instanceof Error ? err.message : String(err);
         this.logger.error(`order transition outbox drain failed: ${message}`);
@@ -109,6 +146,36 @@ export class OrderTransitionOutboxDrainer implements OnApplicationBootstrap, OnA
         this.inFlight = null;
       });
     this.inFlight = run;
+  }
+
+  /**
+   * Delete dispatched rows past retention, at most once per
+   * `OUTBOX_PURGE_INTERVAL_MS`. Several pods may purge concurrently; the
+   * DELETE is idempotent, so that only costs a little duplicate work.
+   * Returns the number of rows deleted, or null when not due.
+   */
+  async purgeIfDue(): Promise<number | null> {
+    const nowMs = this.now().getTime();
+    if (this.lastPurgeAt !== null && nowMs - this.lastPurgeAt < OUTBOX_PURGE_INTERVAL_MS) {
+      return null;
+    }
+    this.lastPurgeAt = nowMs;
+    const cutoff = new Date(nowMs - OUTBOX_RETENTION_MS);
+    let total = 0;
+    for (let i = 0; i < OUTBOX_PURGE_MAX_BATCHES; i += 1) {
+      const deleted = await this.deps.orders.purgeDispatchedTransitions(
+        cutoff,
+        OUTBOX_PURGE_BATCH_SIZE,
+      );
+      total += deleted;
+      if (deleted < OUTBOX_PURGE_BATCH_SIZE) break;
+    }
+    if (total > 0) {
+      this.logger.log(
+        `order transition outbox: purged ${String(total)} dispatched rows older than ${cutoff.toISOString()}`,
+      );
+    }
+    return total;
   }
 
   /** Claim and emit one batch of due outbox rows. */
@@ -153,12 +220,14 @@ export class OrderTransitionOutboxDrainer implements OnApplicationBootstrap, OnA
     try {
       await this.deps.events.emitAsync(ORDER_TRANSITIONED_EVENT, event);
     } catch (err) {
+      // Only reachable when a listener registered with
+      // `suppressErrors: false` rethrows (see the header). The row stays
+      // undispatched and is claimed again when its lease runs out.
       const message = err instanceof Error ? err.message : String(err);
-      const retryAt = new Date(this.now().getTime() + outboxRetryDelayMs(row.attempts));
-      this.logger.warn(
-        `order transition outbox: emit failed for event ${row.id} (order ${row.orderId}, attempt ${String(row.attempts)}): ${message}; retrying at ${retryAt.toISOString()}`,
+      this.logger.error(
+        `order transition outbox: emit rejected for event ${row.id} (order ${row.orderId}, attempt ${String(row.attempts)}): ${message}; retrying after the claim lease`,
       );
-      await this.deps.orders.recordTransitionDispatchFailure(row.id, message, retryAt);
+      await this.deps.orders.recordTransitionDispatchFailure(row.id, message);
       return 'failed';
     }
     await this.deps.orders.markTransitionDispatched(row.id, this.now());

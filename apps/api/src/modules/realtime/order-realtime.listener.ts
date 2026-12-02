@@ -30,6 +30,15 @@
  * was lost — and both deliveries publish the same envelope id, so clients
  * that dedupe on `envelopeId` (per the realtime-events contract) render it
  * once.
+ *
+ * Ordering: arrival order is NOT transition order. Worker-originated
+ * transitions reach this listener through the outbox drain (up to one
+ * drain interval late), and a redelivered API transition arrives after
+ * the grace period, so an older transition can be published after a newer
+ * one for the same order (e.g. a drained geofence DRIVER_ARRIVED after an
+ * inline DRIVER_ID_SCAN_STARTED). Clients must order `order:status_changed`
+ * by `payload.changedAt` (the transition's `occurredAt`) and ignore an
+ * envelope older than the status they already show, never apply by arrival.
  */
 import { type OrdersRepository } from '@dankdash/db';
 import { type OrderState } from '@dankdash/orders';

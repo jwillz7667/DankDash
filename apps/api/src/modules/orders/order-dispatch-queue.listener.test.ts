@@ -12,6 +12,7 @@
  */
 import { type OrdersRepository } from '@dankdash/db';
 import { OrderError, SCHEDULED_DISPATCH_LEAD_MS } from '@dankdash/orders';
+import { Logger } from '@nestjs/common';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ORDER_TRANSITIONED_EVENT, OrderTransitionedEvent } from './order-transition.events.js';
 import { OrderDispatchQueueListener } from './order-dispatch-queue.listener.js';
@@ -144,6 +145,37 @@ describe('OrderDispatchQueueListener', () => {
 
     await expect(h.listener.onOrderTransitioned(buildEvent())).resolves.toBeUndefined();
     expect(h.transition).toHaveBeenCalledOnce();
+  });
+
+  it('treats ORDER_TERMINAL_STATE (redelivered ready event after a cancel) as benign: debug, not error', async () => {
+    const errorSpy = vi.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+    const debugSpy = vi.spyOn(Logger.prototype, 'debug').mockImplementation(() => undefined);
+    try {
+      h.transition.mockRejectedValueOnce(OrderError.terminalState('canceled', 'DISPATCH_QUEUE'));
+
+      await expect(h.listener.onOrderTransitioned(buildEvent())).resolves.toBeUndefined();
+
+      expect(errorSpy).not.toHaveBeenCalled();
+      expect(debugSpy).toHaveBeenCalledWith(
+        expect.stringContaining(`auto-dispatch skipped for order ${ORDER_ID}`),
+      );
+    } finally {
+      errorSpy.mockRestore();
+      debugSpy.mockRestore();
+    }
+  });
+
+  it('logs a genuine fault at error level', async () => {
+    const errorSpy = vi.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+    try {
+      h.transition.mockRejectedValueOnce(new TypeError('db pool exhausted'));
+
+      await expect(h.listener.onOrderTransitioned(buildEvent())).resolves.toBeUndefined();
+
+      expect(errorSpy).toHaveBeenCalledOnce();
+    } finally {
+      errorSpy.mockRestore();
+    }
   });
 
   it('swallows any other transition fault (transition is already durable)', async () => {

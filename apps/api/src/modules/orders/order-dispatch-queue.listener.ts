@@ -29,11 +29,14 @@
  * release instant arrives. ASAP orders (`scheduled_for = null`) are always
  * "due" and dispatch immediately, exactly as before.
  *
- * Idempotency: a (theoretical) duplicate `ready_for_pickup` event would
- * find the order already at `awaiting_driver`; the second `DISPATCH_QUEUE`
- * is refused by the state machine with `ORDER_INVALID_TRANSITION`. That is
- * the expected benign outcome — logged at debug, not error — so a redelivery
- * never produces a spurious error line. Every other failure is logged at
+ * Idempotency: duplicate `ready_for_pickup` events are a real path (the
+ * outbox drain re-emits an API transition whose dispatched stamp was lost).
+ * A redelivery finds the order already past `ready_for_pickup`: at
+ * `awaiting_driver` (or later) the second `DISPATCH_QUEUE` is refused with
+ * `ORDER_INVALID_TRANSITION`; if the order was canceled meanwhile it is
+ * refused with `ORDER_TERMINAL_STATE`. Both are the expected benign outcome
+ * — logged at debug, not error — so a redelivery never produces a spurious
+ * alert. Same pair the payment-methods service treats as benign. Every other failure is logged at
  * error level; the triggering transition is already durable (committed
  * before `emitDeferred` fired), so a missed auto-dispatch degrades to the
  * dispatch worker's own backstop / manual intervention rather than data loss.
@@ -85,9 +88,13 @@ export class OrderDispatchQueueListener {
       });
       this.logger.debug(`auto-dispatched order ${event.orderId} → awaiting_driver`);
     } catch (err) {
-      if (err instanceof OrderError && err.code === 'ORDER_INVALID_TRANSITION') {
+      if (
+        err instanceof OrderError &&
+        (err.code === 'ORDER_INVALID_TRANSITION' || err.code === 'ORDER_TERMINAL_STATE')
+      ) {
         // Benign: the order already moved past `ready_for_pickup` (a
-        // duplicate event, or a concurrent STORE_CANCEL). Nothing to do.
+        // duplicate or redelivered event, or a concurrent STORE_CANCEL that
+        // left it terminal). Nothing to do.
         this.logger.debug(`auto-dispatch skipped for order ${event.orderId}: ${err.message}`);
         return;
       }
