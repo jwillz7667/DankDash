@@ -93,7 +93,7 @@ export async function buildServer(options: BuildServerOptions): Promise<Realtime
   // internal invariant). `.duplicate()` inherits `family: 0`.
   const consumerClient = streamClient.duplicate();
 
-  app.use(createHealthRouter({ redis: streamClient }));
+  app.use(createHealthRouter({ redis: streamClient, logger: options.logger }));
 
   const httpServer = createServer(app);
   const io = new IoServer(httpServer, {
@@ -202,14 +202,20 @@ function resolveMembership(options: BuildServerOptions): MembershipRepository {
   return new DrizzleMembershipRepository(options.pool.db);
 }
 
-function buildCorsConfig(env: RealtimeEnv): { origin: string[] | true } {
+/**
+ * Socket.io CORS policy (L-20).
+ *
+ *   SOCKET_CORS_ORIGINS set   → exactly those origins.
+ *   empty, NODE_ENV=production → `origin: false`: no cross-origin browser
+ *                                access at all (fail closed). A production
+ *                                pod must list the portal origin explicitly.
+ *   empty, any other NODE_ENV → `origin: true` (reflect) for local dev.
+ */
+export function buildCorsConfig(env: Pick<RealtimeEnv, 'SOCKET_CORS_ORIGINS' | 'NODE_ENV'>): {
+  origin: string[] | boolean;
+} {
   if (env.SOCKET_CORS_ORIGINS.trim().length === 0) {
-    // Same-origin only. Socket.io interprets `true` here as "reflect
-    // the request's Origin header" which is what mobile clients send
-    // as a literal app scheme — never a browser-style cross-site
-    // request. Production browser origins (vendor portal) are
-    // explicitly listed via SOCKET_CORS_ORIGINS.
-    return { origin: true };
+    return { origin: env.NODE_ENV !== 'production' };
   }
   return {
     origin: env.SOCKET_CORS_ORIGINS.split(',')

@@ -10,7 +10,8 @@
  * realtime pod's address space.
  *
  * Boot policy mirrors the API: hard-fail on a missing required var unless
- * ALLOW_PARTIAL_ENV=1 (CI / local typecheck only). The pino redaction
+ * ALLOW_PARTIAL_ENV=1 (CI / local typecheck only), and that opt-in is ignored
+ * when NODE_ENV=production. The pino redaction
  * paths from @dankdash/config/logger are inherited automatically because
  * we use createLogger from there.
  */
@@ -69,9 +70,10 @@ export const RealtimeEnvSchema = z
     SOCKET_PING_INTERVAL_MS: positiveInt.default(25_000),
     SOCKET_PING_TIMEOUT_MS: positiveInt.default(20_000),
 
-    // CORS allow-list — comma-separated. Empty (the default) means
-    // same-origin only, which is what production wants behind the
-    // Railway TCP proxy. Test/dev sets the values they need.
+    // CORS allow-list — comma-separated exact origins (the vendor portal).
+    // Empty in production means NO cross-origin browser access (fail
+    // closed); empty outside production reflects any origin for local dev.
+    // Native iOS clients are unaffected either way (CORS is browser-only).
     SOCKET_CORS_ORIGINS: z.string().default(''),
   })
   .passthrough();
@@ -101,7 +103,12 @@ export function loadRealtimeEnv(options: LoadEnvOptions = {}): RealtimeEnv {
   // `.partial()` lets the ZodOptional wrapper short-circuit before the
   // default applies and SOCKET_CORS_ORIGINS / PORT / SOCKET_PING_* would
   // land on the runtime as undefined.
-  const allowPartial = options.allowPartial ?? source['ALLOW_PARTIAL_ENV'] === '1';
+  const requestedPartial = options.allowPartial ?? source['ALLOW_PARTIAL_ENV'] === '1';
+  // Same production guard as @dankdash/config's loadEnv (L-20): partial mode
+  // relaxes JWT_PUBLIC_KEY_BASE64 / DATABASE_URL to optional, which must
+  // never happen on a production pod. NODE_ENV=production always validates
+  // strictly, whatever the env var or the explicit option says.
+  const allowPartial = requestedPartial && source['NODE_ENV'] !== 'production';
   const schema = allowPartial ? partialKeepingDefaults(RealtimeEnvSchema) : RealtimeEnvSchema;
   const result = schema.safeParse(source);
   if (!result.success) {

@@ -14,11 +14,14 @@
  *                        existing sockets stay attached.
  */
 import { Router as ExpressRouter } from 'express';
+import type { Logger } from '@dankdash/config';
 import type { Router } from 'express';
 import type { Redis } from 'ioredis';
 
 export interface HealthRouterOptions {
   readonly redis: Redis;
+  /** Receives the underlying failure; the public response never does. */
+  readonly logger: Logger;
 }
 
 export function createHealthRouter(options: HealthRouterOptions): Router {
@@ -38,10 +41,16 @@ export function createHealthRouter(options: HealthRouterOptions): Router {
         await options.redis.ping();
         res.status(200).json({ status: 'ready' });
       } catch (err) {
-        res.status(503).json({
-          status: 'not_ready',
-          reason: err instanceof Error ? err.message : 'unknown',
-        });
+        // The route is unauthenticated: the raw ioredis error carries the
+        // internal host and port, so it goes to the log only (L-20).
+        options.logger.warn(
+          {
+            event: 'realtime.health.not_ready',
+            err: err instanceof Error ? err.message : String(err),
+          },
+          'realtime: readiness probe failed',
+        );
+        res.status(503).json({ status: 'not_ready', reason: 'redis_unavailable' });
       }
     })();
   });
