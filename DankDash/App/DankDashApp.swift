@@ -34,11 +34,9 @@ struct DankDashApp: App {
 }
 
 final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
-  private let registrar = PushTokenRegistrar(
-    deviceIdKey: "com.dankdash.consumer.deviceId.fallback",
-    appVariant: .consumer,
-    apiClient: AppEnvironment.live.apiClient
-  )
+  /// Same instance the session client uses, so sign-in re-registers and
+  /// sign-out retires the token this delegate received from APNs.
+  private let registrar = AppEnvironment.live.pushRegistrar
 
   func application(
     _ application: UIApplication,

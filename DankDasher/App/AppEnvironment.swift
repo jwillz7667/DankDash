@@ -1,5 +1,4 @@
 import Foundation
-import os
 import ComposableArchitecture
 import DankDashNetwork
 import DankDashStorage
@@ -26,11 +25,20 @@ struct AppEnvironment {
   /// interceptor and `TokenStore.live` so a hot session skips the keychain
   /// round-trip on refresh.
   let sessionTokenCache: SessionTokenCache
+  /// The one auth interceptor for the process: the APIClient, the
+  /// reducers' `TokenStore` and sign-out all share its session generation.
+  let interceptor: KeychainAuthInterceptor
+  /// Terminal-401 fan-out from the APIClient to the root reducer.
+  let sessionEvents: SessionEventBroadcaster
   /// Shared APIClient. Built once during `.live` initialization so the
   /// reducer dependency graph and the ``DankDasherAppDelegate``
   /// APNs-registration path share the same instance — same baseURL,
   /// same auth interceptor, same in-flight refresh-token coordination.
   let apiClient: APIClient
+  /// APNs token owner. The app delegate forwards the APNs callbacks here;
+  /// the session client re-registers after sign-in and retires the
+  /// registration on sign-out, so offer pushes follow the signed-in driver.
+  let pushRegistrar: PushTokenRegistrar
 
   static let live: AppEnvironment = {
     let base = Self.resolvedAPIBaseURL()
@@ -38,14 +46,22 @@ struct AppEnvironment {
     let cdn = Self.resolvedCDNBaseURL()
     let keychain = KeychainStore(service: "com.dankdash.driver.auth")
     let sessionTokenCache = SessionTokenCache()
-    let interceptor = LiveAuthInterceptor(
+    let interceptor = KeychainAuthInterceptor(
       keychain: keychain,
-      cache: sessionTokenCache
+      cache: sessionTokenCache,
+      logSubsystem: "Res.DankDasher"
     )
+    let sessionEvents = SessionEventBroadcaster()
     let apiClient = APIClient(
       baseURL: base,
       session: URLSession(configuration: .ephemeral),
-      interceptor: interceptor
+      interceptor: interceptor,
+      sessionEvents: sessionEvents
+    )
+    let pushRegistrar = PushTokenRegistrar(
+      deviceIdKey: "com.dankdash.driver.deviceId.fallback",
+      appVariant: .driver,
+      apiClient: apiClient
     )
     return AppEnvironment(
       apiBaseURL: base,
@@ -53,7 +69,10 @@ struct AppEnvironment {
       cdnBaseURL: cdn,
       keychain: keychain,
       sessionTokenCache: sessionTokenCache,
-      apiClient: apiClient
+      interceptor: interceptor,
+      sessionEvents: sessionEvents,
+      apiClient: apiClient,
+      pushRegistrar: pushRegistrar
     )
   }()
 
@@ -61,9 +80,13 @@ struct AppEnvironment {
     // Shared auth stack (same JWT public key, same refresh endpoint as
     // the consumer app — RS256 ES256 keys live on the server).
     dependencies.authAPIClient = .live(apiClient: apiClient)
-    dependencies.tokenStore = .live(
-      keychain: keychain,
-      cache: sessionTokenCache
+    dependencies.tokenStore = .live(interceptor: interceptor)
+    dependencies.sessionClient = .live(
+      apiClient: apiClient,
+      events: sessionEvents,
+      registerPushToken: { [pushRegistrar] in await pushRegistrar.registerCurrentToken() },
+      unregisterPushToken: { [pushRegistrar] in await pushRegistrar.unregister() },
+      forgetPushToken: { [pushRegistrar] in await pushRegistrar.forget() }
     )
     dependencies.cdnBaseURL = cdnBaseURL
 
@@ -182,69 +205,5 @@ struct AppEnvironment {
       return url
     }
     return URL(string: "https://cdn.dankdash.com")
-  }
-}
-
-/// Production `AuthInterceptor` implementation: bearer-token injection
-/// and refresh-token retrieval go through the same Keychain entries
-/// `TokenStore.live` maps onto, so a token persisted by sign-in is
-/// the same one the APIClient injects on the next authenticated call.
-/// Both tokens are written with `.afterFirstUnlock`, so a signed-in
-/// driver stays signed in across relaunches and refreshes silently — no
-/// Face ID, no password. The 401-refresh path reads the in-memory cache
-/// first, then the keychain non-interactively.
-private actor LiveAuthInterceptor: AuthInterceptor {
-  private let keychain: KeychainStore
-  private let cache: SessionTokenCache
-  /// Logs only error *types* on persist failure — never token bytes.
-  private let log = Logger(subsystem: "Res.DankDasher", category: "AuthInterceptor")
-
-  init(keychain: KeychainStore, cache: SessionTokenCache) {
-    self.keychain = keychain
-    self.cache = cache
-  }
-
-  func accessToken() async throws -> String {
-    guard let token = try? keychain.optionalString(forAccount: TokenStore.AccountKey.access) else {
-      throw APIError.unauthorized
-    }
-    return token
-  }
-
-  func refreshToken() async -> String? {
-    if let cached = await cache.currentRefreshToken() { return cached }
-    guard let token = try? keychain.optionalString(forAccount: TokenStore.AccountKey.refresh) else {
-      return nil
-    }
-    await cache.setRefreshToken(token)
-    return token
-  }
-
-  func persist(tokens: TokenPairDTO) async {
-    do {
-      try keychain.setString(
-        tokens.accessToken,
-        forAccount: TokenStore.AccountKey.access,
-        protection: .afterFirstUnlock
-      )
-    } catch {
-      log.error("Failed to persist access token: \(String(describing: error), privacy: .public)")
-    }
-    do {
-      try keychain.setString(
-        tokens.refreshToken,
-        forAccount: TokenStore.AccountKey.refresh,
-        protection: .afterFirstUnlock
-      )
-    } catch {
-      log.error("Failed to persist refresh token: \(String(describing: error), privacy: .public)")
-    }
-    await cache.setRefreshToken(tokens.refreshToken)
-  }
-
-  func clearTokens() async {
-    try? keychain.remove(account: TokenStore.AccountKey.access)
-    try? keychain.remove(account: TokenStore.AccountKey.refresh)
-    await cache.clear()
   }
 }

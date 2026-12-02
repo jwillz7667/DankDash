@@ -96,6 +96,11 @@ public struct RootFeature: Sendable {
     case browse(BrowseFeature.Action)
     case signOutTapped
 
+    /// The API layer ended the session on its own (a 401 the refresh path
+    /// could not cure). Tokens are already cleared; the root routes back
+    /// to sign-in and stops session-scoped effects.
+    case sessionInvalidated
+
     /// Surface for `SwiftUI.View.onOpenURL` — receives every URL the
     /// app is launched with or resumed by. The reducer parses via
     /// ``DeepLinkRouter/route(_:)``; unknown URLs are silently
@@ -112,14 +117,20 @@ public struct RootFeature: Sendable {
 
   @Dependency(\.tokenStore) var tokens
   @Dependency(\.realtimeClient) var realtimeClient
+  @Dependency(\.sessionClient) var session
 
   public init() {}
 
+  private enum CancelID: Hashable {
+    case sessionInvalidations
+  }
+
   /// Tears the session down to the signed-out baseline: drops the cached
   /// user, resets every auth sub-flow and the browse subtree, and routes
-  /// back to the login screen. Shared by the explicit sign-out CTA and the
-  /// Account tab's delegated sign-out so both paths leave identical state.
-  /// The caller still owns clearing the keychain tokens (an effect).
+  /// back to the login screen. Shared by the explicit sign-out CTA, the
+  /// Account tab's delegated sign-out, account deletion and a session the
+  /// API layer ended, so every path leaves identical state. The caller
+  /// still owns the session teardown effect.
   private static func resetToSignedOut(_ state: inout State) {
     state.signedInUser = nil
     state.login = .init()
@@ -152,13 +163,24 @@ public struct RootFeature: Sendable {
       switch action {
       case .onAppear:
         guard case .bootstrapping = state.screen else { return .none }
-        return .run { send in
-          // Presence probe only (no decrypt). A stored session routes
-          // straight to signedIn — the tokens are non-interactive
-          // keychain items, so persistence needs no unlock gate.
-          let hasSession = await tokens.hasSession()
-          await send(.bootstrapResolved(hasSession: hasSession))
-        }
+        return .merge(
+          .run { send in
+            // Presence probe only (no decrypt). A stored session routes
+            // straight to signedIn — the tokens are non-interactive
+            // keychain items, so persistence needs no unlock gate.
+            let hasSession = await tokens.hasSession()
+            await send(.bootstrapResolved(hasSession: hasSession))
+          },
+          // App-lifetime subscription: a terminal 401 anywhere in the app
+          // lands here so the whole tree is torn down, not just the screen
+          // whose request happened to fail.
+          .run { send in
+            for await _ in await session.invalidations() {
+              await send(.sessionInvalidated)
+            }
+          }
+          .cancellable(id: CancelID.sessionInvalidations, cancelInFlight: true)
+        )
 
       case .bootstrapResolved(let hasSession):
         // A stored session means the user stays signed in across launches
@@ -190,7 +212,8 @@ public struct RootFeature: Sendable {
       case .login(.delegate(.authenticated(let user, _))):
         state.signedInUser = user
         state.screen = .signedIn
-        return .none
+        // Bind this device's push token to the user who just signed in.
+        return .run { _ in await session.didSignIn() }
 
       case .login:
         return .none
@@ -198,7 +221,7 @@ public struct RootFeature: Sendable {
       case .signUp(.delegate(.registered(let user, _))):
         state.signedInUser = user
         state.screen = .signedIn
-        return .none
+        return .run { _ in await session.didSignIn() }
 
       case .signUp:
         return .none
@@ -216,22 +239,15 @@ public struct RootFeature: Sendable {
       // request up through ``BrowseFeature/Action/Delegate``.
       case .browse(.delegate(.signOutRequested)):
         Self.resetToSignedOut(&state)
-        return .run { _ in
-          // Tear the socket down with the tokens — a connection
-          // authenticated as the previous user must not survive into the
-          // next sign-in (its auto-reconnect would replay the old JWT).
-          await realtimeClient.disconnect()
-          await tokens.clear()
-        }
+        return signOutEffect()
 
-      // Account deletion completed server-side: the teardown is identical to
-      // sign-out (the session is dead either way), so reset to the signed-out
-      // root and clear the keychain.
+      // Account deletion completed server-side: the session is already dead
+      // there, so skip the server calls and only clear local state.
       case .browse(.delegate(.accountDeletionCompleted)):
         Self.resetToSignedOut(&state)
         return .run { _ in
           await realtimeClient.disconnect()
-          await tokens.clear()
+          await session.discardLocalSession()
         }
 
       case .browse:
@@ -239,10 +255,14 @@ public struct RootFeature: Sendable {
 
       case .signOutTapped:
         Self.resetToSignedOut(&state)
-        return .run { _ in
-          await realtimeClient.disconnect()
-          await tokens.clear()
-        }
+        return signOutEffect()
+
+      case .sessionInvalidated:
+        // Already signed out (or never signed in): nothing to tear down.
+        guard state.screen == .signedIn else { return .none }
+        Self.resetToSignedOut(&state)
+        // The API layer already cleared the tokens; only the socket is left.
+        return .run { _ in await realtimeClient.disconnect() }
 
       case .deepLinkReceived(let url):
         // Pure parse. Unknown / malformed URLs are silently ignored —
@@ -259,6 +279,18 @@ public struct RootFeature: Sendable {
     }
     .ifLet(\.forgotPassword, action: \.forgotPassword) {
       ForgotPasswordFeature()
+    }
+  }
+
+  /// Voluntary sign-out. The socket goes first — a connection
+  /// authenticated as the previous user must not survive into the next
+  /// sign-in (its auto-reconnect would replay the old JWT). Then the
+  /// session client retires the push registration, revokes the server
+  /// session and clears the keychain.
+  private func signOutEffect() -> Effect<Action> {
+    .run { _ in
+      await realtimeClient.disconnect()
+      await session.signOut()
     }
   }
 }

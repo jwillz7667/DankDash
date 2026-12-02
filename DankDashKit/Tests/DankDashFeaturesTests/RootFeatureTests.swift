@@ -148,9 +148,11 @@ final class RootFeatureTests: XCTestCase {
     }
   }
 
-  func test_signOut_clearsKeychain_disconnectsRealtime_resetsToAuth() async {
-    let cleared = ClearedRecorder()
-    let disconnected = ClearedRecorder()
+  /// M-22: sign-out runs the server-side session teardown (push token
+  /// DELETE + logout, inside `SessionClient.signOut`) after the socket is
+  /// down, instead of only wiping the keychain.
+  func test_signOut_disconnectsRealtimeThenRunsServerSignOut_resetsToAuth() async {
+    let calls = LockIsolated<[String]>([])
     let store = TestStore(initialState: RootFeature.State(
       screen: .signedIn,
       login: LoginFeature.State(email: "user@example.com", password: "secret"),
@@ -158,13 +160,9 @@ final class RootFeatureTests: XCTestCase {
     )) {
       RootFeature()
     } withDependencies: {
-      $0.tokenStore = TokenStore(
-        loadAccess: { nil },
-        loadRefresh: { nil },
-        persist: { _ in },
-        clear: { await cleared.markCleared() }
-      )
-      $0.realtimeClient.disconnect = { await disconnected.markCleared() }
+      $0.tokenStore = .inMemory
+      $0.sessionClient = Self.recordingSession(calls)
+      $0.realtimeClient.disconnect = { calls.withValue { $0.append("disconnect") } }
     }
 
     await store.send(.signOutTapped) {
@@ -178,12 +176,97 @@ final class RootFeatureTests: XCTestCase {
     }
     await store.finish()
 
-    let wasCleared = await cleared.value
-    XCTAssertTrue(wasCleared, "TokenStore.clear must run on sign-out so future launches re-auth.")
-    let wasDisconnected = await disconnected.value
-    XCTAssertTrue(
-      wasDisconnected,
-      "Realtime socket must be torn down on sign-out — its reconnect replays the old user's JWT."
+    XCTAssertEqual(
+      calls.value,
+      ["disconnect", "signOut"],
+      "Socket goes first (its reconnect replays the old JWT), then the server sign-out."
+    )
+  }
+
+  func test_loginAuthenticated_registersPushTokenForNewUser() async {
+    let calls = LockIsolated<[String]>([])
+    let user = LoginFeatureTests.sampleUser
+    let tokens = LoginFeatureTests.sampleTokens
+    let store = TestStore(initialState: RootFeature.State(
+      screen: .auth,
+      login: LoginFeature.State(email: "user@example.com", password: "longenough123")
+    )) {
+      RootFeature()
+    } withDependencies: {
+      $0.authAPIClient = AuthAPIClient(
+        login: { _ in .authenticated(user: user, tokens: tokens) },
+        register: { _ in throw APIError.configuration("not used") }
+      )
+      $0.tokenStore = .inMemory
+      $0.sessionClient = Self.recordingSession(calls)
+    }
+
+    await store.send(.login(.loginTapped)) { $0.login.isSubmitting = true }
+    await store.receive(\.login.loginResponse.success) { $0.login.isSubmitting = false }
+    await store.receive(\.login.delegate.authenticated) {
+      $0.signedInUser = user
+      $0.screen = .signedIn
+    }
+    await store.finish()
+
+    XCTAssertEqual(calls.value, ["didSignIn"])
+  }
+
+  /// M-22: a terminal 401 anywhere in the app reaches the root through the
+  /// session client's invalidation stream and resets the whole tree.
+  func test_sessionInvalidation_fromStream_resetsSignedInTreeAndDisconnects() async {
+    let calls = LockIsolated<[String]>([])
+    let (invalidations, continuation) = AsyncStream<SessionInvalidationReason>.makeStream()
+    let store = TestStore(initialState: RootFeature.State()) {
+      RootFeature()
+    } withDependencies: {
+      $0.tokenStore = TokenStore(
+        loadAccess: { "access" },
+        loadRefresh: { "refresh" },
+        persist: { _ in },
+        clear: {}
+      )
+      $0.sessionClient = SessionClient(
+        didSignIn: {},
+        signOut: { calls.withValue { $0.append("signOut") } },
+        discardLocalSession: {},
+        invalidations: { invalidations }
+      )
+      $0.realtimeClient.disconnect = { calls.withValue { $0.append("disconnect") } }
+    }
+
+    await store.send(.onAppear)
+    await store.receive(\.bootstrapResolved) { $0.screen = .signedIn }
+
+    continuation.yield(.unauthorized)
+    await store.receive(\.sessionInvalidated) {
+      $0.screen = .auth
+      $0.authScreen = .login
+    }
+    continuation.finish()
+    await store.finish()
+
+    XCTAssertEqual(
+      calls.value,
+      ["disconnect"],
+      "The API layer already cleared the tokens; no server sign-out on an invalidated session."
+    )
+  }
+
+  func test_sessionInvalidated_whileSignedOut_isNoOp() async {
+    let store = TestStore(initialState: RootFeature.State(screen: .auth)) {
+      RootFeature()
+    }
+
+    await store.send(.sessionInvalidated)
+  }
+
+  private static func recordingSession(_ calls: LockIsolated<[String]>) -> SessionClient {
+    SessionClient(
+      didSignIn: { calls.withValue { $0.append("didSignIn") } },
+      signOut: { calls.withValue { $0.append("signOut") } },
+      discardLocalSession: { calls.withValue { $0.append("discardLocalSession") } },
+      invalidations: { AsyncStream { $0.finish() } }
     )
   }
 
@@ -260,7 +343,6 @@ final class RootFeatureTests: XCTestCase {
   }
 
   func test_signOut_clearsPendingDeepLink() async {
-    let cleared = ClearedRecorder()
     let store = TestStore(
       initialState: RootFeature.State(
         screen: .signedIn,
@@ -270,12 +352,7 @@ final class RootFeatureTests: XCTestCase {
     ) {
       RootFeature()
     } withDependencies: {
-      $0.tokenStore = TokenStore(
-        loadAccess: { nil },
-        loadRefresh: { nil },
-        persist: { _ in },
-        clear: { await cleared.markCleared() }
-      )
+      $0.tokenStore = .inMemory
     }
 
     await store.send(.signOutTapped) {
@@ -303,9 +380,8 @@ final class RootFeatureTests: XCTestCase {
 
   // MARK: - sign-out routed up from the Account tab
 
-  func test_browseDelegateSignOutRequested_clearsKeychain_resetsToAuth() async {
-    let cleared = ClearedRecorder()
-    let disconnected = ClearedRecorder()
+  func test_browseDelegateSignOutRequested_runsServerSignOut_resetsToAuth() async {
+    let calls = LockIsolated<[String]>([])
     let store = TestStore(initialState: RootFeature.State(
       screen: .signedIn,
       signedInUser: LoginFeatureTests.sampleUser,
@@ -313,13 +389,9 @@ final class RootFeatureTests: XCTestCase {
     )) {
       RootFeature()
     } withDependencies: {
-      $0.tokenStore = TokenStore(
-        loadAccess: { nil },
-        loadRefresh: { nil },
-        persist: { _ in },
-        clear: { await cleared.markCleared() }
-      )
-      $0.realtimeClient.disconnect = { await disconnected.markCleared() }
+      $0.tokenStore = .inMemory
+      $0.sessionClient = Self.recordingSession(calls)
+      $0.realtimeClient.disconnect = { calls.withValue { $0.append("disconnect") } }
     }
     store.exhaustivity = .off
 
@@ -329,15 +401,15 @@ final class RootFeatureTests: XCTestCase {
     XCTAssertEqual(store.state.screen, .auth)
     XCTAssertNil(store.state.signedInUser)
     XCTAssertEqual(store.state.authScreen, .login)
-    let wasCleared = await cleared.value
-    XCTAssertTrue(wasCleared, "Account-tab sign-out must clear tokens just like the explicit CTA.")
-    let wasDisconnected = await disconnected.value
-    XCTAssertTrue(wasDisconnected, "Account-tab sign-out must tear the realtime socket down too.")
+    XCTAssertEqual(
+      calls.value,
+      ["disconnect", "signOut"],
+      "Account-tab sign-out must run the same teardown as the explicit CTA."
+    )
   }
 
-  func test_browseDelegateAccountDeletionCompleted_clearsKeychain_resetsToAuth() async {
-    let cleared = ClearedRecorder()
-    let disconnected = ClearedRecorder()
+  func test_browseDelegateAccountDeletionCompleted_discardsLocalSession_resetsToAuth() async {
+    let calls = LockIsolated<[String]>([])
     let store = TestStore(initialState: RootFeature.State(
       screen: .signedIn,
       signedInUser: LoginFeatureTests.sampleUser,
@@ -345,13 +417,9 @@ final class RootFeatureTests: XCTestCase {
     )) {
       RootFeature()
     } withDependencies: {
-      $0.tokenStore = TokenStore(
-        loadAccess: { nil },
-        loadRefresh: { nil },
-        persist: { _ in },
-        clear: { await cleared.markCleared() }
-      )
-      $0.realtimeClient.disconnect = { await disconnected.markCleared() }
+      $0.tokenStore = .inMemory
+      $0.sessionClient = Self.recordingSession(calls)
+      $0.realtimeClient.disconnect = { calls.withValue { $0.append("disconnect") } }
     }
     store.exhaustivity = .off
 
@@ -361,20 +429,10 @@ final class RootFeatureTests: XCTestCase {
     XCTAssertEqual(store.state.screen, .auth)
     XCTAssertNil(store.state.signedInUser)
     XCTAssertEqual(store.state.authScreen, .login)
-    let wasCleared = await cleared.value
-    XCTAssertTrue(
-      wasCleared,
-      "Account deletion must clear tokens and reset to auth — the session is dead."
+    XCTAssertEqual(
+      calls.value,
+      ["disconnect", "discardLocalSession"],
+      "Account deletion: the server session is gone, so only the local session is cleared."
     )
-    let wasDisconnected = await disconnected.value
-    XCTAssertTrue(wasDisconnected, "Account deletion must tear the realtime socket down too.")
-  }
-}
-
-private actor ClearedRecorder {
-  var value = false
-
-  func markCleared() {
-    self.value = true
   }
 }
