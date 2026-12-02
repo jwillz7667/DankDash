@@ -22,19 +22,23 @@
  * an immediate tick. The next 5-second tick is at most 5s away anyway.
  */
 import { type ScheduledTask, schedule } from 'node-cron';
+import { nonOverlappingTick } from '../../shared/non-overlapping-tick.js';
 import { runDispatchJob, type DispatchJobDeps } from './dispatch.job.js';
 
 export const DISPATCH_CRON_EXPRESSION = '*/5 * * * * *';
 
 export function scheduleDispatchJob(deps: DispatchJobDeps): ScheduledTask {
-  return schedule(DISPATCH_CRON_EXPRESSION, () => {
-    void runDispatchJob({ now: new Date(), deps }).catch((err: unknown) => {
-      // Tick orchestration blew up (likely the `listInStatus` query
-      // itself). Log and let the next tick retry. Crashing the worker
-      // would just defer the outage, and the offer-expiry job in the
-      // same process would die with it — keep the process alive.
-      const message = err instanceof Error ? err.message : 'unknown error';
-      deps.logger.error({ err: message }, 'dispatch job orchestration failed');
-    });
-  });
+  return schedule(
+    DISPATCH_CRON_EXPRESSION,
+    nonOverlappingTick('dispatch', deps.logger, async () => {
+      await runDispatchJob({ now: new Date(), deps }).catch((err: unknown) => {
+        // Tick orchestration blew up (likely the `listInStatus` query
+        // itself). Log and let the next tick retry. Crashing the worker
+        // would just defer the outage, and the offer-expiry job in the
+        // same process would die with it — keep the process alive.
+        const message = err instanceof Error ? err.message : 'unknown error';
+        deps.logger.error({ err: message }, 'dispatch job orchestration failed');
+      });
+    }).run,
+  );
 }

@@ -281,6 +281,63 @@ describe('runDispatchJob', () => {
     expect(fakes.applyTransition).not.toHaveBeenCalled();
   });
 
+  it('treats a live-offer unique violation from a racing tick as "waited", not an error (audit L-19)', async () => {
+    const order = makeOrder({ deliveryFeeCents: 800, driverTipCents: 200 });
+    const candidate = makeCandidate({ driverId: 'driver-1', distanceMeters: 1609.344 });
+    const fakes = makeFakes({ awaitingOrders: [order], candidates: [candidate] });
+    // Shape of a Drizzle-wrapped postgres-js unique violation.
+    const pgError = Object.assign(new RepositoryError('duplicate key'), {
+      code: '23505',
+      constraint_name: 'dispatch_offers_one_live_per_order_uq',
+    });
+    fakes.createOffer.mockRejectedValueOnce(
+      Object.assign(new RepositoryError('Failed query: insert into "dispatch_offers"'), {
+        cause: pgError,
+      }),
+    );
+    const publish = vi.fn().mockResolvedValue('1700000000000-0');
+    const { logger } = makeLogger();
+
+    const summary = await runDispatchJob({
+      now: NOW,
+      deps: {
+        orders: fakes.orders,
+        drivers: fakes.drivers,
+        dispatchOffers: fakes.dispatchOffers,
+        logger: logger as never,
+        offerPublisher: { publish, idGen: () => 'env-1' },
+      },
+    });
+
+    expect(summary.offered).toBe(0);
+    expect(summary.waited).toBe(1);
+    expect(summary.errors).toBe(0);
+    expect(publish).not.toHaveBeenCalled();
+  });
+
+  it('still counts any other offer-insert failure as a per-order error', async () => {
+    const order = makeOrder();
+    const candidate = makeCandidate({ driverId: 'driver-1' });
+    const fakes = makeFakes({ awaitingOrders: [order], candidates: [candidate] });
+    fakes.createOffer.mockRejectedValueOnce(
+      Object.assign(new RepositoryError('fk violation'), { code: '23503' }),
+    );
+    const { logger } = makeLogger();
+
+    const summary = await runDispatchJob({
+      now: NOW,
+      deps: {
+        orders: fakes.orders,
+        drivers: fakes.drivers,
+        dispatchOffers: fakes.dispatchOffers,
+        logger: logger as never,
+      },
+    });
+
+    expect(summary.errors).toBe(1);
+    expect(summary.waited).toBe(0);
+  });
+
   it('publishes an offer:new realtime envelope when an offerPublisher is wired', async () => {
     const order = makeOrder({ deliveryFeeCents: 800, driverTipCents: 200 });
     const candidate = makeCandidate({ driverId: 'driver-1', distanceMeters: 1609.344 });

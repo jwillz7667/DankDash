@@ -14,6 +14,7 @@
  */
 import { type ScheduledTask, schedule } from 'node-cron';
 import { runWithCronSpan, type CronMetrics } from '../../instrumentation/cron-spans.js';
+import { nonOverlappingTick } from '../../shared/non-overlapping-tick.js';
 import { runWebhookEventsCleanupJob, type WebhookEventsCleanupJobDeps } from './cleanup.job.js';
 
 export const WEBHOOK_EVENTS_CLEANUP_CRON_EXPRESSION = '0 4 * * *';
@@ -35,13 +36,13 @@ export function scheduleWebhookEventsCleanupJob(
 ): ScheduledTask {
   return schedule(
     WEBHOOK_EVENTS_CLEANUP_CRON_EXPRESSION,
-    () => {
+    nonOverlappingTick('webhook-events-cleanup', deps.logger, async () => {
       const run = (): Promise<unknown> => runWebhookEventsCleanupJob({ now: new Date(), deps });
       const wrapped: Promise<unknown> =
         options.cronMetrics === undefined
           ? run()
           : runWithCronSpan({ name: 'webhook-events-cleanup', metrics: options.cronMetrics }, run);
-      void wrapped.catch((err: unknown) => {
+      await wrapped.catch((err: unknown) => {
         // Same orchestration-failure stance as the payouts scheduler: log
         // and let the next tick retry. The job's only side effect is a
         // bounded DELETE, so a missed run just means slightly slower
@@ -49,7 +50,7 @@ export function scheduleWebhookEventsCleanupJob(
         const message = err instanceof Error ? err.message : 'unknown error';
         deps.logger.error({ err: message }, 'webhook events cleanup orchestration failed');
       });
-    },
+    }).run,
     { timezone: WEBHOOK_EVENTS_CLEANUP_CRON_TIMEZONE },
   );
 }

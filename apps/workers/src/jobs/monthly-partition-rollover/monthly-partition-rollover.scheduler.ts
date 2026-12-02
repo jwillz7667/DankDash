@@ -20,6 +20,7 @@
  * waiting for 02:15. There is no harm in running it twice.
  */
 import { type ScheduledTask, schedule } from 'node-cron';
+import { nonOverlappingTick } from '../../shared/non-overlapping-tick.js';
 import {
   type MonthlyPartitionRolloverDeps,
   MonthlyPartitionRolloverService,
@@ -34,8 +35,8 @@ export function scheduleMonthlyPartitionRolloverJob(
   const service = new MonthlyPartitionRolloverService(deps);
   return schedule(
     MONTHLY_PARTITION_ROLLOVER_CRON_EXPRESSION,
-    () => {
-      void service.runOnce().catch((err: unknown) => {
+    nonOverlappingTick('monthly-partition-rollover', deps.logger, async () => {
+      await service.runOnce().catch((err: unknown) => {
         // runOnce performs a single idempotent SQL call; anything that
         // escapes is an infrastructure fault (lost DB connection) or a
         // programming bug. Log with context and let the next tick — or the
@@ -48,7 +49,7 @@ export function scheduleMonthlyPartitionRolloverJob(
           'monthly partition rollover orchestration failed',
         );
       });
-    },
+    }).run,
     { timezone: MONTHLY_PARTITION_ROLLOVER_CRON_TIMEZONE, runOnInit: true },
   );
 }
