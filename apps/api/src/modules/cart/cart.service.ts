@@ -31,7 +31,8 @@
  * cart-add when they intended to remove other items next) or
  * double-charge the engine.
  *
- * What we DO enforce at cart-add:
+ * What we DO enforce at cart create/add (audit H-3):
+ *   - The dispensary is `active`, not deleted, and accepting orders.
  *   - The listing exists.
  *   - The listing is active (`is_active = true`). A soft-deleted listing
  *     in a cart would be a permanent 422 at checkout — better to reject
@@ -39,15 +40,19 @@
  *   - The listing belongs to the cart's dispensary. Crossing dispensary
  *     boundaries via a stale listingId from another cart is a hard
  *     constraint: the cart is single-dispensary by design.
+ *   - The product is active and not deleted, and a cannabis product's
+ *     listing carries a Metrc package tag.
+ * Checkout re-runs all of these inside its transaction; these are the
+ * early, friendly versions.
  *
- * Touch semantics: every successful write extends the cart's 4-hour TTL
- * (recomputed via the JS-side `CART_TTL_MS` so the response carries the
- * fresh `expiresAt` without a second round trip). GET also touches — a
- * customer who opens their cart is signaling active interest, and we
- * would rather over-keep than evict a cart from underneath an active
- * user. The background cleanup worker (Phase 14) hard-deletes carts
- * with `expires_at < NOW()`; until then a stale cart row is logically
- * "still the user's" and any touch reanimates it.
+ * TTL semantics (audit M-12): every successful write, and GET, extends a
+ * LIVE cart's 4-hour TTL (recomputed via the JS-side `CART_TTL_MS` so the
+ * response carries the fresh `expiresAt` without a second round trip).
+ * Once `expires_at` has passed the cart is dead: every cart-id route
+ * answers 410 CART_EXPIRED, nothing resurrects it, `POST /v1/carts`
+ * replaces it with a fresh empty cart, and the workers' TTL sweeper
+ * hard-deletes it. This bounds how long a snapshotted cart price can be
+ * held.
  */
 import {
   evaluateCart,
@@ -81,6 +86,11 @@ import { NotFoundError, PromoError, RepositoryError, ValidationError } from '@da
 import { Injectable } from '@nestjs/common';
 import { Decimal } from 'decimal.js';
 import { promoErrorForReason, promoRowToDefinition } from '../promotions/promo.mapper.js';
+import {
+  CartExpiredError,
+  assertDispensaryAcceptingOrders,
+  assertLinesSellable,
+} from './ordering-availability.js';
 import type {
   AddCartItemRequest,
   CartItemResponse,
@@ -136,6 +146,7 @@ export class CartService {
           dispensaryId: body.dispensaryId,
         });
       }
+      assertDispensaryAcceptingOrders(dispensary);
       const cart = await scoped.carts.createOrGetActive(userId, body.dispensaryId);
       const touched = await scoped.carts.touch(cart.id);
       if (touched === null) {
@@ -157,10 +168,7 @@ export class CartService {
   async findForUser(userId: string, cartId: string): Promise<CartResponse> {
     return this.db.transaction(async (tx) => {
       const scoped = this.reposFor(tx);
-      const cart = await scoped.carts.findByIdForUser(cartId, userId);
-      if (cart === null) {
-        throw new NotFoundError('Cart', cartId);
-      }
+      const cart = await this.requireCart(scoped, cartId, userId);
       const touched = await scoped.carts.touch(cart.id);
       if (touched === null) {
         // A concurrent DELETE landed between find and touch. Same 404
@@ -211,6 +219,20 @@ export class CartService {
           cartDispensaryId: cart.dispensaryId,
         });
       }
+      const [dispensary, product] = await Promise.all([
+        scoped.dispensaries.findById(cart.dispensaryId),
+        scoped.products.findById(listing.productId),
+      ]);
+      if (dispensary === null) {
+        throw new RepositoryError(`dispensary ${cart.dispensaryId} not found during cart add`);
+      }
+      if (product === null) {
+        throw new RepositoryError(
+          `listing ${listing.id} references missing product ${listing.productId}`,
+        );
+      }
+      assertDispensaryAcceptingOrders(dispensary);
+      assertLinesSellable(cart.dispensaryId, [{ listing, product }]);
       await scoped.items.addOrIncrement({
         cartId,
         listingId: body.listingId,
@@ -582,6 +604,9 @@ export class CartService {
     const cart = await scoped.carts.findByIdForUser(cartId, userId);
     if (cart === null) {
       throw new NotFoundError('Cart', cartId);
+    }
+    if (cart.expiresAt.getTime() <= Date.now()) {
+      throw new CartExpiredError(cart.id, cart.expiresAt);
     }
     return cart;
   }

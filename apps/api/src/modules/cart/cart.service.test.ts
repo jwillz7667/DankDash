@@ -20,6 +20,7 @@
 import { NotFoundError, RepositoryError, ValidationError } from '@dankdash/types';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CartService, type CartScopedRepos, type CartScopedReposFactory } from './cart.service.js';
+import { CartExpiredError, OrderingUnavailableError } from './ordering-availability.js';
 import type {
   Cart,
   CartItem,
@@ -92,7 +93,8 @@ function makeCart(overrides: Partial<Cart> = {}): Cart {
     userId: USER_ID,
     dispensaryId: DISPENSARY_ID,
     promoCodeId: null,
-    expiresAt: new Date('2026-05-18T22:00:00.000Z'),
+    // Live by default: an expired cart now answers 410 on every cart route.
+    expiresAt: new Date(Date.now() + 4 * 60 * 60 * 1000),
     createdAt,
     updatedAt: createdAt,
     ...overrides,
@@ -110,7 +112,7 @@ function makeListing(overrides: Partial<DispensaryListing> = {}): DispensaryList
     compareAtPriceCents: null,
     quantityAvailable: 25,
     imageKeys: [],
-    metrcPackageTag: null,
+    metrcPackageTag: '1A4FF0100000022000000123',
     lastSyncedAt: null,
     isActive: true,
     createdAt,
@@ -675,6 +677,20 @@ describe('CartService.createOrGet', () => {
     rig.dispensaries.seed(makeDispensary());
   });
 
+  it.each([
+    ['paused', { status: 'paused' as const }],
+    ['onboarding', { status: 'onboarding' as const }],
+    ['not accepting orders', { isAcceptingOrders: false }],
+    ['soft-deleted', { deletedAt: new Date('2026-05-01T00:00:00.000Z') }],
+  ])('refuses to open a cart at a %s dispensary (409, H-3)', async (_label, overrides) => {
+    rig.dispensaries.seed(makeDispensary(overrides));
+
+    await expect(
+      rig.service.createOrGet(USER_ID, { dispensaryId: DISPENSARY_ID }),
+    ).rejects.toBeInstanceOf(OrderingUnavailableError);
+    expect(rig.carts.rows.size).toBe(0);
+  });
+
   it('creates a new cart when none exists, returns refreshed expiresAt', async () => {
     const before = Date.now();
     const res = await rig.service.createOrGet(USER_ID, { dispensaryId: DISPENSARY_ID });
@@ -718,6 +734,16 @@ describe('CartService.findForUser', () => {
   let rig: Rig;
   beforeEach(() => {
     rig = makeRig();
+  });
+
+  it('answers 410 for an expired cart and does not touch (resurrect) it (M-12)', async () => {
+    rig.carts.seed(makeCart({ expiresAt: new Date(Date.now() - 1) }));
+
+    await expect(rig.service.findForUser(USER_ID, CART_ID)).rejects.toMatchObject({
+      code: 'CART_EXPIRED',
+      statusCode: 410,
+    });
+    expect(rig.carts.touchCalls).toEqual([]);
   });
 
   it('returns the cart with items and aggregate subtotal', async () => {
@@ -765,6 +791,61 @@ describe('CartService.addItem', () => {
     rig = makeRig();
     rig.carts.seed(makeCart());
     rig.listings.seed(makeListing());
+    rig.dispensaries.seed(makeDispensary());
+    rig.products.seed(makeProduct());
+  });
+
+  it.each([
+    ['paused', { status: 'paused' as const }],
+    ['not accepting orders', { isAcceptingOrders: false }],
+    ['soft-deleted', { deletedAt: new Date('2026-05-01T00:00:00.000Z') }],
+  ])('rejects adding from a %s dispensary with 409 (H-3)', async (_label, overrides) => {
+    rig.dispensaries.seed(makeDispensary(overrides));
+
+    await expect(
+      rig.service.addItem(USER_ID, CART_ID, { listingId: LISTING_ID, quantity: 1 }),
+    ).rejects.toMatchObject({ code: 'DISPENSARY_NOT_ACCEPTING_ORDERS', statusCode: 409 });
+    expect(rig.items.rows.size).toBe(0);
+  });
+
+  it('rejects a recalled (inactive) product with 409 PRODUCT_UNAVAILABLE', async () => {
+    rig.products.seed(makeProduct({ isActive: false }));
+
+    await expect(
+      rig.service.addItem(USER_ID, CART_ID, { listingId: LISTING_ID, quantity: 1 }),
+    ).rejects.toMatchObject({ code: 'PRODUCT_UNAVAILABLE', statusCode: 409 });
+  });
+
+  it('rejects a cannabis listing with no Metrc package tag (422)', async () => {
+    rig.listings.seed(makeListing({ metrcPackageTag: null }));
+
+    await expect(
+      rig.service.addItem(USER_ID, CART_ID, { listingId: LISTING_ID, quantity: 1 }),
+    ).rejects.toMatchObject({
+      code: 'COMPLIANCE_PRODUCT_INVALID',
+      details: { reason: 'METRC_PACKAGE_TAG_MISSING' },
+    });
+  });
+
+  it('surfaces a dangling dispensary or product as RepositoryError', async () => {
+    rig.dispensaries.rows.clear();
+    await expect(
+      rig.service.addItem(USER_ID, CART_ID, { listingId: LISTING_ID, quantity: 1 }),
+    ).rejects.toBeInstanceOf(RepositoryError);
+    rig.dispensaries.seed(makeDispensary());
+    rig.products.rows.clear();
+    await expect(
+      rig.service.addItem(USER_ID, CART_ID, { listingId: LISTING_ID, quantity: 1 }),
+    ).rejects.toBeInstanceOf(RepositoryError);
+  });
+
+  it('rejects any mutation of an expired cart with 410 CART_EXPIRED (M-12)', async () => {
+    rig.carts.seed(makeCart({ expiresAt: new Date(Date.now() - 60_000) }));
+
+    await expect(
+      rig.service.addItem(USER_ID, CART_ID, { listingId: LISTING_ID, quantity: 1 }),
+    ).rejects.toBeInstanceOf(CartExpiredError);
+    expect(rig.carts.touchCalls).toEqual([]);
   });
 
   it('adds a new item using the listing price as the snapshot', async () => {
@@ -971,6 +1052,8 @@ describe('CartService projection invariants', () => {
   it('subtotal equals sum of lineSubtotals for multiple lines', async () => {
     const rig = makeRig();
     rig.carts.seed(makeCart());
+    rig.dispensaries.seed(makeDispensary());
+    rig.products.seed(makeProduct());
     rig.listings.seed(makeListing({ id: LISTING_ID, priceCents: 1000 }));
     rig.listings.seed(
       makeListing({ id: OTHER_LISTING_ID, priceCents: 2500, dispensaryId: DISPENSARY_ID }),

@@ -16,15 +16,21 @@
  *     in a row. The PATCH endpoint accepts `quantity: 0` semantically
  *     (caller-friendly "set to zero" === "remove"); the service routes
  *     that to a delete instead of an UPDATE.
- *   - upper: 9_999 — a sanity cap. No MN per-transaction-limit business
+ *   - upper: 9_999 — a sanity cap (also the merged-total cap: repeated
+ *     adds are clamped in SQL, see CartItemsRepository.addOrIncrement). No MN per-transaction-limit business
  *     rule produces a single SKU quantity anywhere near that; the cap
  *     keeps a typo (1_000_000) from producing a misleading 422 from
  *     the compliance engine 30 lines downstream.
  */
+import { CART_LINE_QUANTITY_MAX } from '@dankdash/db';
 import { createZodDto } from 'nestjs-zod';
 import { z } from 'zod';
 
-const QUANTITY_MAX = 9_999;
+/**
+ * Per-line maximum, shared with the repository's merge clamp and the
+ * `cart_items_qty_max` CHECK so request, merge and storage agree (L-11).
+ */
+const QUANTITY_MAX = CART_LINE_QUANTITY_MAX;
 
 export const AddCartItemRequestSchema = z
   .object({
