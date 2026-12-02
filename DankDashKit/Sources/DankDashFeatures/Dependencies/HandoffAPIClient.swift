@@ -12,10 +12,11 @@ import DankDashNetwork
 /// iOS never composes the Safari URL itself, never calls the checkout
 /// endpoint, never sees a payment surface.
 public struct HandoffAPIClient: Sendable {
-  public var createCheckoutHandoff: @Sendable (UUID, UUID) async throws -> HandoffToken
+  /// `(cartId, deliveryAddressId, driverTipCents)`.
+  public var createCheckoutHandoff: @Sendable (UUID, UUID, Int?) async throws -> HandoffToken
 
   public init(
-    createCheckoutHandoff: @Sendable @escaping (UUID, UUID) async throws -> HandoffToken
+    createCheckoutHandoff: @Sendable @escaping (UUID, UUID, Int?) async throws -> HandoffToken
   ) {
     self.createCheckoutHandoff = createCheckoutHandoff
   }
@@ -25,10 +26,11 @@ public extension HandoffAPIClient {
   /// Production binding.
   static func live(apiClient: APIClient) -> HandoffAPIClient {
     HandoffAPIClient(
-      createCheckoutHandoff: { cartId, deliveryAddressId in
+      createCheckoutHandoff: { cartId, deliveryAddressId, driverTipCents in
         let body = CheckoutHandoffRequestDTO(
           cartId: cartId,
-          deliveryAddressId: deliveryAddressId
+          deliveryAddressId: deliveryAddressId,
+          driverTipCents: driverTipCents
         )
         let dto = try await apiClient.send(
           AuthHandoffEndpoints.createCheckoutHandoff(body: body)
@@ -43,7 +45,7 @@ public extension HandoffAPIClient {
 
   /// Test fixture that always throws.
   static let unimplemented = HandoffAPIClient(
-    createCheckoutHandoff: { _, _ in
+    createCheckoutHandoff: { _, _, _ in
       throw HandoffAPIError.unimplemented("createCheckoutHandoff")
     }
   )

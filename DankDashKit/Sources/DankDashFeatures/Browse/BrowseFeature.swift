@@ -373,10 +373,11 @@ public struct BrowseFeature: Sendable {
 
       // MARK: Cart → Checkout hand-off
 
-      case .cart(.delegate(.checkoutRequested(let cartId, let deliveryAddressId))):
+      case .cart(.delegate(.checkoutRequested(let cartId, let deliveryAddressId, let driverTipCents))):
         state.checkoutHandoff = CheckoutHandoffFeature.State(
           cartId: cartId,
-          deliveryAddressId: deliveryAddressId
+          deliveryAddressId: deliveryAddressId,
+          driverTipCents: driverTipCents
         )
         return .none
 

@@ -4,14 +4,18 @@ import DankDashDomain
 /// Body for `POST /v1/auth/checkout-handoff`. The server validates that
 /// both ids belong to the caller and that the cart matches the address
 /// (compliance evaluator runs the geofence rule against the same
-/// address combo).
+/// address combo). `driverTipCents` carries the tip picked in the app so
+/// checkout-web pre-selects it instead of its own default; omitted when
+/// nil (the server schema is strict).
 public struct CheckoutHandoffRequestDTO: Encodable, Sendable, Equatable {
   public let cartId: String
   public let deliveryAddressId: String
+  public let driverTipCents: Int?
 
-  public init(cartId: UUID, deliveryAddressId: UUID) {
+  public init(cartId: UUID, deliveryAddressId: UUID, driverTipCents: Int? = nil) {
     self.cartId = cartId.uuidString.lowercased()
     self.deliveryAddressId = deliveryAddressId.uuidString.lowercased()
+    self.driverTipCents = driverTipCents
   }
 }
 

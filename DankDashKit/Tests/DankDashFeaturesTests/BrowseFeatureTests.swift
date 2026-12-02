@@ -511,9 +511,14 @@ final class BrowseFeatureTests: XCTestCase {
     }
     store.exhaustivity = .off
 
-    await store.send(.cart(.delegate(.checkoutRequested(cartId: cartId, deliveryAddressId: addressId))))
+    await store.send(.cart(.delegate(.checkoutRequested(
+      cartId: cartId,
+      deliveryAddressId: addressId,
+      driverTipCents: 750
+    ))))
     XCTAssertEqual(store.state.checkoutHandoff?.cartId, cartId)
     XCTAssertEqual(store.state.checkoutHandoff?.deliveryAddressId, addressId)
+    XCTAssertEqual(store.state.checkoutHandoff?.driverTipCents, 750, "M-31: the cart tip rides the hand-off")
   }
 
   // MARK: - cart → KYC gating

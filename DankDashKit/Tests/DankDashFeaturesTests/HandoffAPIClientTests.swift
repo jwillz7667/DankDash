@@ -8,7 +8,7 @@ final class HandoffAPIClientTests: XCTestCase {
   func test_unimplementedClient_throwsOnCreate() async {
     let client = HandoffAPIClient.unimplemented
     do {
-      _ = try await client.createCheckoutHandoff(UUID(), UUID())
+      _ = try await client.createCheckoutHandoff(UUID(), UUID(), nil)
       XCTFail("expected to throw")
     } catch let error as HandoffAPIError {
       guard case let .unimplemented(name) = error else {
@@ -29,7 +29,7 @@ final class HandoffAPIClientTests: XCTestCase {
       expiresAt: Date(timeIntervalSinceReferenceDate: 0).addingTimeInterval(300)
     )
     let client = HandoffAPIClient(
-      createCheckoutHandoff: { cartId, addressId in
+      createCheckoutHandoff: { cartId, addressId, _ in
         await probe.set((cartId, addressId))
         return token
       }
@@ -37,7 +37,7 @@ final class HandoffAPIClientTests: XCTestCase {
 
     let cartId = UUID()
     let addressId = UUID()
-    let result = try await client.createCheckoutHandoff(cartId, addressId)
+    let result = try await client.createCheckoutHandoff(cartId, addressId, 500)
     let observed = await probe.value
     XCTAssertEqual(observed?.0, cartId)
     XCTAssertEqual(observed?.1, addressId)
