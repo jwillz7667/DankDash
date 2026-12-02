@@ -2,7 +2,6 @@ import Foundation
 import ComposableArchitecture
 import DankDashDomain
 import DankDashNetwork
-import SocketIO
 
 /// Client for the `/driver` realtime namespace. Two responsibilities,
 /// both delivery-scoped (one active route at a time):
@@ -21,9 +20,10 @@ import SocketIO
 /// `/driver` auth middleware self-resolves it from `claims.sub`, so the
 /// client only carries the access token (mirrors ``RealtimeClient``).
 ///
-/// `SocketManager` / `SocketIOClient` are not `Sendable`; the live
-/// binding keeps them inside ``DriverRealtimeConnection`` (an actor) and
-/// exposes only the three closures below.
+/// `SocketManager` / `SocketIOClient` are not `Sendable` and must only be
+/// touched on the library's handle queue; the live binding keeps them in
+/// a ``SocketIOHandle`` owned by ``DriverRealtimeConnection`` (an actor)
+/// and exposes only the closures below.
 public struct DriverRealtimeClient: Sendable {
   /// Emit one location fix. The connection opens lazily on the first
   /// call and throttles to ≤1Hz; fixes arriving faster than that are
@@ -148,14 +148,23 @@ public extension DependencyValues {
 // MARK: - SocketIO-backed connection
 
 /// Actor owning the single `/driver` SocketIO connection: the location
-/// publisher (throttled) and the status-change broadcaster. Isolated so
-/// the non-`Sendable` SocketIO types never cross an actor boundary.
+/// publisher (throttled) and the status-change broadcaster. Library calls
+/// go through ``SocketIOHandle``, which confines them to the library's
+/// handle queue; the actor only holds the handle.
 actor DriverRealtimeConnection {
   private let baseURL: URL
   private let accessTokenProvider: @Sendable () async throws -> String
 
-  private var manager: SocketManager?
-  private var socket: SocketIOClient?
+  /// `nil` until the first publish / subscribe, and again after a
+  /// teardown or a failed bootstrap, so the next call retries.
+  private var handle: SocketIOHandle?
+  /// Bumped by every bootstrap and teardown. Async work started for an
+  /// older socket (token fetch, library callbacks) checks it and drops
+  /// itself instead of acting on the current one.
+  private var generation = 0
+  private var isConnected = false
+  private var backoff = RealtimeReconnectBackoff()
+  private var pendingBootstrap: Task<Void, Never>?
 
   /// Open event subscribers keyed by an internal token. The reducer
   /// opens exactly one, but the map keeps the actor honest if a view
@@ -188,145 +197,167 @@ actor DriverRealtimeConnection {
 
   func publishLocation(_ coordinate: Coordinate) {
     ensureConnected()
-    guard socket?.status == .connected else { return }
+    guard isConnected, let handle else { return }
     let now = monotonicClock.now
     if let last = lastPublishAt, now - last < minPublishInterval { return }
     lastPublishAt = now
-    // PostGIS / the server schema expect plain lat/lng doubles. Only the
-    // `[String: Any]` dictionary form of `SocketData` is supported by
-    // SocketIO-client-swift, hence the explicit cast.
-    socket?.emit(
+    // PostGIS / the server schema expect plain lat/lng doubles.
+    handle.emitLocation(
       "driver:location:update",
-      ["lat": coordinate.latitude, "lng": coordinate.longitude] as [String: Any]
+      latitude: coordinate.latitude,
+      longitude: coordinate.longitude
     )
   }
 
   func events() -> AsyncStream<DriverOrderStatusChange> {
-    AsyncStream { [weak self] continuation in
-      guard let self else {
-        continuation.finish()
-        return
-      }
-      let token = UUID()
-      Task { await self.storeEventContinuation(token: token, continuation: continuation) }
-      continuation.onTermination = { [weak self] _ in
-        guard let self else { return }
-        Task { await self.removeEventContinuation(token: token) }
-      }
+    let (stream, continuation) = AsyncStream<DriverOrderStatusChange>.makeStream()
+    let token = UUID()
+    eventContinuations[token] = continuation
+    continuation.onTermination = { [weak self] _ in
+      guard let self else { return }
+      Task { await self.removeEventContinuation(token: token) }
     }
+    ensureConnected()
+    return stream
   }
 
   func dispatchEvents() -> AsyncStream<DriverDispatchEvent> {
-    AsyncStream { [weak self] continuation in
-      guard let self else {
-        continuation.finish()
-        return
-      }
-      let token = UUID()
-      Task { await self.storeDispatchContinuation(token: token, continuation: continuation) }
-      continuation.onTermination = { [weak self] _ in
-        guard let self else { return }
-        Task { await self.removeDispatchContinuation(token: token) }
-      }
+    let (stream, continuation) = AsyncStream<DriverDispatchEvent>.makeStream()
+    let token = UUID()
+    dispatchContinuations[token] = continuation
+    continuation.onTermination = { [weak self] _ in
+      guard let self else { return }
+      Task { await self.removeDispatchContinuation(token: token) }
     }
+    ensureConnected()
+    return stream
   }
 
   func shutdown() {
-    for (_, continuation) in eventContinuations {
-      continuation.finish()
-    }
-    eventContinuations.removeAll()
-    for (_, continuation) in dispatchContinuations {
-      continuation.finish()
-    }
-    dispatchContinuations.removeAll()
-    socket?.disconnect()
-    socket = nil
-    manager = nil
+    finishAllEvents()
+    tearDownSocket()
+    pendingBootstrap?.cancel()
+    pendingBootstrap = nil
+    backoff.reset()
     lastPublishAt = nil
   }
 
   // MARK: - Subscriber map
 
-  private func storeEventContinuation(
-    token: UUID,
-    continuation: AsyncStream<DriverOrderStatusChange>.Continuation
-  ) {
-    eventContinuations[token] = continuation
-    ensureConnected()
-  }
-
   private func removeEventContinuation(token: UUID) {
     eventContinuations.removeValue(forKey: token)
-  }
-
-  private func storeDispatchContinuation(
-    token: UUID,
-    continuation: AsyncStream<DriverDispatchEvent>.Continuation
-  ) {
-    dispatchContinuations[token] = continuation
-    ensureConnected()
   }
 
   private func removeDispatchContinuation(token: UUID) {
     dispatchContinuations.removeValue(forKey: token)
   }
 
+  private var hasSubscribers: Bool {
+    !eventContinuations.isEmpty || !dispatchContinuations.isEmpty
+  }
+
   // MARK: - SocketIO lifecycle
 
+  /// Opens the socket unless one is open or a retry is already scheduled.
+  /// After a failed bootstrap the next attempt waits out the backoff.
   private func ensureConnected() {
-    if manager == nil {
+    guard handle == nil, pendingBootstrap == nil else { return }
+    let delay = backoff.delay(from: Date())
+    guard delay > 0 else {
       bootstrap()
+      return
+    }
+    scheduleBootstrap(after: delay)
+  }
+
+  private func scheduleBootstrap(after delay: TimeInterval) {
+    pendingBootstrap = Task { [weak self] in
+      do {
+        try await Task.sleep(for: .seconds(delay))
+      } catch {
+        return  // Cancelled by shutdown.
+      }
+      await self?.runPendingBootstrap()
     }
   }
 
+  private func runPendingBootstrap() {
+    pendingBootstrap = nil
+    guard handle == nil else { return }
+    bootstrap()
+  }
+
   private func bootstrap() {
-    // No `.connectParams` token — the server reads only
-    // `handshake.auth.token`, which `connect(withPayload:)` supplies.
-    let config: SocketIOClientConfiguration = [
-      .compress,
-      .reconnects(true),
-      .reconnectWait(1),
-      .reconnectWaitMax(30),
-      .forceWebsockets(true)
-    ]
-    let manager = SocketManager(socketURL: baseURL, config: config)
-    let socket = manager.socket(forNamespace: "/driver")
-    self.manager = manager
-    self.socket = socket
-    installHandlers(on: socket)
+    generation += 1
+    let current = generation
+    let handle = SocketIOHandle(
+      baseURL: baseURL,
+      namespace: "/driver",
+      queueLabel: "com.dankdash.realtime.driver"
+    )
+    self.handle = handle
+    isConnected = false
+    installHandlers(on: handle, generation: current)
 
     let provider = accessTokenProvider
     Task { [weak self] in
       do {
         let token = try await provider()
-        await self?.connect(with: token)
+        await self?.connect(with: token, generation: current)
       } catch {
-        // No token: the socket can't authenticate. Leave the streams
-        // idle — the reducer's poll fallback still reconciles status,
-        // and the next route entry retries the handshake.
-        await self?.finishAllEvents()
+        await self?.bootstrapFailed(generation: current)
       }
     }
   }
 
-  private func connect(with token: String) {
-    socket?.connect(withPayload: ["token": token])
+  /// No token, so this socket can never authenticate. It used to stay in
+  /// `handle` forever, and since `ensureConnected` only bootstraps when no
+  /// socket exists, the driver had no realtime for the rest of the shift.
+  /// Drop it and, while anyone is still listening, schedule a fresh
+  /// bootstrap after the backoff. Subscriber streams stay open across the
+  /// retry; the reducers' polling covers the gap.
+  private func bootstrapFailed(generation failed: Int) {
+    guard failed == generation else { return }
+    tearDownSocket()
+    backoff.recordFailure(at: Date())
+    if hasSubscribers, pendingBootstrap == nil {
+      scheduleBootstrap(after: backoff.delay(from: Date()))
+    }
   }
 
-  private func handleConnected() {
+  private func tearDownSocket() {
+    handle?.disconnect()
+    handle = nil
+    isConnected = false
+    generation += 1
+  }
+
+  private func connect(with token: String, generation target: Int) {
+    guard target == generation, let handle else { return }
+    handle.connect(token: token)
+  }
+
+  private func handleConnected(generation connected: Int) {
+    guard connected == generation else { return }
+    isConnected = true
     hasRetriedAuthThisCycle = false
+    backoff.reset()
     // The driver room is auto-joined server-side from the JWT `sub`, so
-    // unlike the customer socket there is nothing to resubscribe here.
+    // unlike a per-room subscription there is nothing to replay here.
+  }
+
+  private func handleDisconnected(generation disconnected: Int) {
+    guard disconnected == generation else { return }
+    isConnected = false
   }
 
   /// `clientEvent: .error` carries everything from handshake rejections
   /// to library-internal emit complaints. Auth rejections get one
   /// fresh-token reconnect; anything else is left to the manager's
   /// built-in reconnect, with the reducer's poll fallback covering the
-  /// gap (driver event streams are non-throwing, so there is no error
-  /// to surface — only "finish so polling owns reconciliation").
-  private func handleSocketError(_ detail: String) {
+  /// gap.
+  private func handleSocketError(_ detail: String, generation errored: Int) {
+    guard errored == generation else { return }
     // Emit-while-disconnected noise from a location publish racing a
     // reconnect — the reconnect machinery is already on it.
     if detail.contains("Tried emitting when not connected") { return }
@@ -343,17 +374,18 @@ actor DriverRealtimeConnection {
     }
 
     // Stale JWT (15-min TTL outlived by a long shift). Mint a fresh one
-    // and reconnect — `connect(withPayload:)` replaces the library's
-    // stored connectPayload, so its own auto-reconnects carry the new
-    // token from here on.
+    // and reconnect — the new connect payload replaces the library's
+    // stored one, so its own auto-reconnects carry the new token from
+    // here on.
     hasRetriedAuthThisCycle = true
     let provider = accessTokenProvider
+    let current = generation
     Task { [weak self] in
       do {
         let token = try await provider()
-        await self?.connect(with: token)
+        await self?.connect(with: token, generation: current)
       } catch {
-        await self?.finishAllEvents()
+        await self?.bootstrapFailed(generation: current)
       }
     }
   }
@@ -378,13 +410,15 @@ actor DriverRealtimeConnection {
     dispatchContinuations.removeAll()
   }
 
-  private func broadcast(_ change: DriverOrderStatusChange) {
+  private func broadcast(_ change: DriverOrderStatusChange, generation current: Int) {
+    guard current == generation else { return }
     for (_, continuation) in eventContinuations {
       continuation.yield(change)
     }
   }
 
-  private func broadcastDispatch(_ event: DriverDispatchEvent) {
+  private func broadcastDispatch(_ event: DriverDispatchEvent, generation current: Int) {
+    guard current == generation else { return }
     for (_, continuation) in dispatchContinuations {
       continuation.yield(event)
     }
@@ -392,41 +426,49 @@ actor DriverRealtimeConnection {
 
   // MARK: - SocketIO handlers
 
-  private func installHandlers(on socket: SocketIOClient) {
-    socket.on(clientEvent: .connect) { [weak self] _, _ in
+  private func installHandlers(on socketHandle: SocketIOHandle, generation current: Int) {
+    socketHandle.on(.connect) { [weak self] _ in
       guard let self else { return }
-      Task { await self.handleConnected() }
+      Task { await self.handleConnected(generation: current) }
     }
-    socket.on(clientEvent: .error) { [weak self] data, _ in
+    socketHandle.on(.disconnect) { [weak self] _ in
+      guard let self else { return }
+      Task { await self.handleDisconnected(generation: current) }
+    }
+    socketHandle.on(.error) { [weak self] data in
       guard let self else { return }
       let detail = data.first.map { "\($0)" } ?? "unknown"
-      Task { await self.handleSocketError(detail) }
+      Task { await self.handleSocketError(detail, generation: current) }
     }
     // The driver room is auto-joined server-side on handshake; status
     // fan-out flows straight to this handler for any of the driver's
     // orders, no per-order subscribe to replay.
-    socket.on("order:status_changed") { [weak self] data, _ in
-      self?.handleStatusChanged(data: data)
+    socketHandle.on("order:status_changed") { [weak self] data in
+      self?.handleStatusChanged(data: data, generation: current)
     }
     // Dispatch-board fan-out. `offer:new` / `offer:expired` land in this
     // driver's room; `delivery:claimed` is a namespace-wide broadcast to
     // every dasher (drop the claimed pin). All three carry ids only.
-    socket.on("offer:new") { [weak self] data, _ in
-      self?.handleOfferNew(data: data)
+    socketHandle.on("offer:new") { [weak self] data in
+      guard let offerId = Self.uuidField(data, "offerId") else { return }
+      self?.dispatch(.offerNew(offerId: offerId), generation: current)
     }
-    socket.on("offer:expired") { [weak self] data, _ in
-      self?.handleOfferExpired(data: data)
+    socketHandle.on("offer:expired") { [weak self] data in
+      guard let offerId = Self.uuidField(data, "offerId") else { return }
+      self?.dispatch(.offerExpired(offerId: offerId), generation: current)
     }
-    socket.on("delivery:claimed") { [weak self] data, _ in
-      self?.handleDeliveryClaimed(data: data)
+    socketHandle.on("delivery:claimed") { [weak self] data in
+      guard let orderId = Self.uuidField(data, "orderId") else { return }
+      self?.dispatch(.deliveryClaimed(orderId: orderId), generation: current)
     }
     // Shift lifecycle — the server auto-ended this driver's shift (inactivity).
-    socket.on("driver:shift_ended") { [weak self] data, _ in
-      self?.handleShiftEnded(data: data)
+    socketHandle.on("driver:shift_ended") { [weak self] data in
+      guard let shiftId = Self.uuidField(data, "shiftId") else { return }
+      self?.dispatch(.shiftEnded(shiftId: shiftId), generation: current)
     }
   }
 
-  private nonisolated func handleStatusChanged(data: [Any]) {
+  private nonisolated func handleStatusChanged(data: [Any], generation current: Int) {
     guard let dict = data.first as? [String: Any] else { return }
     guard let payload = try? JSONSerialization.data(withJSONObject: dict) else { return }
     // Reuse the customer-side parser: the `/driver` payload is the same
@@ -436,37 +478,22 @@ actor DriverRealtimeConnection {
     }
     guard case let .statusChanged(orderId, status, occurredAt) = event else { return }
     let change = DriverOrderStatusChange(orderId: orderId, status: status, occurredAt: occurredAt)
-    Task { [weak self] in await self?.broadcast(change) }
+    Task { [weak self] in await self?.broadcast(change, generation: current) }
   }
 
-  private nonisolated func handleOfferNew(data: [Any]) {
-    guard let dict = data.first as? [String: Any],
-          let offerId = Self.uuidField(dict, "offerId") else { return }
-    Task { [weak self] in await self?.broadcastDispatch(.offerNew(offerId: offerId)) }
+  private nonisolated func dispatch(_ event: DriverDispatchEvent, generation current: Int) {
+    Task { [weak self] in await self?.broadcastDispatch(event, generation: current) }
   }
 
-  private nonisolated func handleOfferExpired(data: [Any]) {
-    guard let dict = data.first as? [String: Any],
-          let offerId = Self.uuidField(dict, "offerId") else { return }
-    Task { [weak self] in await self?.broadcastDispatch(.offerExpired(offerId: offerId)) }
+  /// Pull a UUID out of the first payload dictionary, tolerating a
+  /// malformed or absent value (returns nil → the handler drops the event
+  /// rather than crashing the socket callback).
+  private static func uuidField(_ data: [Any], _ key: String) -> UUID? {
+    guard let dict = data.first as? [String: Any] else { return nil }
+    return (dict[key] as? String).flatMap(UUID.init(uuidString:))
   }
 
-  private nonisolated func handleDeliveryClaimed(data: [Any]) {
-    guard let dict = data.first as? [String: Any],
-          let orderId = Self.uuidField(dict, "orderId") else { return }
-    Task { [weak self] in await self?.broadcastDispatch(.deliveryClaimed(orderId: orderId)) }
-  }
+  // MARK: - Test hooks
 
-  private nonisolated func handleShiftEnded(data: [Any]) {
-    guard let dict = data.first as? [String: Any],
-          let shiftId = Self.uuidField(dict, "shiftId") else { return }
-    Task { [weak self] in await self?.broadcastDispatch(.shiftEnded(shiftId: shiftId)) }
-  }
-
-  /// Pull a UUID out of a socket payload field, tolerating a malformed or
-  /// absent value (returns nil → the handler drops the event rather than
-  /// crashing the socket callback).
-  private nonisolated static func uuidField(_ dict: [String: Any], _ key: String) -> UUID? {
-    (dict[key] as? String).flatMap(UUID.init(uuidString:))
-  }
+  var subscriberCount: Int { eventContinuations.count + dispatchContinuations.count }
 }
