@@ -1,6 +1,7 @@
 import { RepositoryError } from '@dankdash/types';
-import { and, desc, eq, isNull, lt, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, lt, sql } from 'drizzle-orm';
 import { type GeoPoint } from '../schema/custom-types.js';
+import { type UserRole } from '../schema/enums.js';
 import { parsePoint, pointToSql } from '../schema/geo.js';
 import {
   passwordResetTokens,
@@ -72,6 +73,20 @@ export class UsersRepository extends BaseRepository {
   async findById(id: string): Promise<User | null> {
     const [row] = await this.db.select().from(users).where(eq(users.id, id)).limit(1);
     return row ?? null;
+  }
+
+  /**
+   * Active, non-deleted users holding any of `roles`. Used to address
+   * platform-admin escalations (Metrc failures) without a hardcoded list.
+   */
+  async listActiveByRoles(roles: readonly UserRole[]): Promise<readonly User[]> {
+    if (roles.length === 0) return [];
+    return this.db
+      .select()
+      .from(users)
+      .where(
+        and(inArray(users.role, [...roles]), eq(users.status, 'active'), isNull(users.deletedAt)),
+      );
   }
 
   async findByEmail(email: string): Promise<User | null> {

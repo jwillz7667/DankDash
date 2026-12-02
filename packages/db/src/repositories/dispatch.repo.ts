@@ -657,6 +657,72 @@ export class DriverLocationHistoryRepository extends BaseRepository {
     await this.db.insert(driverLocationHistory).values(values);
   }
 
+  /**
+   * Persists a batch of stream-sourced pings idempotently, in one
+   * transaction with the matching `drivers.current_location` updates
+   * (audit L-5):
+   *
+   *   - history rows carry `ingest_key` (the stream entry id); a replayed
+   *     entry hits `dlh_ingest_key_unique (ingest_key, recorded_at)` and is
+   *     skipped instead of duplicating the trail point.
+   *   - each driver's current location moves only forward in time
+   *     (`current_location_updated_at < $stamp`), so a stale replay cannot
+   *     overwrite a fresher fix.
+   *
+   * Either both land or neither does. Returns the number of history rows
+   * actually inserted.
+   */
+  async recordIngestBatch(
+    inputs: readonly (Omit<NewDriverLocationHistoryRow, 'id' | 'location' | 'ingestKey'> & {
+      readonly location: GeoPoint;
+      readonly ingestKey: string;
+    })[],
+    currentLocations: readonly {
+      readonly driverId: string;
+      readonly location: GeoPoint;
+      readonly recordedAt: Date;
+    }[],
+  ): Promise<number> {
+    if (inputs.length === 0 && currentLocations.length === 0) return 0;
+    return this.db.transaction(async (tx) => {
+      let inserted = 0;
+      if (inputs.length > 0) {
+        const values = inputs.map(({ location, ...rest }) => ({
+          ...rest,
+          location: pointToSql(location) as unknown as never,
+        }));
+        const rows = await tx
+          .insert(driverLocationHistory)
+          .values(values)
+          .onConflictDoNothing({
+            target: [driverLocationHistory.ingestKey, driverLocationHistory.recordedAt],
+          })
+          .returning({ id: driverLocationHistory.id });
+        inserted = rows.length;
+      }
+      const now = new Date();
+      for (const current of currentLocations) {
+        await tx
+          .update(drivers)
+          .set({
+            currentLocation: pointToSql(current.location),
+            currentLocationUpdatedAt: current.recordedAt,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(drivers.id, current.driverId),
+              or(
+                isNull(drivers.currentLocationUpdatedAt),
+                lt(drivers.currentLocationUpdatedAt, current.recordedAt),
+              ),
+            ),
+          );
+      }
+      return inserted;
+    });
+  }
+
   async latestForOrder(orderId: string, limit = 200): Promise<readonly DriverLocationHistoryRow[]> {
     const rows = await this.db
       .select(LOCATION_HISTORY_COLUMNS)

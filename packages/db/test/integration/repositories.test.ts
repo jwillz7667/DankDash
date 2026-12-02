@@ -73,6 +73,28 @@ describe('repository coverage', () => {
       expect(byPhone?.id).toBe(ALICE);
     });
 
+    it('listActiveByRoles returns only active, non-deleted holders of the roles', async () => {
+      const users = new UsersRepository(getPool().db);
+      const suffix = String(Math.floor(Math.random() * 1_000_000));
+      const active = await users.create({
+        email: `admin.active.${suffix}@example.test`,
+        passwordHash: 'x',
+        role: 'admin',
+        status: 'active',
+      });
+      const suspended = await users.create({
+        email: `admin.suspended.${suffix}@example.test`,
+        passwordHash: 'x',
+        role: 'admin',
+        status: 'suspended',
+      });
+      const ids = (await users.listActiveByRoles(['admin', 'superadmin'])).map((u) => u.id);
+      expect(ids).toContain(active.id);
+      expect(ids).not.toContain(suspended.id);
+      expect(ids).not.toContain(ALICE);
+      expect(await users.listActiveByRoles([])).toEqual([]);
+    });
+
     it('returns null for unknown lookups', async () => {
       const users = new UsersRepository(getPool().db);
       expect(await users.findByEmail('ghost@example.test')).toBeNull();
@@ -1325,6 +1347,46 @@ describe('repository coverage', () => {
   // -------------------------------------------------------------------------
 
   describe('DriversRepository + DriverShiftsRepository + DriverLocationHistory + DispatchOffers', () => {
+    it('DriverLocationHistory.recordIngestBatch is idempotent per stream entry and moves current_location forward only (audit L-5)', async () => {
+      const pool = getPool();
+      const drivers = new DriversRepository(pool.db);
+      const history = new DriverLocationHistoryRepository(pool.db);
+      const driver = await drivers.findByUserId(stableUuid('user', 'driver-2'));
+      const driverId = driver!.id;
+      const key = `${String(Date.now())}-0`;
+      // Partitions exist around "now"; stamp the pings there.
+      const at = new Date(Date.now() - 5_000);
+      const later = new Date(Date.now() + 5_000);
+      const point: GeoPoint = { type: 'Point', coordinates: [-93.2, 44.9] };
+      const row = {
+        driverId,
+        orderId: null,
+        location: point,
+        accuracyMeters: '5.00',
+        speedMps: '12.35',
+        headingDeg: '90.00',
+        batteryPct: null,
+        recordedAt: at,
+        ingestKey: key,
+      };
+      expect(
+        await history.recordIngestBatch([row], [{ driverId, location: point, recordedAt: later }]),
+      ).toBe(1);
+      // Replay of the same entry: no second trail point.
+      expect(
+        await history.recordIngestBatch([row], [{ driverId, location: point, recordedAt: at }]),
+      ).toBe(0);
+      const [count] = await pool.sql<{ count: string }[]>`
+        SELECT COUNT(*)::text AS count FROM driver_location_history WHERE ingest_key = ${key}
+      `;
+      expect(count?.count).toBe('1');
+      // The stale replay did not move current_location backwards.
+      expect((await drivers.findById(driverId))?.currentLocationUpdatedAt?.getTime()).toBe(
+        later.getTime(),
+      );
+      expect(await history.recordIngestBatch([], [])).toBe(0);
+    });
+
     it('full driver lifecycle: status, location, shift, deliveries, history', async () => {
       const pool = getPool();
       const drivers = new DriversRepository(pool.db);
