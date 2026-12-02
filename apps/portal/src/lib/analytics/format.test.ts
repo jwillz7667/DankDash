@@ -112,8 +112,8 @@ describe('dayOfWeekLabel / hourLabel', () => {
 describe('formatWindowLabel', () => {
   it('renders "May 13 – May 19" for a same-year window', () => {
     const label = formatWindowLabel(
-      '2026-05-13T00:00:00.000Z',
-      '2026-05-20T00:00:00.000Z',
+      '2026-05-13T00:00:00.000-05:00',
+      '2026-05-20T00:00:00.000-05:00',
       new Date('2026-05-20T12:00:00.000Z'),
     );
     expect(label).toContain('May 13');
@@ -127,6 +127,19 @@ describe('formatWindowLabel', () => {
       new Date('2026-05-20T12:00:00.000Z'),
     );
     expect(label).toContain('2025');
+  });
+});
+
+describe('formatWindowLabel in America/Chicago (L-15)', () => {
+  it('labels a Chicago-midnight window by its business days', () => {
+    // [May 14 00:00 CDT, May 21 00:00 CDT) → inclusive end is May 20.
+    // In UTC the inclusive end is May 21 04:59, which used to render "May 21".
+    const label = formatWindowLabel(
+      '2026-05-14T00:00:00.000-05:00',
+      '2026-05-21T00:00:00.000-05:00',
+      new Date('2026-05-20T12:00:00.000Z'),
+    );
+    expect(label).toBe('May 14 – May 20');
   });
 });
 

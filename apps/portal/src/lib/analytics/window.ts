@@ -8,22 +8,46 @@
  * The client date-range picker imports from here too — plain modules
  * are usable on both sides of the RSC boundary.
  *
- * Presets snap to UTC midnights — analytics buckets use America/Chicago
- * for hour-of-day heatmaps but window endpoints are kept in UTC so URLs
- * are stable across DST transitions. Presets use a half-open range:
- * `to` is *tomorrow* 00:00 UTC so today's deliveries are included.
+ * Presets snap to store-local midnights in America/Chicago (L-15). A
+ * vendor's "today" is the Minnesota business day, not the UTC day: with
+ * UTC midnights, "Today" started at 6 or 7 PM Central the previous
+ * evening and dropped the evening rush into "yesterday". Endpoints are
+ * serialized as ISO-8601 with the Chicago offset (`…T00:00:00.000-05:00`),
+ * which the API accepts (`z.string().datetime({ offset: true })`). DST is
+ * handled by luxon: a 7-day window that spans a transition is 7 calendar
+ * days (167 or 169 hours), not 168 hours.
+ *
+ * Presets use a half-open range: `to` is *tomorrow* 00:00 Central so
+ * today's deliveries are included.
  */
+import { ConfigError } from '@dankdash/types';
+import { DateTime } from 'luxon';
+
+export const ANALYTICS_TIMEZONE = 'America/Chicago';
 
 /**
- * Compute the half-open `[from, to)` UTC window for a preset. `to` is
- * tomorrow's UTC midnight so the bucket for "today so far" lands in the
- * window — vendors expect to see partial-day numbers without having to
- * pick a custom range.
+ * Compute the half-open `[from, to)` window for a preset, in Chicago
+ * local midnights. `days` counts today, so `1` is today only and `7` is
+ * today plus the six prior days.
  */
 export function presetWindow(days: number, now: Date): { from: string; to: string } {
-  const toMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1, 0, 0, 0, 0);
-  const fromMs = toMs - days * 24 * 60 * 60 * 1000;
-  return { from: new Date(fromMs).toISOString(), to: new Date(toMs).toISOString() };
+  const startOfToday = DateTime.fromJSDate(now, { zone: ANALYTICS_TIMEZONE }).startOf('day');
+  const to = startOfToday.plus({ days: 1 });
+  const from = to.minus({ days });
+  return { from: toOffsetIso(from), to: toOffsetIso(to) };
+}
+
+function toOffsetIso(value: DateTime): string {
+  const iso = value.toISO({ suppressMilliseconds: false, includeOffset: true });
+  if (iso === null) {
+    // fromJSDate on a valid Date in a valid IANA zone is always valid;
+    // a null here means the runtime lacks tz data for the zone.
+    throw new ConfigError('CONFIG_INVALID', 'analytics window: time zone data unavailable', {
+      zone: ANALYTICS_TIMEZONE,
+      reason: value.invalidExplanation ?? 'unknown',
+    });
+  }
+  return iso;
 }
 
 /**

@@ -9,10 +9,9 @@
  * means tabbing between Sales and Products keeps the same window, deep
  * links work, and the back button rewinds the range as you'd expect.
  *
- * Presets snap to UTC midnights — analytics buckets use America/Chicago
- * for hour-of-day heatmaps but window endpoints are kept in UTC so URLs
- * are stable across DST transitions. Today/7/30/90 use a half-open
- * range: `to` is *tomorrow* 00:00 UTC so today's deliveries are
+ * Presets snap to America/Chicago midnights (see lib/analytics/window.ts)
+ * and are sent with their UTC offset (L-15). Today/7/30/90 use a half-open
+ * range: `to` is tomorrow 00:00 Central so today's deliveries are
  * included.
  */
 import { useRouter, useSearchParams } from 'next/navigation';
