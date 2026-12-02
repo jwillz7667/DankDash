@@ -9,10 +9,11 @@
  * category-existence pre-flight, and the image-key ownership guard so the two
  * paths cannot drift apart.
  *
- * Compliance note: the beverage statutory caps are NOT re-checked here — the
- * create request schema (`CreateProductRequestSchema`) carries those refines
- * and is reused verbatim by every vendor create DTO, so admission validation
- * stays single-sourced at the boundary.
+ * Compliance note: catalog admission (positive weight / THC for capped types,
+ * the beverage caps and per-unit consistency — ../product-admission.ts) is NOT
+ * re-checked here. The create request schema (`CreateProductRequestSchema`)
+ * runs it in a superRefine and is reused verbatim by every vendor create DTO,
+ * so admission validation stays single-sourced at the boundary.
  */
 import { type NewProduct, type ProductCategoriesRepository } from '@dankdash/db';
 import { ValidationError } from '@dankdash/types';

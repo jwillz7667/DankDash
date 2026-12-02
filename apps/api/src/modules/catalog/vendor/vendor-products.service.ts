@@ -18,13 +18,15 @@
  *   - IMAGES. Every imageKey must sit under the dispensary's own R2 prefix
  *     (isProductImageKeyOwnedBy), mirroring listing-image validation — a forged
  *     key for another store's objects is a 422.
- *   - COMPLIANCE. The create/patch Zod schemas carry the same beverage refines
- *     as the admin catalog (≤10 mg THC/serving, ≤2 servings/container). For
- *     partial patches the refine only sees the fields present, so
- *     {@link assertBeverageInvariants} re-checks the merged result against the
- *     persisted row — a vendor cannot flip productType→beverage or bump a
- *     serving count past the statutory cap with a one-field patch. Potency and
- *     weight non-negativity remain enforced by the DB CHECK constraints.
+ *   - COMPLIANCE. The create schema runs the full catalog admission rules
+ *     (../product-admission.ts, from @dankdash/compliance): capped types must
+ *     carry a positive weight / THC amount, beverages stay within the
+ *     statutory caps with consistent per-unit THC. For partial patches the
+ *     schema only sees the fields present, so the merged (persisted or
+ *     shared-source + patch) product is re-checked here, on the in-place path
+ *     and on the copy-on-write fork alike. A product_type change on a product
+ *     that has already been sold is a 409 PRODUCT_TYPE_LOCKED. The DB CHECKs
+ *     and triggers from migration 0027 back all of this.
  */
 import {
   ProductCategoriesRepository,
@@ -34,7 +36,12 @@ import {
 } from '@dankdash/db';
 import { NotFoundError, ValidationError } from '@dankdash/types';
 import { Injectable } from '@nestjs/common';
-import { BEVERAGE_LIMITS } from '../admin/dto/index.js';
+import {
+  assertPatchedProductAdmissible,
+  assertProductAdmissible,
+  assertProductTypeChangeAllowed,
+  mergeAdmissionFields,
+} from '../product-admission.js';
 import {
   assertProductCategoryExists,
   assertProductImageKeysAllowed,
@@ -134,7 +141,8 @@ export class VendorProductsService {
     if (body.categoryId !== undefined && body.categoryId !== existing.categoryId) {
       await assertProductCategoryExists(this.categories, body.categoryId);
     }
-    assertBeverageInvariants(existing, body);
+    assertPatchedProductAdmissible(existing, body);
+    await assertProductTypeChangeAllowed(this.products, existing, body.productType);
     if (body.imageKeys !== undefined) {
       // Baseline = the persisted row, so a product forked earlier can retain the
       // inherited catalog photos while any new key stays under this prefix.
@@ -157,10 +165,13 @@ export class VendorProductsService {
     if (body.categoryId !== undefined && body.categoryId !== source.categoryId) {
       await assertProductCategoryExists(this.categories, body.categoryId);
     }
-    // The forked copy carries the beverage caps of the merged (source + patch)
-    // result — a fork can never smuggle an out-of-spec beverage past the
-    // statutory limits (also a hard DB CHECK on the products row).
-    assertBeverageInvariants(source, body);
+    // The forked copy is a new row, so the merged (source + patch) result must
+    // pass admission in full — a fork can never smuggle a 0 g flower or an
+    // out-of-spec beverage (also hard DB CHECKs). The fork repoints this
+    // dispensary's listings, so a type change on a sold source is refused
+    // exactly like an in-place one (also a DB trigger on the repoint).
+    assertProductAdmissible(mergeAdmissionFields(source, body), source.id);
+    await assertProductTypeChangeAllowed(this.products, source, body.productType);
     if (body.imageKeys !== undefined) {
       // Baseline = the shared source's photos, so the vendor keeps the catalog
       // imagery it inherits while any newly-uploaded key stays under its prefix.
@@ -181,36 +192,6 @@ export class VendorProductsService {
   async remove(ctx: VendorContext, id: string): Promise<void> {
     const deleted = await this.products.softDeleteForDispensary(id, ctx.dispensaryId);
     if (!deleted) throw new NotFoundError('Product', id);
-  }
-}
-
-/**
- * Re-check the beverage statutory caps against the merged (persisted + patch)
- * result. Mirrors AdminProductsService.enforceBeverageInvariants and shares the
- * same BEVERAGE_LIMITS constant, so the cap can never drift between the admin
- * and vendor write paths.
- */
-function assertBeverageInvariants(existing: Product, patch: PatchVendorProductRequest): void {
-  const nextType = patch.productType ?? existing.productType;
-  if (nextType !== 'beverage') return;
-  const nextThcPerServing =
-    patch.thcMgPerServing !== undefined ? patch.thcMgPerServing : existing.thcMgPerServing;
-  if (
-    nextThcPerServing !== null &&
-    Number.parseFloat(nextThcPerServing) > BEVERAGE_LIMITS.MAX_MG_PER_SERVING
-  ) {
-    throw new ValidationError(
-      `Beverages cannot exceed ${BEVERAGE_LIMITS.MAX_MG_PER_SERVING}mg THC per serving`,
-      { productId: existing.id, thcMgPerServing: nextThcPerServing },
-    );
-  }
-  const nextServingCount =
-    patch.servingCount !== undefined ? patch.servingCount : existing.servingCount;
-  if (nextServingCount !== null && nextServingCount > BEVERAGE_LIMITS.MAX_SERVINGS) {
-    throw new ValidationError(
-      `Beverages cannot exceed ${BEVERAGE_LIMITS.MAX_SERVINGS} servings per container`,
-      { productId: existing.id, servingCount: nextServingCount },
-    );
   }
 }
 
