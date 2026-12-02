@@ -4,13 +4,14 @@ import Link from 'next/link';
 import { type ReactNode } from 'react';
 import { LoginForm } from '../../../components/auth/login-form.js';
 import { Logo } from '../../../components/brand/logo.js';
+import { sanitizeCallbackPath } from '../../../lib/auth/callback-url.js';
 
 export const metadata: Metadata = {
   title: 'Sign in — DankDash for Business',
 };
 
 interface LoginPageProps {
-  readonly searchParams: Promise<{ callbackUrl?: string; error?: string }>;
+  readonly searchParams: Promise<{ callbackUrl?: string | string[]; error?: string | string[] }>;
 }
 
 export default async function LoginPage({ searchParams }: LoginPageProps): Promise<ReactNode> {
@@ -31,8 +32,10 @@ export default async function LoginPage({ searchParams }: LoginPageProps): Promi
           </p>
         </header>
         <LoginForm
-          callbackUrl={params.callbackUrl ?? '/dashboard'}
-          initialError={params.error ?? null}
+          // H-17: only a single-leading-slash same-origin path survives;
+          // anything else (//host, /\host, javascript:) becomes /dashboard.
+          callbackUrl={sanitizeCallbackPath(params.callbackUrl)}
+          initialError={typeof params.error === 'string' ? params.error : null}
         />
       </div>
       <p className="text-center text-xs text-muted">

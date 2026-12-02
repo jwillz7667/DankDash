@@ -51,6 +51,7 @@ import {
   type UserRole,
 } from '../api/types.js';
 import { loadPublicEnv, loadServerEnv, resolveApiBaseUrl } from '../env.js';
+import { DEFAULT_CALLBACK_PATH, isSafeCallbackPath } from './callback-url.js';
 
 /**
  * Thrown from `authorize()` when the API responds `mfa_required`. Auth.js
@@ -211,6 +212,14 @@ export function buildAuthConfig(options: BuildAuthConfigOptions): NextAuthConfig
       }),
     ],
     callbacks: {
+      /**
+       * Every Auth.js-driven redirect (signIn/signOut with `redirectTo`)
+       * stays on the portal origin (H-17). Relative paths must pass the
+       * same single-leading-slash rule as the login form's callbackUrl.
+       */
+      redirect({ url, baseUrl }) {
+        return resolveSafeRedirect(url, baseUrl);
+      },
       async jwt({ token, user, trigger }) {
         if (trigger === 'signIn' || trigger === 'signUp') {
           // First-leg sign-in: `user` is the object authorize() returned.
@@ -308,6 +317,18 @@ export function buildAuthConfig(options: BuildAuthConfigOptions): NextAuthConfig
       },
     },
   };
+}
+
+/** Exported for tests: the Auth.js `redirect` callback body. */
+export function resolveSafeRedirect(url: string, baseUrl: string): string {
+  if (isSafeCallbackPath(url)) return `${baseUrl}${url}`;
+  if (URL.canParse(url) && URL.canParse(baseUrl)) {
+    const target = new URL(url);
+    if (target.origin === new URL(baseUrl).origin && isSafeCallbackPath(target.pathname)) {
+      return target.toString();
+    }
+  }
+  return `${baseUrl}${DEFAULT_CALLBACK_PATH}`;
 }
 
 function parseCredentials(raw: unknown): CredentialsInput | null {

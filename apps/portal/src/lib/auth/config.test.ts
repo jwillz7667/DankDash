@@ -6,7 +6,7 @@ import type {
   LoginSuccessResponse,
   UserRole,
 } from '../api/types.js';
-import { buildAuthConfig, MfaRequiredError } from './config.js';
+import { buildAuthConfig, MfaRequiredError, resolveSafeRedirect } from './config.js';
 
 interface CapturedFetchCall {
   readonly url: string;
@@ -669,4 +669,20 @@ describe('buildAuthConfig', () => {
     expect(config.pages?.signIn).toBe('/login');
     expect(config.pages?.error).toBe('/login');
   });
+});
+
+describe('resolveSafeRedirect (H-17)', () => {
+  const base = 'https://portal.dankdash.test';
+
+  it('keeps same-origin relative paths and absolute URLs', () => {
+    expect(resolveSafeRedirect('/orders', base)).toBe(`${base}/orders`);
+    expect(resolveSafeRedirect(`${base}/payouts?x=1`, base)).toBe(`${base}/payouts?x=1`);
+  });
+
+  it.each(['https://evil.example/', '//evil.example', '/\\evil.example', 'javascript:alert(1)'])(
+    'sends %j to the dashboard instead',
+    (url) => {
+      expect(resolveSafeRedirect(url, base)).toBe(`${base}/dashboard`);
+    },
+  );
 });
