@@ -310,6 +310,24 @@ export class ProductsRepository extends BaseRepository {
     return row ?? null;
   }
 
+  /**
+   * True once any order line was sold through a listing of this product. A
+   * sold product's `product_type` is locked (audit H-1): the catalog write
+   * paths check this first to return a typed 409, and the DB triggers from
+   * migration 0027 enforce the same rule. Backed by the SECURITY DEFINER
+   * function `dankdash_product_has_sales` so the answer covers every tenant's
+   * orders even when RLS scopes the caller to one dispensary.
+   */
+  async hasSales(id: string): Promise<boolean> {
+    const rows = await this.db.execute<{ has_sales: boolean }>(
+      sql`SELECT dankdash_product_has_sales(${id}::uuid) AS has_sales`,
+    );
+    const first = rows[0];
+    if (first === undefined)
+      throw new RepositoryError('dankdash_product_has_sales returned no row');
+    return first.has_sales;
+  }
+
   async softDelete(id: string): Promise<void> {
     const now = new Date();
     await this.db
