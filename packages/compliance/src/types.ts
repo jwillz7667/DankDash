@@ -13,6 +13,7 @@
  * as JSONB and downstream consumers (auditors, the iOS receipt view) only
  * read those numbers, never re-aggregate them.
  */
+import type { CalendarDateInput } from './calendar.js';
 import type { DispensaryHours } from '@dankdash/dispensaries';
 import type { Decimal } from 'decimal.js';
 import type { Polygon } from 'geojson';
@@ -97,13 +98,24 @@ export interface CartTotals {
 
 export interface EvaluationUser {
   readonly id: string;
-  readonly dateOfBirth: Date | null;
+  /**
+   * Calendar date of birth (Postgres `date`). Either the `YYYY-MM-DD` string
+   * or a `Date` whose UTC calendar fields carry the date (what
+   * `new Date('YYYY-MM-DD')` produces). Compared on the dispensary's
+   * calendar — see `calendar.ts`.
+   */
+  readonly dateOfBirth: CalendarDateInput | null;
   readonly kycVerifiedAt: Date | null;
 }
 
 export interface EvaluationDispensary {
   readonly id: string;
-  readonly licenseExpiresAt: Date;
+  /**
+   * Calendar expiry date of the MN OCM license (Postgres `date`), same
+   * encodings as `EvaluationUser.dateOfBirth`. The license is invalid from
+   * 00:00 on this date in `timezone`.
+   */
+  readonly licenseExpiresAt: CalendarDateInput;
   readonly hoursJson: DispensaryHours;
   readonly deliveryPolygon: Polygon;
   readonly timezone: string;

@@ -34,6 +34,18 @@ export type {
   Weekday,
 } from './types.js';
 export { computeCartTotals, totalsToSnapshot } from './cart-math.js';
+export {
+  ageInYearsOn,
+  anniversaryOf,
+  compareCalendarDates,
+  formatCalendarDate,
+  isLicenseValidAt,
+  licenseInvalidFrom,
+  localCalendarDate,
+  toCalendarDate,
+  type CalendarDate,
+  type CalendarDateInput,
+} from './calendar.js';
 export { pointInPolygon, type Coordinate } from './geo.js';
 export { evaluateCart } from './evaluate.js';
 export { checkAge } from './rules/check-age.js';
