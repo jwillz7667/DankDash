@@ -7,7 +7,12 @@
  * leaves the server runtime. Same `buildServerApiClient` no-dispensary-context
  * guard as the products/listings/settings actions.
  */
-import { buildServerApiClient } from '../api/server-client.js';
+import { MANAGER_STAFF_ROLES, parseActionInput, vendorActionClient } from '../actions/guard.js';
+import {
+  CreateVendorPromotionInputSchema,
+  IdSchema,
+  PatchVendorPromotionInputSchema,
+} from '../actions/schemas.js';
 import {
   createVendorPromotion,
   deleteVendorPromotion,
@@ -21,11 +26,10 @@ import { NoDispensaryContextError } from '../listings/actions-errors.js';
 import type { ApiClient } from '../api/client.js';
 
 async function authedClient(): Promise<ApiClient> {
-  const ctx = await buildServerApiClient();
-  if (ctx?.dispensary == null) {
-    throw new NoDispensaryContextError();
-  }
-  return ctx.client;
+  return vendorActionClient({
+    staffRoles: MANAGER_STAFF_ROLES,
+    noContextError: () => new NoDispensaryContextError(),
+  });
 }
 
 export async function listVendorPromotionsAction(): Promise<readonly VendorPromotion[]> {
@@ -36,16 +40,23 @@ export async function listVendorPromotionsAction(): Promise<readonly VendorPromo
 export async function createVendorPromotionAction(
   input: CreateVendorPromotionInput,
 ): Promise<VendorPromotion> {
-  return createVendorPromotion(await authedClient(), input);
+  return createVendorPromotion(
+    await authedClient(),
+    parseActionInput(CreateVendorPromotionInputSchema, input, 'input'),
+  );
 }
 
 export async function patchVendorPromotionAction(
   id: string,
   input: PatchVendorPromotionInput,
 ): Promise<VendorPromotion> {
-  return patchVendorPromotion(await authedClient(), id, input);
+  return patchVendorPromotion(
+    await authedClient(),
+    parseActionInput(IdSchema, id, 'id'),
+    parseActionInput(PatchVendorPromotionInputSchema, input, 'input'),
+  );
 }
 
 export async function deactivateVendorPromotionAction(id: string): Promise<void> {
-  return deleteVendorPromotion(await authedClient(), id);
+  return deleteVendorPromotion(await authedClient(), parseActionInput(IdSchema, id, 'id'));
 }

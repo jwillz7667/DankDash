@@ -16,7 +16,8 @@
  * NOTE: Next.js 15 server-action files restrict top-level exports to
  * async functions. Helpers and error types live in `actions-errors.ts`.
  */
-import { buildServerApiClient } from '../api/server-client.js';
+import { MANAGER_STAFF_ROLES, parseActionInput, vendorActionClient } from '../actions/guard.js';
+import { IdSchema, InviteStaffInputSchema, PatchStaffInputSchema } from '../actions/schemas.js';
 import {
   inviteVendorStaff,
   listVendorStaff,
@@ -31,11 +32,10 @@ import { NoDispensaryContextError } from './actions-errors.js';
 import type { ApiClient } from '../api/client.js';
 
 async function authedClient(): Promise<ApiClient> {
-  const ctx = await buildServerApiClient();
-  if (ctx?.dispensary == null) {
-    throw new NoDispensaryContextError();
-  }
-  return ctx.client;
+  return vendorActionClient({
+    staffRoles: MANAGER_STAFF_ROLES,
+    noContextError: () => new NoDispensaryContextError(),
+  });
 }
 
 export async function listVendorStaffAction(): Promise<readonly VendorStaffMember[]> {
@@ -44,16 +44,23 @@ export async function listVendorStaffAction(): Promise<readonly VendorStaffMembe
 }
 
 export async function inviteVendorStaffAction(input: InviteStaffInput): Promise<InviteStaffResult> {
-  return inviteVendorStaff(await authedClient(), input);
+  return inviteVendorStaff(
+    await authedClient(),
+    parseActionInput(InviteStaffInputSchema, input, 'input'),
+  );
 }
 
 export async function patchVendorStaffRoleAction(
   staffId: string,
   input: PatchStaffInput,
 ): Promise<VendorStaffMember> {
-  return patchVendorStaffRole(await authedClient(), staffId, input);
+  return patchVendorStaffRole(
+    await authedClient(),
+    parseActionInput(IdSchema, staffId, 'staffId'),
+    parseActionInput(PatchStaffInputSchema, input, 'input'),
+  );
 }
 
 export async function removeVendorStaffAction(staffId: string): Promise<void> {
-  return removeVendorStaff(await authedClient(), staffId);
+  return removeVendorStaff(await authedClient(), parseActionInput(IdSchema, staffId, 'staffId'));
 }

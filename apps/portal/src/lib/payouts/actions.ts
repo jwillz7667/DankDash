@@ -16,21 +16,24 @@
  * NOTE: Next.js 15 server-action files restrict top-level exports to async
  * functions. Error types live in `actions-errors.ts`.
  */
-import { buildServerApiClient } from '../api/server-client.js';
+import { MANAGER_STAFF_ROLES, parseActionInput, vendorActionClient } from '../actions/guard.js';
+import { ReturnUrlSchema } from '../actions/schemas.js';
 import { startVendorBankLink, type StartDispensaryBankLinkResult } from '../api/vendor-payouts.js';
 import { NoDispensaryContextError } from './actions-errors.js';
 import type { ApiClient } from '../api/client.js';
 
 async function authedClient(): Promise<ApiClient> {
-  const ctx = await buildServerApiClient();
-  if (ctx?.dispensary == null) {
-    throw new NoDispensaryContextError();
-  }
-  return ctx.client;
+  return vendorActionClient({
+    staffRoles: MANAGER_STAFF_ROLES,
+    noContextError: () => new NoDispensaryContextError(),
+  });
 }
 
 export async function startBankLinkAction(
   returnUrl: string,
 ): Promise<StartDispensaryBankLinkResult> {
-  return startVendorBankLink(await authedClient(), returnUrl);
+  return startVendorBankLink(
+    await authedClient(),
+    parseActionInput(ReturnUrlSchema, returnUrl, 'returnUrl'),
+  );
 }
