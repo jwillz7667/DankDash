@@ -11,6 +11,14 @@ import { GenericContainer, type StartedTestContainer } from 'testcontainers';
 let container: StartedTestContainer | undefined;
 
 export default async function (): Promise<() => Promise<void>> {
+  // Opt-in for hosts without a container runtime; CI never sets it.
+  const external = process.env['TEST_EXTERNAL_REDIS_URL'];
+  if (external !== undefined && external !== '') {
+    process.env['REDIS_TEST_URL'] = external;
+    return async () => {
+      /* external server is not ours to stop */
+    };
+  }
   container = await new GenericContainer('redis:7-alpine')
     .withExposedPorts(6379)
     .withStartupTimeout(60_000)

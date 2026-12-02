@@ -43,21 +43,29 @@ export default async function (): Promise<() => Promise<void>> {
 
   // Boot Postgres + Redis concurrently — independent containers, so there
   // is no reason to pay their startup latency serially.
+  // TEST_EXTERNAL_REDIS_URL (with TEST_EXTERNAL_PG_ADMIN_URL, read inside
+  // setupTestDb) lets hosts without a container runtime point the suite at
+  // locally running servers. CI never sets either.
+  const externalRedis = process.env['TEST_EXTERNAL_REDIS_URL'];
+  const useExternalRedis = externalRedis !== undefined && externalRedis !== '';
   const [db, redisContainer] = await Promise.all([
     setupTestDb(),
-    new GenericContainer('redis:7-alpine')
-      .withExposedPorts(6379)
-      .withStartupTimeout(60_000)
-      .start(),
+    useExternalRedis
+      ? Promise.resolve(undefined)
+      : new GenericContainer('redis:7-alpine')
+          .withExposedPorts(6379)
+          .withStartupTimeout(60_000)
+          .start(),
   ]);
   testDb = db;
   redis = redisContainer;
 
   process.env['DATABASE_URL'] = db.connectionString;
   process.env['TEST_DATABASE_URL'] = db.connectionString;
-  process.env['REDIS_URL'] = `redis://${redisContainer.getHost()}:${String(
-    redisContainer.getMappedPort(6379),
-  )}`;
+  process.env['REDIS_URL'] =
+    redisContainer === undefined
+      ? (externalRedis ?? '')
+      : `redis://${redisContainer.getHost()}:${String(redisContainer.getMappedPort(6379))}`;
 
   return async () => {
     await Promise.all([

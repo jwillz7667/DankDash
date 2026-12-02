@@ -16,6 +16,7 @@
  * `afterAll`. For per-test isolation, wrap each test in `withTransaction`
  * from @dankdash/test-utils.
  */
+import { randomBytes } from 'node:crypto';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from '@testcontainers/postgresql';
@@ -95,11 +96,62 @@ function resolveMigrationsDir(override: string | undefined): string {
   return resolve(here, '..', 'migrations');
 }
 
-export async function setupTestDb(opts: SetupTestDbOptions = {}): Promise<TestDatabase> {
-  const image = opts.image ?? DEFAULT_IMAGE;
-  const logger = opts.logger ?? silentLogger();
-  const shouldMigrate = opts.applyMigrations ?? true;
+/**
+ * Opt-in escape hatch for hosts without a container runtime (remote dev
+ * sandboxes, some CI runners). When `TEST_EXTERNAL_PG_ADMIN_URL` points at a
+ * reachable Postgres 16 server with PostGIS installed, each `setupTestDb()`
+ * call creates a uniquely named throwaway database on that server, migrates
+ * it, and drops it on `stop()`. Isolation matches the container path (one
+ * fresh database per call); only the server process is shared. CI never sets
+ * the variable, so the default stays fully hermetic via testcontainers.
+ */
+const EXTERNAL_ADMIN_URL_ENV = 'TEST_EXTERNAL_PG_ADMIN_URL';
 
+interface ProvisionedServer {
+  readonly connectionString: string;
+  readonly dispose: () => Promise<void>;
+}
+
+async function provisionExternalDatabase(
+  adminUrl: string,
+  logger: Logger,
+): Promise<ProvisionedServer> {
+  const admin = createPool({
+    databaseUrl: adminUrl,
+    logger,
+    maxConnections: 1,
+    prepare: false,
+    slowQueryThresholdMs: 10_000,
+  });
+  const name = `dankdash_test_${randomBytes(6).toString('hex')}`;
+  try {
+    // `name` is generated locally from hex bytes, so it is a safe identifier.
+    await admin.sql.unsafe(`CREATE DATABASE "${name}"`);
+  } finally {
+    await admin.close();
+  }
+  const url = new URL(adminUrl);
+  url.pathname = `/${name}`;
+  return {
+    connectionString: url.toString(),
+    dispose: async () => {
+      const cleanup = createPool({
+        databaseUrl: adminUrl,
+        logger,
+        maxConnections: 1,
+        prepare: false,
+        slowQueryThresholdMs: 10_000,
+      });
+      try {
+        await cleanup.sql.unsafe(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`);
+      } finally {
+        await cleanup.close();
+      }
+    },
+  };
+}
+
+async function provisionContainer(image: string): Promise<ProvisionedServer> {
   const container = await new PostgreSqlContainer(image)
     .withUsername('test')
     .withPassword('test')
@@ -108,8 +160,23 @@ export async function setupTestDb(opts: SetupTestDbOptions = {}): Promise<TestDa
     // make small queries faster and more predictable in tests.
     .withCommand(['postgres', '-c', 'jit=off', '-c', 'fsync=off', '-c', 'synchronous_commit=off'])
     .start();
+  return {
+    connectionString: container.getConnectionUri(),
+    dispose: () => stopContainer(container),
+  };
+}
 
-  const connectionString = container.getConnectionUri();
+export async function setupTestDb(opts: SetupTestDbOptions = {}): Promise<TestDatabase> {
+  const image = opts.image ?? DEFAULT_IMAGE;
+  const logger = opts.logger ?? silentLogger();
+  const shouldMigrate = opts.applyMigrations ?? true;
+
+  const externalAdminUrl = process.env[EXTERNAL_ADMIN_URL_ENV];
+  const server =
+    externalAdminUrl !== undefined && externalAdminUrl !== ''
+      ? await provisionExternalDatabase(externalAdminUrl, logger)
+      : await provisionContainer(image);
+  const connectionString = server.connectionString;
 
   // Pool with prepare:false so transaction-rollback isolation works cleanly
   // (prepared statements survive ROLLBACK and confuse test ordering).
@@ -153,7 +220,7 @@ export async function setupTestDb(opts: SetupTestDbOptions = {}): Promise<TestDa
     try {
       await pool.close();
     } finally {
-      await stopContainer(container);
+      await server.dispose();
     }
   }
 
