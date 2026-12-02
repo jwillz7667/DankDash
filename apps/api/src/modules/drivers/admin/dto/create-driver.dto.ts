@@ -96,3 +96,18 @@ export const PatchDriverRequestSchema = z
 export type PatchDriverRequest = z.infer<typeof PatchDriverRequestSchema>;
 
 export class PatchDriverRequestDto extends createZodDto(PatchDriverRequestSchema) {}
+
+/**
+ * POST /v1/admin/drivers/:id/release: operator recovery for a driver
+ * wedged on a finished order (audit C-1). `reason` is logged with the
+ * acting admin for the audit trail.
+ */
+export const ReleaseDriverRequestSchema = z
+  .object({
+    reason: z.string().trim().min(1).max(500),
+  })
+  .strict();
+
+export type ReleaseDriverRequest = z.infer<typeof ReleaseDriverRequestSchema>;
+
+export class ReleaseDriverRequestDto extends createZodDto(ReleaseDriverRequestSchema) {}

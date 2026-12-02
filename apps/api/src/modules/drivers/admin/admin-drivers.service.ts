@@ -17,6 +17,14 @@
  *               bodies are rejected so a no-op PATCH cannot generate a
  *               meaningless updated_at bump.
  *
+ *   release() — POST /v1/admin/drivers/:id/release. Recovery for a driver
+ *               wedged on a finished order (audit 2026-12-02 C-1): clears
+ *               `current_order_id` and returns the driver to `online`
+ *               (open shift) or `offline`, under the driver row lock.
+ *               Refuses with 409 DRIVER_BUSY_WITH_ORDER while the held
+ *               order is still active: product may be in the car, and that
+ *               order must finish through delivery / return / cancel.
+ *
  * Idempotency: re-issuing the same POST against a user that already has
  * a drivers row raises DRIVER_ALREADY_REGISTERED (409). The caller is
  * expected to PATCH the existing row instead. This is intentional — a
@@ -24,27 +32,41 @@
  * one user thinking they are creating a fresh row.
  */
 import {
+  DriverShiftsRepository,
   DriversRepository,
+  OrdersRepository,
   UsersRepository,
   type Database,
   type DocumentHasher,
+  type DriverStatus,
   type NewDriver,
 } from '@dankdash/db';
 import { DOCUMENT_HASH_CONTEXT } from '@dankdash/db';
+import { isTerminalOrderState } from '@dankdash/orders';
 import { DriverError, NotFoundError, RepositoryError, ValidationError } from '@dankdash/types';
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { projectDriver } from '../driver.projection.js';
 import type { DriverResponse } from '../dto/index.js';
-import type { CreateDriverRequest, PatchDriverRequest } from './dto/index.js';
+import type { CreateDriverRequest, PatchDriverRequest, ReleaseDriverRequest } from './dto/index.js';
 
 export interface AdminDriverScopedRepos {
   readonly drivers: DriversRepository;
   readonly users: UsersRepository;
+  readonly orders: OrdersRepository;
+  readonly shifts: DriverShiftsRepository;
 }
+
+/** Driver statuses that mean "committed to a delivery". */
+const DELIVERY_STATUSES: ReadonlySet<DriverStatus> = new Set<DriverStatus>([
+  'en_route_pickup',
+  'en_route_dropoff',
+]);
 export type AdminDriverScopedReposFactory = (db: Database) => AdminDriverScopedRepos;
 
 @Injectable()
 export class AdminDriversService {
+  private readonly logger = new Logger(AdminDriversService.name);
+
   constructor(
     private readonly drivers: DriversRepository,
     private readonly users: UsersRepository,
@@ -151,6 +173,45 @@ export class AdminDriversService {
     const updated = await this.drivers.update(id, patchInput);
     if (updated === null) throw new NotFoundError('Driver', id);
     return projectDriver(updated);
+  }
+
+  async release(
+    id: string,
+    body: ReleaseDriverRequest,
+    actorUserId: string,
+  ): Promise<DriverResponse> {
+    const released = await this.db.transaction(async (tx) => {
+      const scoped = this.scopedReposFor(tx);
+      const driver = await scoped.drivers.findByIdForUpdate(id);
+      if (driver === null) throw new NotFoundError('Driver', id);
+
+      if (driver.currentOrderId !== null) {
+        const order = await scoped.orders.findById(driver.currentOrderId);
+        if (order !== null && !isTerminalOrderState(order.status)) {
+          throw new DriverError(
+            'DRIVER_BUSY_WITH_ORDER',
+            'driver still holds an active order; finish it through delivery, return or cancel',
+            { driverId: id, currentOrderId: driver.currentOrderId, orderStatus: order.status },
+          );
+        }
+      } else if (!DELIVERY_STATUSES.has(driver.currentStatus)) {
+        // Nothing wedged: no held order and not in a delivery status.
+        return driver;
+      }
+
+      const openShift = await scoped.shifts.findActiveForDriver(id);
+      const nextStatus: DriverStatus = openShift === null ? 'offline' : 'online';
+      await scoped.drivers.setCurrentOrder(id, null);
+      await scoped.drivers.setStatus(id, nextStatus);
+      const refreshed = await scoped.drivers.findByIdForUpdate(id);
+      if (refreshed === null) throw new NotFoundError('Driver', id);
+      return refreshed;
+    });
+    this.logger.warn(
+      { driverId: id, actorUserId, reason: body.reason, currentStatus: released.currentStatus },
+      'admin release of a driver assignment',
+    );
+    return projectDriver(released);
   }
 }
 

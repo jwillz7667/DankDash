@@ -16,7 +16,7 @@
  *   C-4  a signed Veriff webhook that approves an under-21 document fails
  *        the scan (id_scan_failed) and stores the document DOB.
  */
-import { createHmac } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
 import { newId, stableUuid } from '@dankdash/db';
 import { type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -113,6 +113,30 @@ describe('driver lifecycle remediation (C-1, H-12, H-4, M-24, C-4)', () => {
     const claim = await post(`/v1/driver/deliveries/${next}/claim`, {});
     expect(claim.statusCode, claim.body).toBe(200);
     expect(await driverRow()).toMatchObject({ current_order_id: next });
+  });
+
+  it('admin release recovers a driver wedged on a finished order, and refuses an active one (C-1)', async () => {
+    const adminToken = signTokenFor(app, { userId: randomUUID(), role: 'admin' });
+    const release = (): ReturnType<NestFastifyApplication['inject']> =>
+      app.inject({
+        method: 'POST',
+        url: `/v1/admin/drivers/${DRIVER_ID}/release`,
+        headers: { ...bearer(adminToken), 'content-type': 'application/json' },
+        payload: { reason: 'wedged after delivery (pre-fix data)' },
+      });
+
+    const active = await seedOrder({ status: 'en_route_dropoff' });
+    await assignDriver(active, 'en_route_dropoff');
+    const refused = await release();
+    expect(refused.statusCode, refused.body).toBe(409);
+    expect(refused.json<ErrorBody>().error.code).toBe('DRIVER_BUSY_WITH_ORDER');
+
+    await getPool().sql.unsafe(`UPDATE orders SET status = 'delivered' WHERE id = $1::uuid`, [
+      active,
+    ]);
+    const released = await release();
+    expect(released.statusCode, released.body).toBe(200);
+    expect(await driverRow()).toMatchObject({ current_order_id: null, current_status: 'online' });
   });
 
   it('return from id_scan_failed frees the driver and restocks once (H-12)', async () => {

@@ -177,6 +177,8 @@ const adminDriverReposFor: AdminDriverScopedReposFactory = (
 ): AdminDriverScopedRepos => ({
   drivers: new DriversRepository(db),
   users: new UsersRepository(db),
+  orders: new OrdersRepository(db),
+  shifts: new DriverShiftsRepository(db),
 });
 
 const adminDriversServiceProvider: FactoryProvider<AdminDriversService> = {
