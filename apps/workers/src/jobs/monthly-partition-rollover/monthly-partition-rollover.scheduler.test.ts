@@ -42,8 +42,8 @@ function makeDeps(): {
 }
 
 describe('MONTHLY_PARTITION_ROLLOVER_CRON constants', () => {
-  it('fires daily at 02:15, America/Chicago', () => {
-    expect(MONTHLY_PARTITION_ROLLOVER_CRON_EXPRESSION).toBe('15 2 * * *');
+  it('fires daily at 03:15, America/Chicago (outside the DST-skipped hour)', () => {
+    expect(MONTHLY_PARTITION_ROLLOVER_CRON_EXPRESSION).toBe('15 3 * * *');
     expect(MONTHLY_PARTITION_ROLLOVER_CRON_TIMEZONE).toBe('America/Chicago');
   });
 });
@@ -56,7 +56,7 @@ describe('scheduleMonthlyPartitionRolloverJob', () => {
     scheduleMonthlyPartitionRolloverJob(makeDeps());
 
     expect(scheduleMock).toHaveBeenCalledTimes(1);
-    expect(scheduleMock.mock.calls[0]?.[0]).toBe('15 2 * * *');
+    expect(scheduleMock.mock.calls[0]?.[0]).toBe('15 3 * * *');
     expect(scheduleMock.mock.calls[0]?.[2]).toEqual({
       timezone: 'America/Chicago',
       runOnInit: true,

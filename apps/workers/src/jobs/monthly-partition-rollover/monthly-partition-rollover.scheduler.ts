@@ -1,13 +1,15 @@
 /**
  * Cron wrapper around MonthlyPartitionRolloverService.runOnce().
  *
- * Schedule: `15 2 * * *` in America/Chicago — daily at 02:15 Central.
+ * Schedule: `15 3 * * *` in America/Chicago — daily at 03:15 Central.
+ * Outside 02:00–02:59 local, which daylight saving skips on the
+ * spring-forward day (audit L-6).
  * Daily (not weekly) because this job keeps the write path for the order
  * lifecycle alive: every status change appends to the monthly-partitioned
  * order_events / order_status_history tables, so the horizon must never be
  * allowed to lapse. A daily tick with a three-month look-ahead means even a
- * multi-day worker outage cannot collapse the runway. 02:15 sits in the
- * low-traffic window, ahead of the 02:30 weekly partition-lifecycle job, so
+ * multi-day worker outage cannot collapse the runway. 03:15 sits in the
+ * low-traffic window, ahead of the 03:30 weekly partition-lifecycle job, so
  * the night's DDL ordering in the log stream is stable.
  *
  * `runOnInit: true` — UNLIKE the sibling schedulers (payouts, dispatch,
@@ -17,7 +19,7 @@
  * only CREATEs partitions that don't already exist. Re-asserting the horizon
  * on every worker boot is precisely the self-heal we want — if the runway
  * ever did lapse, the fix lands the moment the worker starts rather than
- * waiting for 02:15. There is no harm in running it twice.
+ * waiting for 03:15. There is no harm in running it twice.
  */
 import { type ScheduledTask, schedule } from 'node-cron';
 import {
@@ -25,7 +27,7 @@ import {
   MonthlyPartitionRolloverService,
 } from './monthly-partition-rollover.service.js';
 
-export const MONTHLY_PARTITION_ROLLOVER_CRON_EXPRESSION = '15 2 * * *';
+export const MONTHLY_PARTITION_ROLLOVER_CRON_EXPRESSION = '15 3 * * *';
 export const MONTHLY_PARTITION_ROLLOVER_CRON_TIMEZONE = 'America/Chicago';
 
 export function scheduleMonthlyPartitionRolloverJob(
