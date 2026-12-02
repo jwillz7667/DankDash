@@ -31,6 +31,7 @@
  * silent "create or update" would mask an operator who is onboarding
  * one user thinking they are creating a fresh row.
  */
+import { MN_DEFAULT_TIMEZONE } from '@dankdash/compliance';
 import {
   DriverShiftsRepository,
   DriversRepository,
@@ -45,6 +46,7 @@ import { DOCUMENT_HASH_CONTEXT } from '@dankdash/db';
 import { isTerminalOrderState } from '@dankdash/orders';
 import { DriverError, NotFoundError, RepositoryError, ValidationError } from '@dankdash/types';
 import { Injectable, Logger } from '@nestjs/common';
+import { DateTime } from 'luxon';
 import { projectDriver } from '../driver.projection.js';
 import type { DriverResponse } from '../dto/index.js';
 import type { CreateDriverRequest, PatchDriverRequest, ReleaseDriverRequest } from './dto/index.js';
@@ -216,18 +218,20 @@ export class AdminDriversService {
 }
 
 function assertFutureDate(iso: string, field: string, now: Date): void {
-  // Compare YYYY-MM-DD lexicographically against the UTC date of `now`.
-  // For a date column, "future" means strictly after today UTC — the
-  // column has no time component, so timezone arithmetic is moot.
-  const todayIso = now.toISOString().slice(0, 10);
-  if (iso <= todayIso) {
+  // Date columns are business calendar dates: compare against today in
+  // America/Chicago, the same calendar the runtime insurance check uses
+  // (audit L-2), not the UTC date that flips at 6-7 PM local.
+  if (iso <= businessToday(now)) {
     throw new ValidationError(`${field} must be strictly after today`, { field, value: iso });
   }
 }
 
 function assertPastOrTodayDate(iso: string, field: string, now: Date): void {
-  const todayIso = now.toISOString().slice(0, 10);
-  if (iso > todayIso) {
+  if (iso > businessToday(now)) {
     throw new ValidationError(`${field} cannot be in the future`, { field, value: iso });
   }
+}
+
+function businessToday(now: Date): string {
+  return DateTime.fromJSDate(now, { zone: MN_DEFAULT_TIMEZONE }).toFormat('yyyy-MM-dd');
 }

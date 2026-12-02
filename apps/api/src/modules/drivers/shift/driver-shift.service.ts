@@ -53,6 +53,7 @@ import {
 } from '@dankdash/db';
 import { DriverError } from '@dankdash/types';
 import { Injectable } from '@nestjs/common';
+import { assertInsuranceCurrent } from '../driver-eligibility.js';
 import { projectDriver } from '../driver.projection.js';
 import { projectDriverShift } from './driver-shift.projection.js';
 import {
@@ -297,19 +298,8 @@ function assertOnboardingComplete(driver: Driver, now: Date): asserts driver is 
       { driverId: driver.id },
     );
   }
-  if (driver.insuranceExpiresAt !== null) {
-    // `insuranceExpiresAt` is a `date` column — compare YYYY-MM-DD
-    // lexicographically against today UTC. We treat "expires today" as
-    // valid (the policy is in force through end-of-day local time);
-    // strict `<` is the boundary.
-    const todayIso = now.toISOString().slice(0, 10);
-    if (driver.insuranceExpiresAt < todayIso) {
-      throw new DriverError('DRIVER_INSURANCE_EXPIRED', 'driver insurance has lapsed', {
-        driverId: driver.id,
-        insuranceExpiresAt: driver.insuranceExpiresAt,
-      });
-    }
-  }
+  // Required and compared on the America/Chicago calendar (audit L-2).
+  assertInsuranceCurrent(driver, now);
 }
 
 // Internal helper export used by service tests to validate the helper

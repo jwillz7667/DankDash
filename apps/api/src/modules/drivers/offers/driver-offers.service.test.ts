@@ -515,6 +515,18 @@ describe('DriverOffersService.accept', () => {
     expect(transitions.transitionWithinTx).not.toHaveBeenCalled();
   });
 
+  it.each<{ insuranceExpiresAt: string | null; code: string }>([
+    { insuranceExpiresAt: '2026-05-18', code: 'DRIVER_INSURANCE_EXPIRED' },
+    { insuranceExpiresAt: null, code: 'DRIVER_INSURANCE_MISSING' },
+  ])('re-checks insurance at accept (audit L-2): $code', async ({ insuranceExpiresAt, code }) => {
+    const offer = makeOffer();
+    const driver = makeDriver({ insuranceExpiresAt });
+    const { service, transitions } = makeService({ offer, driver });
+
+    await expect(service.accept(makeContext(), OFFER_ID, NOW)).rejects.toMatchObject({ code });
+    expect(transitions.transitionWithinTx).not.toHaveBeenCalled();
+  });
+
   it('rolls back and emits nothing when transitionWithinTx refuses (e.g. order canceled mid-flight)', async () => {
     const offer = makeOffer();
     const { service, offersRepo, driversRepo, emitSpy } = makeService({

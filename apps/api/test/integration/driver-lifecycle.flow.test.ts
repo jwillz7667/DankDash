@@ -139,6 +139,50 @@ describe('driver lifecycle remediation (C-1, H-12, H-4, M-24, C-4)', () => {
     expect(await driverRow()).toMatchObject({ current_order_id: null, current_status: 'online' });
   });
 
+  it('claim re-checks range and location freshness; the board blurs the drop-off (L-1)', async () => {
+    const orderId = await seedOrder({ status: 'awaiting_driver', driverId: null });
+    await getPool().sql.unsafe(`UPDATE drivers SET current_status = 'online' WHERE id = $1::uuid`, [
+      DRIVER_ID,
+    ]);
+    const placeDriver = async (lngOffset: number, ageSeconds: number): Promise<void> => {
+      await getPool().sql.unsafe(
+        `UPDATE drivers
+           SET current_location = ST_SetSRID(ST_MakePoint(
+                 ST_X(d.location::geometry) + $3, ST_Y(d.location::geometry)), 4326)::geography,
+               current_location_updated_at = now() - make_interval(secs => $4)
+         FROM dispensaries d
+         WHERE drivers.id = $1::uuid AND d.id = $2::uuid`,
+        [DRIVER_ID, SEED_IDS.dispensary.mpls, lngOffset, ageSeconds],
+      );
+    };
+
+    // ~160 km east of the pickup: outside any dispatch radius.
+    await placeDriver(2, 0);
+    const far = await post(`/v1/driver/deliveries/${orderId}/claim`, {});
+    expect(far.statusCode, far.body).toBe(422);
+    expect(far.json<ErrorBody>().error.code).toBe('DRIVER_OUT_OF_RANGE');
+
+    // At the pickup, but the fix is 10 minutes old.
+    await placeDriver(0, 600);
+    const stale = await post(`/v1/driver/deliveries/${orderId}/claim`, {});
+    expect(stale.statusCode, stale.body).toBe(422);
+    expect(stale.json<ErrorBody>().error.code).toBe('DRIVER_LOCATION_STALE');
+
+    await placeDriver(0, 0);
+    const board = await app.inject({
+      method: 'GET',
+      url: '/v1/driver/deliveries/available',
+      headers: bearer(driverToken),
+    });
+    expect(board.statusCode, board.body).toBe(200);
+    const listed = board
+      .json<{ deliveries: { orderId: string; dropoff: { lat: number; lng: number } }[] }>()
+      .deliveries.find((d) => d.orderId === orderId);
+    expect(listed?.dropoff).toEqual({ lat: 44.98, lng: -93.26 });
+
+    expect(await statusOf(orderId)).toBe('awaiting_driver');
+  });
+
   it('return from id_scan_failed frees the driver and restocks once (H-12)', async () => {
     const orderId = await seedOrder({ status: 'id_scan_failed', quantity: 2 });
     await assignDriver(orderId, 'en_route_dropoff');

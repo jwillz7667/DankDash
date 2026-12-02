@@ -141,9 +141,19 @@ class FakeDispatchOffersRepo implements Pick<
 
 class FakeDriversRepo implements Pick<
   DriversRepository,
-  'findByIdForUpdate' | 'setStatus' | 'setCurrentOrder'
+  'findByIdForUpdate' | 'setStatus' | 'setCurrentOrder' | 'claimProximity'
 > {
   public row: Driver | null = null;
+  /** In range with a fresh fix by default; `null` models a missing order. */
+  public proximity: { withinRadius: boolean; locationUpdatedAt: Date | null } | null = {
+    withinRadius: true,
+    locationUpdatedAt: new Date('2026-05-19T14:29:30.000Z'),
+  };
+
+  claimProximity(): Promise<{ withinRadius: boolean; locationUpdatedAt: Date | null } | null> {
+    return Promise.resolve(this.proximity);
+  }
+
   public lockedIds: string[] = [];
   public setStatusCalls: { id: string; status: DriverStatus }[] = [];
   public setCurrentOrderCalls: { id: string; orderId: string | null }[] = [];
@@ -362,5 +372,53 @@ describe('DriverDeliveriesService.claim', () => {
     });
 
     await expect(service.claim(makeContext(), ORDER_ID, NOW)).rejects.toBeInstanceOf(OrderError);
+  });
+});
+
+describe('DriverDeliveriesService.claim re-checks (audit L-1, L-2)', () => {
+  it('refuses a pickup outside the dispatch radius with DRIVER_OUT_OF_RANGE', async () => {
+    const { service, driversRepo, transitions } = makeService();
+    driversRepo.proximity = { withinRadius: false, locationUpdatedAt: NOW };
+
+    await expect(service.claim(makeContext(), ORDER_ID, NOW)).rejects.toMatchObject({
+      code: 'DRIVER_OUT_OF_RANGE',
+      statusCode: 422,
+    });
+    expect(transitions.transitionWithinTx).not.toHaveBeenCalled();
+    expect(driversRepo.setCurrentOrderCalls).toEqual([]);
+  });
+
+  it('refuses a stale or missing location with DRIVER_LOCATION_STALE', async () => {
+    const { service, driversRepo, transitions } = makeService();
+    driversRepo.proximity = {
+      withinRadius: true,
+      locationUpdatedAt: new Date(NOW.getTime() - 6 * 60 * 1000),
+    };
+    await expect(service.claim(makeContext(), ORDER_ID, NOW)).rejects.toMatchObject({
+      code: 'DRIVER_LOCATION_STALE',
+    });
+
+    driversRepo.proximity = { withinRadius: true, locationUpdatedAt: null };
+    await expect(service.claim(makeContext(), ORDER_ID, NOW)).rejects.toMatchObject({
+      code: 'DRIVER_LOCATION_STALE',
+    });
+    expect(transitions.transitionWithinTx).not.toHaveBeenCalled();
+  });
+
+  it('refuses a driver whose insurance lapsed mid-shift', async () => {
+    const { service, driversRepo, transitions } = makeService();
+    driversRepo.row = { ...driversRepo.row!, insuranceExpiresAt: '2026-05-18' };
+
+    await expect(service.claim(makeContext(), ORDER_ID, NOW)).rejects.toMatchObject({
+      code: 'DRIVER_INSURANCE_EXPIRED',
+    });
+    expect(transitions.transitionWithinTx).not.toHaveBeenCalled();
+  });
+
+  it('blurs the drop-off on the board to two decimals', () => {
+    const projected = projectAvailableDelivery(
+      makeRow({ dropoffLat: 44.97812, dropoffLng: -93.26549 }),
+    );
+    expect(projected.dropoff).toEqual({ lat: 44.98, lng: -93.27 });
   });
 });
