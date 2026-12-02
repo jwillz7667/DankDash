@@ -2,89 +2,66 @@
  * Checkout service — owns `POST /v1/carts/:id/checkout`, the single most
  * important transaction in the system.
  *
- * Everything below lives inside one `db.transaction(...)`. If any step
- * throws, every prior write rolls back atomically — there is no partial
- * state to clean up. The transaction's serializable surface (cart row
- * lock + listings row locks) is the primary defense against the
- * "two carts on the same listing both succeed and inventory goes
- * negative" race; the conditional inventory decrement is a defense-in-
- * depth check that surfaces the residual race as `RepositoryError`
- * (since the FOR UPDATE locks should already have prevented it).
+ * The flow is split in two so no database lock is ever held across the
+ * Aeropay HTTP call (audit M-4):
  *
- * Step-by-step (numbered for traceability against the Phase 5.3 spec):
+ *   PHASE 1, one `db.transaction(...)`: everything that decides whether the
+ *   order may exist, and the order itself. If any step throws, every write
+ *   rolls back; there is no partial state.
  *
- *   1.  Lock the cart row FOR UPDATE under the caller's userId. A cross-
- *       user id matches zero rows → 404. A missing id matches zero rows
- *       → 404. Same shape across both so a probe cannot distinguish
- *       ownership-fail from existence-fail.
- *   2.  Reject expired carts (410 Gone) before doing any further work.
- *       The cleanup worker (Phase 14) hard-deletes carts past
- *       `expires_at`, but a cart that expired between the user's last
- *       cart action and the checkout request reaches us alive but stale.
- *   3.  Reload every entity needed for compliance + pricing inside the
- *       transaction so the snapshot we persist matches what we evaluated.
- *   4.  Cross-user / soft-deleted address → 404 (same shape as the cart
- *       cross-user path).
- *   5.  Empty cart → 422 (an empty checkout is not a valid request; the
- *       client should not have called us).
- *   6.  Hydrate the cart lines (items + listings FOR UPDATE + products)
- *       in three round trips, not N+1. The listings FOR UPDATE pairs
- *       with the cart lock to make inventory consistent across racing
- *       checkouts.
- *   7.  Inventory check per line → InventoryError(409) on any shortfall.
- *       Includes the offending listing ids in `details` so the iOS
- *       client can guide the user to remove or reduce.
- *   8.  Run the compliance evaluator (server is authoritative). On a
- *       failure, throw ComplianceError(422) with the full evaluation
- *       in `details` — the same shape the validate-preview endpoint
- *       returns.
- *   9.  Compute pricing via the pure `computeOrderTotals` engine. The
- *       per-line tax breakdown is captured so `order_items` rows
- *       reconcile to the `orders` header (the `orders_total_matches`
- *       DB CHECK constraint will reject any drift).
- *   10. Generate the human-friendly short code with collision retry.
- *   11. Insert the order row carrying the full compliance snapshot and
- *       a serialized address snapshot. The snapshots are JSONB so a
- *       future address edit or rule-engine version bump does not
- *       retroactively change what this order "looks like" to auditors.
- *   12. Insert the `order_items` rows in bulk, including per-line
- *       compliance totals (THC / CBD / weight) computed via decimal.js
- *       so the books reconcile exactly.
- *   13. Append an immutable `order_events` row of type `order_placed`
- *       (the audit trail can never disagree with current state — the
- *       event log is append-only at the DB level via trigger).
- *   14. Decrement listing inventory per line. The repo's conditional
- *       decrement is race-free; a null return here means the FOR UPDATE
- *       lock failed to serialize (a bug), so we raise RepositoryError.
- *   15. Delete the cart (`cart_items` cascades).
- *   16. Resolve the user's funding source and run the real Aeropay
- *       charge. The payment_method must be `active` and carry an
- *       `aeropay_payment_method_ref` (the upstream bank-account id). A
- *       UUIDv7 for the payment_transactions row is pre-generated so we
- *       can pass it as the Aeropay idempotency key — a network retry of
- *       the same checkout reuses the same key and Aeropay coalesces to
- *       the same payment, avoiding double-charging. The row is then
- *       persisted with `provider_ref = aeropayPayment.id` and the
- *       lifecycle timestamps Aeropay returned (authorizedAt on a
- *       sync-authorized payment, settledAt on the rare sync-settle).
- *       The `payment_transactions_provider_ref_uq` UNIQUE constraint
- *       guards against duplicate persistence of the same Aeropay id.
- *   17. Record balanced double-entry ledger entries for the order
- *       placement: customer account DEBIT and `aeropay_clearing` account
- *       CREDIT, both for the order total. The repo's
- *       `recordTransaction` validates debits=credits before insert; an
- *       imbalance is a programmer error and rolls back the whole txn.
+ *     1.  Lock the cart row FOR UPDATE under the caller's userId. Cross-user
+ *         and missing ids are the same 404.
+ *     2.  Reject an expired cart (410 Gone).
+ *     3.  Resolve the optional "schedule for later" slot.
+ *     4.  Address: owned, not deleted, validated by the server-side geocoder
+ *         and in Minnesota (audit H-2), else 404 / 422.
+ *     5.  Dispensary: `active`, not deleted, accepting orders (audit H-3),
+ *         else 409.
+ *     6.  Empty cart → 422.
+ *     7.  Hydrate lines (items + listings FOR UPDATE + products) and re-check
+ *         every line is sellable: active listing of this dispensary, active
+ *         and undeleted product (409), Metrc package tag on cannabis (422).
+ *     8.  Inventory per line → 409 with every shortage listed.
+ *     9.  Geofence: PostGIS `ST_Contains(delivery_polygon, point)` inside the
+ *         transaction, fed into the compliance engine (audit L-17).
+ *     10. Compliance evaluation (server-authoritative) → 422 on failure.
+ *     11. Promo (re-locked, re-counted) and pricing.
+ *     12. Resolve the funding source (402 when there is none), before any
+ *         write, so an unpayable checkout creates nothing.
+ *     13. Insert the order with a globally unique short code (savepoint
+ *         retry on a 23505 race, audit L-13), bind the client's
+ *         Idempotency-Key, insert order_items (with the listing's Metrc tag),
+ *         the `order_placed` event and the promo redemption, decrement
+ *         inventory, delete the cart.
+ *     14. Persist the `payment_transactions` row. Aeropay: `initiated` with a
+ *         pending provider ref. Bypass (test mode): `authorized` plus the
+ *         placement ledger pair, and the checkout is complete.
  *
- * Aeropay sync-failure semantics: a `failed` or `canceled` AeropayPayment
- * returned by `createPayment` is surfaced as a `PaymentError` so the
- * entire checkout transaction rolls back — no order, no inventory
- * decrement, no cart deletion. The customer sees a clean retryable
- * error rather than a half-committed state. The webhook handlers in
- * `PaymentMethodsService` handle the much-more-common async failure
- * path where the payment was initially accepted but later failed at
- * the bank (NSF, account closed, etc.).
+ *   PHASE 2, after commit: charge Aeropay with an idempotency key derived
+ *   from the order id, so every attempt for this order (a client retry with
+ *   the same Idempotency-Key, a resume after a crash) coalesces upstream to
+ *   one payment.
+ *
+ *     - Accepted: a second short transaction records the provider ref and
+ *       status (first-wins conditional UPDATE) and writes the placement
+ *       ledger pair. A synchronously settled payment is then handed to the
+ *       same settlement handler the webhook uses, so the settlement ledger is
+ *       written (audit M-5). Only now is `ORDER_PLACED` emitted.
+ *     - Declined: the payment row becomes `failed`, the promo redemption is
+ *       released, and the order moves to `payment_failed` through
+ *       OrderTransitionService (the only status chokepoint), all in one
+ *       transaction; then 402 PAYMENT_DECLINED with the order id.
+ *     - Outcome unknown (transport error): the charge is retried once with
+ *       the same key. If it is still unknown the payment is failed the same
+ *       way (fail closed, the order is never fulfilled unpaid) and a 502 is
+ *       returned; the order id is logged for reconciliation.
+ *
+ * Idempotency: with an `Idempotency-Key` header, a retry returns the order
+ * the first attempt created (or its 402), resuming the charge if the first
+ * attempt died before recording it. Concurrent duplicates serialize on the
+ * cart lock and the key's primary key.
  */
-import { type AeropayPayment, type AeropayPaymentStatus } from '@dankdash/aeropay';
+import { type AeropayPayment } from '@dankdash/aeropay';
 import {
   evaluateCart,
   MN_DEFAULT_TIMEZONE,
@@ -94,6 +71,8 @@ import {
   type EvaluationContext,
 } from '@dankdash/compliance';
 import {
+  CHECKOUT_IDEMPOTENCY_KEY_CONSTRAINT,
+  isUniqueViolation,
   newId,
   type CartItem,
   type CartItemsRepository,
@@ -122,6 +101,7 @@ import {
   type UserAddressesRepository,
   type UsersRepository,
 } from '@dankdash/db';
+import { OrderError } from '@dankdash/orders';
 import { computeOrderTotals, type PricingLine } from '@dankdash/pricing';
 import { evaluatePromo, type PromoScope } from '@dankdash/promotions';
 import {
@@ -133,11 +113,24 @@ import {
   PaymentError,
   RepositoryError,
   ValidationError,
+  type ErrorDetails,
 } from '@dankdash/types';
-import { generateShortCode, withCollisionRetry } from '@dankdash/utils';
-import { Inject, Injectable } from '@nestjs/common';
+import { generateShortCode } from '@dankdash/utils';
+import { Inject, Injectable, Logger } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { Decimal } from 'decimal.js';
+import { ValidateCartResponseSchema } from '../cart/dto/index.js';
+import {
+  CartExpiredError,
+  assertDispensaryAcceptingOrders,
+  assertLinesSellable,
+} from '../cart/ordering-availability.js';
+import {
+  AddressValidationError,
+  SERVED_COUNTRY,
+  SERVED_REGION,
+  normalizeRegion,
+} from '../geocoding/address-verification.js';
 import { ORDER_PLACED_EVENT, OrderPlacedEvent } from '../orders/order-placed.events.js';
 import { AEROPAY_CLIENT, type AeropayClientLike } from '../payments/tokens.js';
 import { promoErrorForReason, promoRowToDefinition } from '../promotions/promo.mapper.js';
@@ -150,7 +143,10 @@ import type {
   OrderResponse,
   PaymentIntentResponse,
 } from './dto/index.js';
+import type { OrderTransitionService } from '../orders/order-transition.service.js';
 import type { Polygon } from 'geojson';
+
+export { CartExpiredError } from '../cart/ordering-availability.js';
 
 export interface CheckoutScopedRepos {
   readonly carts: CartsRepository;
@@ -170,6 +166,23 @@ export interface CheckoutScopedRepos {
   readonly promoRedemptions: PromoRedemptionsRepository;
 }
 
+export type CheckoutScopedReposFactory = (db: Database) => CheckoutScopedRepos;
+
+/**
+ * The settlement entry point the Aeropay webhook uses
+ * (`PaymentMethodsService.settleAeropayPayment`). Checkout calls it when
+ * `createPayment` reports `settled` synchronously, so that rare path gets the
+ * same settlement ledger as the webhook path (audit M-5).
+ */
+export interface PaymentSettlementPort {
+  settleAeropayPayment(aeropayPaymentId: string, occurredAt: Date): Promise<void>;
+}
+
+export type CheckoutOrderTransitions = Pick<
+  OrderTransitionService,
+  'transitionWithinTx' | 'emitDeferred'
+>;
+
 /**
  * Authoritative promo outcome resolved inside the checkout transaction. `null`
  * when no promo is attached to the cart.
@@ -180,97 +193,184 @@ interface ResolvedPromo {
   readonly fundedBy: PromoScope;
 }
 
-export type CheckoutScopedReposFactory = (db: Database) => CheckoutScopedRepos;
+type LinkedPaymentMethod = PaymentMethod & { readonly aeropayPaymentMethodRef: string };
+
+/** What phase 1 hands to phase 2. */
+interface PlacedOrder {
+  readonly order: Order;
+  readonly orderItems: readonly OrderItem[];
+  readonly payment: PaymentTransaction;
+  readonly complianceCheck: CheckoutResponse['complianceCheck'];
+  /** `null` for the bypass path, whose checkout completes in phase 1. */
+  readonly paymentMethod: LinkedPaymentMethod | null;
+}
 
 /**
- * Short-code collisions are checked against the live 30-day window. A
- * code that recycled from a 31-day-old delivered order is fine — the
- * customer-facing "your order #3F9A2K" stays unambiguous for the order's
- * lifetime, and the next order with that code shows up well after the
- * receipt is filed.
+ * `payment_transactions.provider_ref` is NOT NULL and UNIQUE per provider.
+ * Until Aeropay has answered, the row carries this placeholder (unique
+ * because it embeds the row id); it is replaced with the Aeropay payment id
+ * when the charge is recorded.
  */
-const SHORT_CODE_COLLISION_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
+export const PENDING_PROVIDER_REF_PREFIX = 'pending:';
+
+/**
+ * Aeropay idempotency key for an order's charge. Derived from the order id so
+ * every attempt to charge this order coalesces upstream to one payment.
+ */
+export function checkoutChargeIdempotencyKey(orderId: string): string {
+  return `checkout:${orderId}`;
+}
+
+/** Client `Idempotency-Key` header: 1-255 printable ASCII characters. */
+const IDEMPOTENCY_KEY_PATTERN = /^[\x21-\x7e]{1,255}$/u;
+
+/**
+ * 422 for a malformed `Idempotency-Key`, or a key reused for a different
+ * checkout (different address or tip than the order it already produced).
+ */
+export class CheckoutIdempotencyError extends DomainError {
+  public readonly code: 'IDEMPOTENCY_KEY_INVALID' | 'IDEMPOTENCY_KEY_REUSED';
+  public readonly statusCode = 422;
+
+  constructor(
+    code: 'IDEMPOTENCY_KEY_INVALID' | 'IDEMPOTENCY_KEY_REUSED',
+    message: string,
+    details: ErrorDetails = {},
+  ) {
+    super(message, details);
+    this.code = code;
+  }
+}
+
+type ChargeOutcome =
+  | { readonly kind: 'accepted'; readonly payment: AeropayPayment }
+  | { readonly kind: 'declined'; readonly payment: AeropayPayment };
 
 @Injectable()
 export class CheckoutService {
+  private readonly logger = new Logger(CheckoutService.name);
+
   constructor(
     private readonly db: Database,
     private readonly reposFor: CheckoutScopedReposFactory,
     @Inject(AEROPAY_CLIENT) private readonly aeropay: AeropayClientLike,
     /**
      * Test-only payment bypass (env `PAYMENTS_BYPASS_ENABLED`, default
-     * `false`). When on, step 16 skips the real Aeropay charge and the
-     * linked-bank-account requirement. Never relaxes compliance.
+     * `false`). When on, the real Aeropay charge and the linked-bank-account
+     * requirement are skipped. Never relaxes compliance.
      */
     private readonly paymentsBypassEnabled: boolean,
     private readonly eventEmitter: EventEmitter2,
+    private readonly orderTransitions: CheckoutOrderTransitions,
+    private readonly settlement: PaymentSettlementPort,
   ) {}
 
   /**
    * Advertises checkout-time capabilities to the client. Currently a single
    * bit: whether the test-only payment bypass is active. The value is the
-   * *same* injected flag `checkout()` enforces at step 16, so a client can
-   * never be told it may place a bypassed order while the server would
-   * still demand payment (or vice-versa). Synchronous — no I/O, no tx.
+   * *same* injected flag `checkout()` enforces, so a client can never be told
+   * it may place a bypassed order while the server would still demand
+   * payment (or vice-versa). Synchronous — no I/O, no tx.
    */
   getCapabilities(): CheckoutCapabilitiesResponse {
     return { paymentBypassEnabled: this.paymentsBypassEnabled };
   }
 
-  async checkout(userId: string, cartId: string, body: CheckoutRequest): Promise<CheckoutResponse> {
-    // Captured inside the tx, emitted only after it commits — so the
-    // realtime new-order push can never advertise an order that rolled back.
-    let placedEvent: OrderPlacedEvent | undefined;
-    const response = await this.db.transaction(async (tx) => {
+  async checkout(
+    userId: string,
+    cartId: string,
+    body: CheckoutRequest,
+    idempotencyKey?: string,
+  ): Promise<CheckoutResponse> {
+    const key = parseIdempotencyKey(idempotencyKey);
+    if (key !== null) {
+      const existing = await this.reposFor(this.db).orders.findByCheckoutIdempotencyKey(
+        userId,
+        key,
+      );
+      if (existing !== null) return this.resumeExisting(existing, body);
+    }
+
+    let placed: PlacedOrder;
+    try {
+      placed = await this.placeOrder(userId, cartId, body, key);
+    } catch (err) {
+      // A concurrent request with the same key won: either it claimed the
+      // key first (primary-key violation) or it already consumed the cart
+      // (the cart lock released onto a deleted row). Resolve to its order.
+      if (
+        key !== null &&
+        (isUniqueViolation(err, CHECKOUT_IDEMPOTENCY_KEY_CONSTRAINT) || isCartNotFound(err))
+      ) {
+        const winner = await this.reposFor(this.db).orders.findByCheckoutIdempotencyKey(
+          userId,
+          key,
+        );
+        if (winner !== null) return this.resumeExisting(winner, body);
+      }
+      throw err;
+    }
+
+    if (placed.paymentMethod === null) {
+      this.emitPlaced(placed.order);
+      return projectCheckout(
+        placed.order,
+        placed.orderItems,
+        placed.payment,
+        placed.complianceCheck,
+      );
+    }
+    return this.collectAeropayPayment(placed, placed.paymentMethod);
+  }
+
+  /** Phase 1. See the file header for the numbered steps. */
+  private async placeOrder(
+    userId: string,
+    cartId: string,
+    body: CheckoutRequest,
+    idempotencyKey: string | null,
+  ): Promise<PlacedOrder> {
+    return this.db.transaction(async (tx) => {
       const scoped = this.reposFor(tx);
 
-      // Step 1: lock the cart row FOR UPDATE under the caller's userId.
+      // Step 1.
       const cart = await scoped.carts.findByIdForUserForUpdate(cartId, userId);
       if (cart === null) {
         throw new NotFoundError('Cart', cartId);
       }
 
-      // Step 2: reject expired carts (410 Gone). `ConflictError` with
-      // statusCode override would be wrong — Gone has its own semantics.
-      // We use the dedicated `CartExpiredError` shape (a ConflictError
-      // subclass) so the global filter maps it to 410 via its own code.
-      // For Phase 5 we surface this as a `ConflictError('CART_EXPIRED', ...)`
-      // and override the statusCode at the throw site; the global filter
-      // honours `DomainError.statusCode` directly.
+      // Step 2.
       const now = new Date();
       if (cart.expiresAt.getTime() <= now.getTime()) {
         throw new CartExpiredError(cartId, cart.expiresAt);
       }
 
-      // Resolve the optional "schedule for later" target up front (fail fast
-      // on an out-of-bounds slot before doing pricing/compliance work). `null`
-      // = ASAP. When set, the compliance evaluation below runs against this
-      // instant so the sale window is enforced at the scheduled time.
+      // Step 3. `null` = ASAP. Fail fast on an out-of-bounds slot.
       const scheduledFor = resolveScheduledFor(body.scheduledFor, now);
 
-      // Step 3 + 4: reload entities. Address scope-check is the same 404
-      // shape as cross-user / missing / soft-deleted.
+      // Step 4. Ownership failures share the 404 shape; an address the
+      // server never geocoded (or one outside MN) cannot be delivered to.
       const address = await scoped.userAddresses.findById(body.deliveryAddressId);
       if (address?.userId !== userId || address.deletedAt !== null) {
         throw new NotFoundError('UserAddress', body.deliveryAddressId);
       }
+      assertDeliverableAddress(address);
 
+      // Step 5.
       const [user, dispensary] = await Promise.all([
         scoped.users.findById(userId),
         scoped.dispensaries.findById(cart.dispensaryId),
       ]);
       if (user === null) {
-        // The session principal vanished between auth and checkout. JWT
-        // outlived the row — a 500-class invariant violation, not a user
-        // error.
+        // JWT outlived the user row: a 500-class invariant violation.
         throw new RepositoryError(`user ${userId} not found during checkout`);
       }
       if (dispensary === null) {
         throw new RepositoryError(`dispensary ${cart.dispensaryId} not found during checkout`);
       }
+      assertDispensaryAcceptingOrders(dispensary);
 
-      // Step 5: empty cart guard. Pricing throws on zero lines and the
-      // 500 from that would be misleading — surface the actual issue.
+      // Step 6.
       const items = await scoped.items.listForCart(cart.id);
       if (items.length === 0) {
         throw new ValidationError('Cart is empty; cannot checkout an empty cart', {
@@ -278,12 +378,12 @@ export class CheckoutService {
         });
       }
 
-      // Step 6: hydrate cart lines (items + listings FOR UPDATE + products).
+      // Step 7. Rows re-read inside the tx (listings under FOR UPDATE), so a
+      // listing delisted or a product recalled after cart-add is caught here.
       const hydrated = await this.hydrateLines(scoped, items);
+      assertLinesSellable(cart.dispensaryId, hydrated);
 
-      // Step 7: inventory check. Surface every short line at once so the
-      // client can render a useful "these items are out of stock" view
-      // rather than playing whack-a-mole.
+      // Step 8.
       const shortages = hydrated.filter(
         (line) => line.listing.quantityAvailable < line.item.quantity,
       );
@@ -297,10 +397,14 @@ export class CheckoutService {
         });
       }
 
-      // Step 8: compliance — server-authoritative. For a scheduled order the
-      // sale-time rules (hours, license) evaluate at `scheduledFor`, so a slot
-      // booked outside legal sale hours fails here exactly like an ASAP order
-      // placed while closed.
+      // Step 9. The authoritative geofence answer comes from PostGIS.
+      const insidePolygon = await scoped.dispensaries.deliveryPolygonContains(
+        dispensary.id,
+        address.location,
+      );
+
+      // Step 10. For a scheduled order the sale-time rules evaluate at
+      // `scheduledFor`.
       const evaluation = evaluateCart(
         this.buildEvaluationContext({
           user,
@@ -308,31 +412,24 @@ export class CheckoutService {
           address,
           lines: hydrated.map((h) => h.cartLine),
           scheduledFor,
+          insidePolygon,
         }),
       );
+      const complianceCheck = serializeEvaluation(evaluation);
       if (!evaluation.passed) {
         throw new ComplianceError(
           'COMPLIANCE_EVALUATION_FAILED',
           'Cart fails one or more compliance checks',
-          { evaluation: serializeEvaluation(evaluation) },
+          { evaluation: complianceCheck },
         );
       }
 
-      // Step 8b: promo — server-authoritative, mirroring compliance. If the
-      // cart carries a promo, re-lock it, re-count redemptions under the lock,
-      // and re-evaluate against the live subtotal. A promo that lapsed between
-      // apply and checkout (expired, exhausted, cart fell below its minimum)
-      // throws a typed PromoError and rolls the whole checkout back. The
-      // computed discount and funding source are snapshotted onto the order.
+      // Step 11.
       const subtotalCents = hydrated.reduce(
         (sum, line) => sum + line.item.unitPriceCents * line.item.quantity,
         0,
       );
       const resolvedPromo = await this.resolvePromo(scoped, cart, userId, subtotalCents, now);
-
-      // Step 9: pricing. Per-line breakdown survives so order_items rows
-      // are exact, then summed into the header. The promo discount (if any)
-      // comes off the post-tax total via the pricing engine.
       const pricing = computeOrderTotals(
         hydrated.map(
           (line): PricingLine => ({
@@ -348,61 +445,47 @@ export class CheckoutService {
         },
       );
 
-      // Step 10: short code with collision retry. The predicate is
-      // bound to the same tx so the existence check sees uncommitted
-      // codes from any sibling transaction that committed before us.
-      const since = new Date(now.getTime() - SHORT_CODE_COLLISION_WINDOW_MS);
-      const shortCode = await withCollisionRetry(generateShortCode, (candidate: string) =>
-        scoped.orders.shortCodeExistsSince(candidate, since),
+      // Step 12.
+      const paymentMethod = this.paymentsBypassEnabled
+        ? null
+        : await this.resolveActiveAeropayMethod(scoped, userId, body);
+
+      // Step 13.
+      const order = await scoped.orders.createWithUniqueShortCode(
+        {
+          userId,
+          dispensaryId: cart.dispensaryId,
+          deliveryAddressId: address.id,
+          status: 'placed',
+          statusChangedAt: now,
+          subtotalCents: pricing.totals.subtotalCents,
+          cannabisTaxCents: pricing.totals.cannabisTaxCents,
+          salesTaxCents: pricing.totals.salesTaxCents,
+          deliveryFeeCents: pricing.totals.deliveryFeeCents,
+          driverTipCents: pricing.totals.driverTipCents,
+          discountCents: pricing.totals.discountCents,
+          promoCodeId: resolvedPromo?.promoId ?? null,
+          discountFundedBy: resolvedPromo?.fundedBy ?? null,
+          totalCents: pricing.totals.totalCents,
+          complianceCheckPayload: complianceCheck,
+          deliveryAddressSnapshot: serializeAddress(address, body.deliveryInstructions),
+          scheduledFor,
+          placedAt: now,
+          createdAt: now,
+          updatedAt: now,
+        },
+        generateShortCode,
       );
+      if (idempotencyKey !== null) {
+        await scoped.orders.recordCheckoutIdempotencyKey(userId, idempotencyKey, order.id);
+      }
 
-      // Step 11: insert the order. The compliance snapshot and address
-      // snapshot are JSONB; the engine output and address row are both
-      // plain-JSON-friendly after serialization.
-      const order = await scoped.orders.create({
-        shortCode,
-        userId,
-        dispensaryId: cart.dispensaryId,
-        deliveryAddressId: address.id,
-        status: 'placed',
-        statusChangedAt: now,
-        subtotalCents: pricing.totals.subtotalCents,
-        cannabisTaxCents: pricing.totals.cannabisTaxCents,
-        salesTaxCents: pricing.totals.salesTaxCents,
-        deliveryFeeCents: pricing.totals.deliveryFeeCents,
-        driverTipCents: pricing.totals.driverTipCents,
-        discountCents: pricing.totals.discountCents,
-        promoCodeId: resolvedPromo?.promoId ?? null,
-        discountFundedBy: resolvedPromo?.fundedBy ?? null,
-        totalCents: pricing.totals.totalCents,
-        complianceCheckPayload: serializeEvaluation(evaluation),
-        deliveryAddressSnapshot: serializeAddress(address, body.deliveryInstructions),
-        scheduledFor,
-        placedAt: now,
-        createdAt: now,
-        updatedAt: now,
-      });
-
-      placedEvent = new OrderPlacedEvent({
-        orderId: order.id,
-        customerId: order.userId,
-        dispensaryId: order.dispensaryId,
-        shortCode: order.shortCode,
-        totalCents: order.totalCents,
-        status: order.status,
-        placedAt: order.placedAt,
-      });
-
-      // Step 12: bulk-insert order_items. The per-line numeric totals
-      // are decimal.js strings so the NUMERIC(12,3) columns ingest them
-      // losslessly.
       const orderItems = await scoped.orderItems.createMany(
         hydrated.map((line, idx) => {
           const lineResult = pricing.lines[idx];
           if (lineResult === undefined) {
-            // The pricing engine returns one result per input line in
-            // order. A length mismatch is a programmer error in
-            // `computeOrderTotals`, not a user error.
+            // One pricing result per input line, in order. A mismatch is a
+            // programmer error in `computeOrderTotals`.
             throw new RepositoryError(
               `pricing.lines[${String(idx)}] missing for order item; check computeOrderTotals`,
             );
@@ -424,12 +507,13 @@ export class CheckoutService {
             weightGramsTotal: weightTotal.toString(),
             cannabisTaxCents: lineResult.cannabisTaxCents,
             salesTaxCents: lineResult.salesTaxCents,
+            // Snapshot the package tag sold from, for the Metrc receipt.
+            metrcPackageTag: line.listing.metrcPackageTag,
             createdAt: now,
           };
         }),
       );
 
-      // Step 13: append the `order_placed` event.
       await scoped.orderEvents.record({
         orderId: order.id,
         eventType: 'order_placed',
@@ -443,12 +527,8 @@ export class CheckoutService {
         occurredAt: now,
       });
 
-      // Step 13b: record the promo redemption (one row per order — the
-      // `promo_redemptions_order_uq` UNIQUE makes a double-redeem impossible).
-      // Written inside the same tx that locked the promo row, so the global +
-      // per-user caps this order counted against cannot be beaten by a racing
-      // checkout. `amountAppliedCents` is the discount the customer actually
-      // received (may be 0 for a degenerate free_delivery with no fee).
+      // One row per order (`promo_redemptions_order_uq`), written under the
+      // promo row lock taken in resolvePromo, so the caps hold under races.
       if (resolvedPromo !== null) {
         await scoped.promoRedemptions.create({
           promoId: resolvedPromo.promoId,
@@ -459,9 +539,8 @@ export class CheckoutService {
         });
       }
 
-      // Step 14: decrement inventory per line. The repo's conditional
-      // decrement is race-free; a null return here means the FOR UPDATE
-      // lock did not serialize (a Postgres / driver bug), so we raise.
+      // Conditional decrement; a null means the FOR UPDATE lock failed to
+      // serialize (a Postgres / driver bug), so raise.
       for (const line of hydrated) {
         const decremented = await scoped.listings.decrementInventory(
           line.listing.id,
@@ -475,77 +554,381 @@ export class CheckoutService {
         }
       }
 
-      // Step 15: delete the cart (cart_items cascades).
       await scoped.carts.deleteById(cart.id);
 
-      // Step 16: payment. The normal path resolves the user's funding
-      // source and runs the real Aeropay charge (the method must be
-      // `active` and carry a linked bank account). The test-only bypass
-      // path (env `PAYMENTS_BYPASS_ENABLED`, default OFF) skips both the
-      // charge and the linked-method requirement and records a synthetic
-      // `bypass` payment so an order still reaches the vendor queue for
-      // cross-app flow testing. The payment_transactions id is generated
-      // up front so the Aeropay path can pass it as the idempotency key —
-      // retries coalesce to the same charge.
+      // Step 14.
       const paymentTransactionId = newId();
-      const paymentIntent = this.paymentsBypassEnabled
-        ? await this.recordBypassPayment(scoped, {
-            paymentTransactionId,
-            orderId: order.id,
-            amountCents: pricing.totals.totalCents,
-            now,
-          })
-        : await this.recordAeropayPayment(scoped, {
-            paymentTransactionId,
-            userId,
-            body,
-            orderId: order.id,
-            amountCents: pricing.totals.totalCents,
-            now,
-          });
-
-      // Step 17: balanced ledger entries. Customer DR + aeropay_clearing
-      // CR for the total — both sides equal to `totalCents`, so the
-      // recordTransaction balance check passes.
-      await scoped.ledgerEntries.recordTransaction([
-        {
+      if (paymentMethod === null) {
+        const payment = await this.recordBypassPayment(scoped, {
+          paymentTransactionId,
           orderId: order.id,
-          accountType: 'customer',
-          accountRef: userId,
-          debitCents: pricing.totals.totalCents,
-          creditCents: 0,
-          description: `Order ${order.shortCode} placed`,
-          occurredAt: now,
-          createdAt: now,
-        },
-        {
-          orderId: order.id,
-          accountType: 'aeropay_clearing',
-          accountRef: null,
-          debitCents: 0,
-          creditCents: pricing.totals.totalCents,
-          description: `Order ${order.shortCode} clearing`,
-          occurredAt: now,
-          createdAt: now,
-        },
-      ]);
-
-      return {
-        order: projectOrder(order, orderItems),
-        paymentIntent: projectPaymentIntent(paymentIntent),
-        complianceCheck: serializeEvaluation(evaluation),
-      };
+          amountCents: pricing.totals.totalCents,
+          now,
+        });
+        await this.recordPlacementLedger(scoped, order, now);
+        return { order, orderItems, payment, complianceCheck, paymentMethod: null };
+      }
+      const payment = await scoped.paymentTransactions.create({
+        id: paymentTransactionId,
+        orderId: order.id,
+        paymentMethodId: paymentMethod.id,
+        provider: 'aeropay',
+        providerRef: `${PENDING_PROVIDER_REF_PREFIX}${paymentTransactionId}`,
+        amountCents: pricing.totals.totalCents,
+        status: 'initiated',
+        initiatedAt: now,
+        authorizedAt: null,
+        settledAt: null,
+        rawResponse: { chargeIdempotencyKey: checkoutChargeIdempotencyKey(order.id) },
+        createdAt: now,
+        updatedAt: now,
+      });
+      return { order, orderItems, payment, complianceCheck, paymentMethod };
     });
+  }
 
-    // Post-commit realtime fanout: the order row + audit history are now
-    // durable. `OrderCreatedListener` republishes this onto the realtime
-    // stream so the vendor portal's live queue inserts the card and
-    // chimes. A lost emit is a UX degradation (portal polling backstops
-    // within ~15s), never a correctness loss — mirrors OrderRealtimeListener.
-    if (placedEvent !== undefined) {
-      this.eventEmitter.emit(ORDER_PLACED_EVENT, placedEvent);
+  /**
+   * Phase 2 for the Aeropay path: charge (no transaction open), then record
+   * the outcome in a short transaction. See the file header.
+   */
+  private async collectAeropayPayment(
+    placed: PlacedOrder,
+    paymentMethod: LinkedPaymentMethod,
+  ): Promise<CheckoutResponse> {
+    const { order } = placed;
+    let outcome: ChargeOutcome;
+    try {
+      outcome = await this.chargeWithOneRetry(order, paymentMethod);
+    } catch (err) {
+      // Still unknown after a retry under the same key. Fail closed: the
+      // order must never be fulfilled unpaid. If Aeropay did create the
+      // charge, it is findable by `orderRef` = order id.
+      this.logger.error(
+        `checkout charge outcome unknown for order ${order.id} (payment_tx ${placed.payment.id}); ` +
+          'marking payment_failed; reconcile against Aeropay by orderRef',
+      );
+      await this.failPayment(placed, {
+        providerRef: null,
+        failureCode: 'CHARGE_OUTCOME_UNKNOWN',
+        failureReason: err instanceof Error ? err.message : 'unknown error',
+        rawResponse: { chargeIdempotencyKey: checkoutChargeIdempotencyKey(order.id) },
+      });
+      if (err instanceof DomainError) throw err;
+      throw new ExternalServiceError(
+        'aeropay',
+        'Aeropay createPayment call failed',
+        { orderId: order.id },
+        err,
+      );
     }
-    return response;
+
+    if (outcome.kind === 'declined') {
+      await this.failPayment(placed, {
+        providerRef: outcome.payment.id,
+        failureCode: `aeropay_${outcome.payment.status}`,
+        failureReason: `Aeropay ${outcome.payment.status} the payment`,
+        rawResponse: aeropayRawResponse(outcome.payment),
+      });
+      throw new PaymentError(
+        'PAYMENT_DECLINED',
+        `Aeropay declined the payment (status=${outcome.payment.status})`,
+        {
+          orderId: order.id,
+          paymentMethodId: paymentMethod.id,
+          aeropayPaymentId: outcome.payment.id,
+          aeropayStatus: outcome.payment.status,
+        },
+      );
+    }
+
+    const payment = await this.recordAcceptedCharge(placed, outcome.payment);
+    if (outcome.payment.status === 'settled' && payment.status === 'authorized') {
+      // Sync settlement is rare. Hand it to the webhook's settlement handler
+      // so the settlement ledger is written exactly as for an async settle.
+      // A failure here is recoverable: the row stays `authorized` and
+      // Aeropay's `payment.settled` webhook retries the same handler.
+      try {
+        await this.settlement.settleAeropayPayment(outcome.payment.id, new Date());
+      } catch (err) {
+        this.logger.error(
+          `sync settlement of aeropay payment ${outcome.payment.id} (order ${order.id}) failed; ` +
+            `the payment.settled webhook will retry: ${err instanceof Error ? err.message : 'unknown error'}`,
+        );
+      }
+    }
+    const current =
+      (await this.reposFor(this.db).paymentTransactions.findById(payment.id)) ?? payment;
+    this.emitPlaced(order);
+    return projectCheckout(order, placed.orderItems, current, placed.complianceCheck);
+  }
+
+  /**
+   * One immediate retry under the same idempotency key turns most transient
+   * failures into a definite answer (Aeropay returns the original payment if
+   * the first call did create it).
+   */
+  private async chargeWithOneRetry(
+    order: Order,
+    paymentMethod: LinkedPaymentMethod,
+  ): Promise<ChargeOutcome> {
+    try {
+      return await this.chargeAeropay(order, paymentMethod);
+    } catch (err) {
+      if (err instanceof DomainError && !(err instanceof ExternalServiceError)) throw err;
+      this.logger.warn(
+        `aeropay createPayment failed for order ${order.id}; retrying once with the same key`,
+      );
+      return this.chargeAeropay(order, paymentMethod);
+    }
+  }
+
+  private async chargeAeropay(
+    order: Order,
+    paymentMethod: LinkedPaymentMethod,
+  ): Promise<ChargeOutcome> {
+    let payment: AeropayPayment;
+    try {
+      payment = await this.aeropay.createPayment({
+        bankAccountId: paymentMethod.aeropayPaymentMethodRef,
+        amountCents: order.totalCents,
+        customerRef: order.userId,
+        orderRef: order.id,
+        idempotencyKey: checkoutChargeIdempotencyKey(order.id),
+      });
+    } catch (e) {
+      if (e instanceof DomainError) throw e;
+      throw new ExternalServiceError(
+        'aeropay',
+        'Aeropay createPayment call failed',
+        { paymentMethodId: paymentMethod.id, orderId: order.id },
+        e,
+      );
+    }
+    if (payment.status === 'failed' || payment.status === 'canceled') {
+      return { kind: 'declined', payment };
+    }
+    if (payment.status === 'refunded') {
+      // Refunded on creation is impossible per Aeropay's lifecycle.
+      throw new ExternalServiceError(
+        'aeropay',
+        'Aeropay returned an unexpected `refunded` status on createPayment',
+        { paymentMethodId: paymentMethod.id, aeropayPaymentId: payment.id },
+      );
+    }
+    return { kind: 'accepted', payment };
+  }
+
+  /**
+   * Records an accepted charge: provider ref + status (first-wins), and the
+   * placement ledger pair, in one short transaction. A synchronously settled
+   * payment is recorded as `authorized` here; the settlement handler then
+   * moves it to `settled` together with the settlement ledger.
+   */
+  private async recordAcceptedCharge(
+    placed: PlacedOrder,
+    aeropayPayment: AeropayPayment,
+  ): Promise<PaymentTransaction> {
+    const now = new Date();
+    const status: PaymentStatus =
+      aeropayPayment.status === 'initiated' ? 'initiated' : 'authorized';
+    return this.db.transaction(async (tx) => {
+      const scoped = this.reposFor(tx);
+      const updated = await scoped.paymentTransactions.completeInitiated(placed.payment.id, {
+        status,
+        providerRef: aeropayPayment.id,
+        ...(status === 'authorized' ? { authorizedAt: now } : {}),
+        rawResponse: aeropayRawResponse(aeropayPayment),
+      });
+      if (updated === null) {
+        // A concurrent attempt for the same order already recorded it (and
+        // its ledger). Use what it wrote.
+        const current = await scoped.paymentTransactions.findById(placed.payment.id);
+        if (current === null) {
+          throw new RepositoryError(
+            `payment_transactions ${placed.payment.id} vanished while recording the charge`,
+          );
+        }
+        return current;
+      }
+      await this.recordPlacementLedger(scoped, placed.order, now);
+      return updated;
+    });
+  }
+
+  /**
+   * Declined or unknown charge: mark the payment failed, release the promo
+   * redemption, and move the order to `payment_failed` through the
+   * transition chokepoint, atomically. Inventory restock rides on the
+   * `payment_failed` transition event. First-wins on the payment row: if a
+   * concurrent attempt already resolved it, nothing is changed here.
+   */
+  private async failPayment(
+    placed: PlacedOrder,
+    failure: {
+      readonly providerRef: string | null;
+      readonly failureCode: string;
+      readonly failureReason: string;
+      readonly rawResponse: Record<string, unknown>;
+    },
+  ): Promise<void> {
+    const now = new Date();
+    const deferred = await this.db.transaction(async (tx) => {
+      const scoped = this.reposFor(tx);
+      const updated = await scoped.paymentTransactions.completeInitiated(placed.payment.id, {
+        status: 'failed',
+        ...(failure.providerRef !== null ? { providerRef: failure.providerRef } : {}),
+        failedAt: now,
+        failureCode: failure.failureCode,
+        failureReason: failure.failureReason,
+        rawResponse: failure.rawResponse,
+      });
+      if (updated === null) return null;
+      await scoped.promoRedemptions.deleteForOrder(placed.order.id);
+      try {
+        const { deferredEvent } = await this.orderTransitions.transitionWithinTx(
+          {
+            orderId: placed.order.id,
+            event: 'PAYMENT_FAILED',
+            actor: { role: 'system' },
+            payload: {
+              paymentTransactionId: placed.payment.id,
+              failureCode: failure.failureCode,
+              source: 'checkout',
+            },
+          },
+          tx,
+        );
+        return deferredEvent;
+      } catch (err) {
+        if (
+          err instanceof OrderError &&
+          (err.code === 'ORDER_INVALID_TRANSITION' || err.code === 'ORDER_TERMINAL_STATE')
+        ) {
+          // The order moved on in the moments since phase 1 (e.g. canceled).
+          // The payment is still recorded as failed; the transition's own
+          // savepoint already rolled back.
+          this.logger.warn(
+            `checkout payment failed for order ${placed.order.id} but it could not move to ` +
+              `payment_failed (${err.code}); payment_tx ${placed.payment.id} marked failed`,
+          );
+          return null;
+        }
+        throw err;
+      }
+    });
+    if (deferred !== null) this.orderTransitions.emitDeferred(deferred);
+  }
+
+  /**
+   * Replays (or resumes) the checkout an `Idempotency-Key` already produced.
+   * The key must be reused for the same checkout: a different address or
+   * tip is a client bug and gets 422.
+   */
+  private async resumeExisting(order: Order, body: CheckoutRequest): Promise<CheckoutResponse> {
+    if (
+      order.deliveryAddressId !== body.deliveryAddressId ||
+      order.driverTipCents !== body.driverTipCents
+    ) {
+      throw new CheckoutIdempotencyError(
+        'IDEMPOTENCY_KEY_REUSED',
+        'This Idempotency-Key was already used for a different checkout',
+        { orderId: order.id },
+      );
+    }
+    const repos = this.reposFor(this.db);
+    const [payments, orderItems] = await Promise.all([
+      repos.paymentTransactions.listForOrder(order.id),
+      repos.orderItems.listForOrder(order.id),
+    ]);
+    const payment = payments[0];
+    if (payment === undefined) {
+      throw new RepositoryError(`order ${order.id} has no payment_transactions row`);
+    }
+    const parsed = ValidateCartResponseSchema.safeParse(order.complianceCheckPayload);
+    if (!parsed.success) {
+      throw new RepositoryError(`order ${order.id} compliance snapshot failed to parse`);
+    }
+    const complianceCheck = parsed.data;
+
+    if (order.status === 'payment_failed' || payment.status === 'failed') {
+      throw new PaymentError('PAYMENT_DECLINED', 'The payment for this checkout failed', {
+        orderId: order.id,
+      });
+    }
+    if (isChargePending(payment)) {
+      const paymentMethod = await this.linkedMethodFor(payment);
+      return this.collectAeropayPayment(
+        { order, orderItems, payment, complianceCheck, paymentMethod },
+        paymentMethod,
+      );
+    }
+    return projectCheckout(order, orderItems, payment, complianceCheck);
+  }
+
+  private async linkedMethodFor(payment: PaymentTransaction): Promise<LinkedPaymentMethod> {
+    const method =
+      payment.paymentMethodId === null
+        ? null
+        : await this.reposFor(this.db).paymentMethods.findById(payment.paymentMethodId);
+    const ref = method?.aeropayPaymentMethodRef ?? null;
+    if (method === null || ref === null) {
+      throw new RepositoryError(
+        `payment_transactions ${payment.id} has no linked payment method to resume the charge`,
+      );
+    }
+    return { ...method, aeropayPaymentMethodRef: ref };
+  }
+
+  private emitPlaced(order: Order): void {
+    // Post-commit only, and only once the order is payable: the vendor
+    // portal's new-order chime must never announce an order that rolled
+    // back or whose charge was declined. Portal polling backstops a lost
+    // emit within ~15s.
+    this.eventEmitter.emit(
+      ORDER_PLACED_EVENT,
+      new OrderPlacedEvent({
+        orderId: order.id,
+        customerId: order.userId,
+        dispensaryId: order.dispensaryId,
+        shortCode: order.shortCode,
+        totalCents: order.totalCents,
+        status: order.status,
+        placedAt: order.placedAt,
+      }),
+    );
+  }
+
+  /**
+   * Balanced placement entries: customer DR + aeropay_clearing CR for the
+   * order total. `recordTransaction` validates debits = credits.
+   */
+  private async recordPlacementLedger(
+    scoped: CheckoutScopedRepos,
+    order: Order,
+    now: Date,
+  ): Promise<void> {
+    await scoped.ledgerEntries.recordTransaction([
+      {
+        orderId: order.id,
+        accountType: 'customer',
+        accountRef: order.userId,
+        debitCents: order.totalCents,
+        creditCents: 0,
+        description: `Order ${order.shortCode} placed`,
+        occurredAt: now,
+        createdAt: now,
+      },
+      {
+        orderId: order.id,
+        accountType: 'aeropay_clearing',
+        accountRef: null,
+        debitCents: 0,
+        creditCents: order.totalCents,
+        description: `Order ${order.shortCode} clearing`,
+        occurredAt: now,
+        createdAt: now,
+      },
+    ]);
   }
 
   /**
@@ -598,12 +981,7 @@ export class CheckoutService {
    * transaction. Returns `null` when no promo is attached. Locks the promo row
    * FOR UPDATE and counts redemptions under that lock so the global cap is
    * enforced without a race between concurrent checkouts of the same code.
-   *
-   * Any rejection (the promo vanished, went inactive/expired, is exhausted, or
-   * the cart no longer meets its minimum) throws a typed `PromoError` that
-   * rolls the whole checkout back — no order, no charge. A promo that was
-   * valid at apply-time but lapsed before checkout fails here, which is the
-   * correct authoritative behaviour.
+   * Any rejection throws a typed `PromoError` that rolls the checkout back.
    */
   private async resolvePromo(
     scoped: CheckoutScopedRepos,
@@ -616,8 +994,6 @@ export class CheckoutService {
 
     const promo = await scoped.promoCodes.findByIdForUpdate(cart.promoCodeId);
     if (promo === null) {
-      // The attached promo was hard-deleted between apply and checkout. Treat
-      // as an unknown code so the customer gets a clean, retryable error.
       throw promoErrorForReason('inactive', { promoCodeId: cart.promoCodeId });
     }
 
@@ -655,13 +1031,13 @@ export class CheckoutService {
     readonly address: UserAddress;
     readonly lines: readonly CartLine[];
     readonly scheduledFor: Date | null;
+    readonly insidePolygon: boolean;
   }): EvaluationContext {
     return {
       user: {
         id: input.user.id,
         // Postgres `date` arrives as `YYYY-MM-DD`; `new Date(...)` parses
-        // to midnight UTC of that day, which is fine for age comparison
-        // (the engine compares at day granularity).
+        // to midnight UTC of that day.
         dateOfBirth: input.user.dateOfBirth === null ? null : new Date(input.user.dateOfBirth),
         kycVerifiedAt: input.user.kycVerifiedAt,
       },
@@ -673,46 +1049,33 @@ export class CheckoutService {
         // a malformed payload fails closed in the engine's hours rule.
         hoursJson: input.dispensary.hoursJson as DispensaryHours,
         // GeoJSON polygon — readonly variant in the repo, structurally
-        // identical to the engine's Polygon type. The unchecked cast
-        // bridges the variance; `pointInPolygon` only reads coordinates.
+        // identical to the engine's Polygon type.
         deliveryPolygon: input.dispensary.deliveryPolygon as Polygon,
-        // Hard-coded for MN: every licensed dispensary is in
-        // America/Chicago. When tribal jurisdictions on non-Central
-        // zones come online, swap this for a per-dispensary column.
+        // Every licensed MN dispensary is in America/Chicago.
         timezone: MN_DEFAULT_TIMEZONE,
       },
       deliveryLocation: {
         latitude: input.address.location.coordinates[1],
         longitude: input.address.location.coordinates[0],
       },
+      // PostGIS answer, computed inside this transaction (audit L-17).
+      deliveryGeofence: { insidePolygon: input.insidePolygon, source: 'postgis' },
       cart: input.lines,
-      // `null` → engine leaves `scheduledFor` undefined and every rule sees
-      // `now` (ASAP). A Date routes the sale-time rules to that instant.
       ...(input.scheduledFor === null ? {} : { scheduledFor: input.scheduledFor }),
     };
   }
 
   /**
-   * Resolve the funding source for this checkout. Returns the full
-   * PaymentMethod row (not just the id) so the caller has the Aeropay
-   * bank-account ref needed for `createPayment`.
-   *
-   *   - Caller supplied a `paymentMethodId`: verify it exists, belongs
-   *     to the user, is not soft-deleted, is `active`, and carries an
-   *     `aeropayPaymentMethodRef`. Cross-user / missing / soft-deleted
-   *     surfaces as ValidationError(422) — the iOS client should have
-   *     shown only valid methods, so this is a client bug. A method
-   *     that is `pending` or `failed` (link still in flight or failed)
-   *     surfaces as PaymentError(`PAYMENT_METHOD_INVALID`, 402).
-   *   - Not supplied: look up the user's default method and apply the
-   *     same active+linked checks. No default → PaymentError
-   *     (`PAYMENT_METHOD_INVALID`, 402) — the user has no way to pay.
+   * Resolve the funding source for this checkout: the supplied
+   * `paymentMethodId` (must belong to the user and not be deleted, else 422)
+   * or the user's default (none → 402). Either way the method must be
+   * `active` and linked to an Aeropay bank account (else 402).
    */
   private async resolveActiveAeropayMethod(
     scoped: CheckoutScopedRepos,
     userId: string,
     body: CheckoutRequest,
-  ): Promise<PaymentMethod & { readonly aeropayPaymentMethodRef: string }> {
+  ): Promise<LinkedPaymentMethod> {
     let method: PaymentMethod | null = null;
     if (body.paymentMethodId !== undefined) {
       const candidate = await scoped.paymentMethods.findById(body.paymentMethodId);
@@ -744,128 +1107,11 @@ export class CheckoutService {
   }
 
   /**
-   * Run the Aeropay charge for the order. Wraps `createPayment` to map
-   * upstream sync failures into `PaymentError` so the surrounding DB
-   * transaction rolls back cleanly, and to mask non-domain throws
-   * (network errors, response-validation errors) as
-   * `ExternalServiceError(502)`.
-   *
-   * Idempotency: `paymentTransactionId` is the local row id (UUIDv7),
-   * pre-generated by the caller. We forward it as Aeropay's
-   * idempotency key so a network-retry of the same checkout coalesces
-   * to the same upstream payment instead of double-charging.
-   */
-  private async chargeAeropay(input: {
-    readonly paymentTransactionId: string;
-    readonly paymentMethod: PaymentMethod & { readonly aeropayPaymentMethodRef: string };
-    readonly userId: string;
-    readonly orderId: string;
-    readonly amountCents: number;
-  }): Promise<AeropayPayment> {
-    let payment: AeropayPayment;
-    try {
-      payment = await this.aeropay.createPayment({
-        bankAccountId: input.paymentMethod.aeropayPaymentMethodRef,
-        amountCents: input.amountCents,
-        customerRef: input.userId,
-        orderRef: input.orderId,
-        idempotencyKey: input.paymentTransactionId,
-      });
-    } catch (e) {
-      if (e instanceof DomainError) throw e;
-      throw new ExternalServiceError(
-        'aeropay',
-        'Aeropay createPayment call failed',
-        { paymentMethodId: input.paymentMethod.id, orderId: input.orderId },
-        e,
-      );
-    }
-    if (payment.status === 'failed' || payment.status === 'canceled') {
-      throw new PaymentError(
-        'PAYMENT_DECLINED',
-        `Aeropay declined the payment (status=${payment.status})`,
-        {
-          paymentMethodId: input.paymentMethod.id,
-          orderId: input.orderId,
-          aeropayPaymentId: payment.id,
-          aeropayStatus: payment.status,
-        },
-      );
-    }
-    if (payment.status === 'refunded') {
-      // Refunded on creation is impossible per Aeropay's lifecycle; if
-      // we see one we treat it as an upstream contract violation.
-      throw new ExternalServiceError(
-        'aeropay',
-        'Aeropay returned an unexpected `refunded` status on createPayment',
-        { paymentMethodId: input.paymentMethod.id, aeropayPaymentId: payment.id },
-      );
-    }
-    return payment;
-  }
-
-  /**
-   * Normal payment path: resolve the user's active, bank-linked Aeropay
-   * method, run the real charge, and persist the `payment_transactions`
-   * row with the lifecycle timestamps Aeropay returned. Upstream declines
-   * surface as PaymentError (via `chargeAeropay`) so the whole checkout
-   * transaction rolls back. Extracted from the inline step-16 body so the
-   * bypass path can stand beside it without duplicating the ledger step.
-   */
-  private async recordAeropayPayment(
-    scoped: CheckoutScopedRepos,
-    input: {
-      readonly paymentTransactionId: string;
-      readonly userId: string;
-      readonly body: CheckoutRequest;
-      readonly orderId: string;
-      readonly amountCents: number;
-      readonly now: Date;
-    },
-  ): Promise<PaymentTransaction> {
-    const paymentMethod = await this.resolveActiveAeropayMethod(scoped, input.userId, input.body);
-    const aeropayPayment = await this.chargeAeropay({
-      paymentTransactionId: input.paymentTransactionId,
-      paymentMethod,
-      userId: input.userId,
-      orderId: input.orderId,
-      amountCents: input.amountCents,
-    });
-    return scoped.paymentTransactions.create({
-      id: input.paymentTransactionId,
-      orderId: input.orderId,
-      paymentMethodId: paymentMethod.id,
-      provider: 'aeropay',
-      providerRef: aeropayPayment.id,
-      amountCents: input.amountCents,
-      status: aeropayPaymentStatusToLocal(aeropayPayment.status),
-      initiatedAt: input.now,
-      authorizedAt:
-        aeropayPayment.status === 'authorized' || aeropayPayment.status === 'settled'
-          ? input.now
-          : null,
-      settledAt: aeropayPayment.status === 'settled' ? input.now : null,
-      rawResponse: {
-        aeropayPaymentId: aeropayPayment.id,
-        aeropayStatus: aeropayPayment.status,
-        bankAccountId: aeropayPayment.bankAccountId,
-      },
-      createdAt: input.now,
-      updatedAt: input.now,
-    });
-  }
-
-  /**
    * Test-only bypass path (env `PAYMENTS_BYPASS_ENABLED`, default OFF).
    * Records a synthetic `provider: 'bypass'` payment marked `authorized`
-   * without contacting Aeropay and without requiring a linked bank
-   * account — the bypass exists precisely so a tester with no funding
-   * source can place an order. `providerRef` is the (globally-unique)
-   * payment_transactions id, which satisfies the `(provider, provider_ref)`
-   * UNIQUE constraint and keeps every bypassed row trivially queryable.
-   * No payment method is attached (the bypass is not tied to any real
-   * funding source) and no settlement webhook will ever arrive for it, so
-   * the order keeps only the placement ledger entry written in step 17.
+   * without contacting Aeropay and without requiring a linked bank account.
+   * `providerRef` is the payment_transactions id, which satisfies the
+   * `(provider, provider_ref)` UNIQUE constraint.
    */
   private async recordBypassPayment(
     scoped: CheckoutScopedRepos,
@@ -897,6 +1143,75 @@ export class CheckoutService {
   }
 }
 
+/**
+ * The address must have been geocoded server-side (is_validated) and lie in
+ * Minnesota / US. Legacy rows saved before server geocoding fail here until
+ * the customer re-saves them (any PATCH re-validates).
+ */
+function assertDeliverableAddress(address: UserAddress): void {
+  if (!address.isValidated) {
+    throw new AddressValidationError(
+      'ADDRESS_NOT_VALIDATED',
+      'This delivery address has not been verified. Edit and save it again before checking out.',
+      { deliveryAddressId: address.id },
+    );
+  }
+  if (
+    normalizeRegion(address.region) !== SERVED_REGION ||
+    address.country.trim().toUpperCase() !== SERVED_COUNTRY
+  ) {
+    throw new AddressValidationError(
+      'ADDRESS_REGION_NOT_SERVED',
+      'DankDash only delivers to addresses in Minnesota',
+      { deliveryAddressId: address.id },
+    );
+  }
+}
+
+function parseIdempotencyKey(raw: string | undefined): string | null {
+  if (raw === undefined) return null;
+  if (!IDEMPOTENCY_KEY_PATTERN.test(raw)) {
+    throw new CheckoutIdempotencyError(
+      'IDEMPOTENCY_KEY_INVALID',
+      'Idempotency-Key must be 1-255 printable ASCII characters',
+    );
+  }
+  return raw;
+}
+
+function isCartNotFound(err: unknown): boolean {
+  return err instanceof NotFoundError && err.details['resource'] === 'Cart';
+}
+
+function isChargePending(payment: PaymentTransaction): boolean {
+  return (
+    payment.provider === 'aeropay' &&
+    payment.status === 'initiated' &&
+    payment.providerRef.startsWith(PENDING_PROVIDER_REF_PREFIX)
+  );
+}
+
+function aeropayRawResponse(payment: AeropayPayment): Record<string, unknown> {
+  return {
+    aeropayPaymentId: payment.id,
+    aeropayStatus: payment.status,
+    bankAccountId: payment.bankAccountId,
+  };
+}
+
+function projectCheckout(
+  order: Order,
+  orderItems: readonly OrderItem[],
+  payment: PaymentTransaction,
+  complianceCheck: CheckoutResponse['complianceCheck'],
+): CheckoutResponse {
+  return {
+    order: projectOrder(order, orderItems),
+    paymentIntent: projectPaymentIntent(payment),
+    complianceCheck,
+  };
+}
+
 interface HydratedLine {
   readonly item: CartItem;
   readonly listing: DispensaryListing;
@@ -905,12 +1220,10 @@ interface HydratedLine {
 }
 
 /**
- * Maps `ComplianceEvaluation` (engine output, `Date` + `string` mix) to
- * the wire/JSONB shape with `Date` rendered as ISO 8601 and rules
- * carrying their per-rule details verbatim. The persisted JSONB and the
- * HTTP response body share this exact shape so a future auditor reading
- * `orders.compliance_check_payload` sees the same field set the iOS
- * client originally received.
+ * Maps `ComplianceEvaluation` (engine output) to the wire/JSONB shape. The
+ * persisted JSONB and the HTTP response body share this exact shape so an
+ * auditor reading `orders.compliance_check_payload` sees the same field set
+ * the client originally received.
  */
 function serializeEvaluation(
   evaluation: ComplianceEvaluation,
@@ -939,12 +1252,8 @@ function serializeEvaluation(
 
 /**
  * Snapshots the address row at checkout time. The driver app reads from
- * the snapshot — not from `user_addresses` — so a customer editing their
- * address after the order is placed does not retroactively change where
- * the driver is supposed to deliver. `deliveryInstructions` from the
- * request body lives in the snapshot too so the driver sees the
- * customer's per-order note even if the saved address has a different
- * default note.
+ * the snapshot, so a later address edit does not change where this order
+ * goes. `deliveryInstructions` from the request overrides the saved note.
  */
 function serializeAddress(
   address: UserAddress,
@@ -966,9 +1275,8 @@ function serializeAddress(
 
 /**
  * Snapshots the product (and its listing-side price/SKU) for the
- * `order_items.product_snapshot` JSONB. Driver app + receipt rendering
- * read from here, not from `products`, so a future product rename
- * cannot change historic receipts.
+ * `order_items.product_snapshot` JSONB, so a later product rename cannot
+ * change historic receipts.
  */
 function serializeProductSnapshot(
   product: Product,
@@ -1017,9 +1325,7 @@ function projectOrder(order: Order, items: readonly OrderItem[]): OrderResponse 
 
 function projectOrderItem(item: OrderItem): OrderItemResponse {
   // `productSnapshot` was inserted as `Record<string, unknown>`; drizzle
-  // round-trips it through JSONB. The Zod schema accepts a record; the
-  // unknown cast is the narrow boundary between "we know it's a JSON
-  // object" and "we don't make claims about its shape".
+  // round-trips it through JSONB.
   return {
     id: item.id,
     listingId: item.listingId,
@@ -1037,9 +1343,8 @@ function projectOrderItem(item: OrderItem): OrderItemResponse {
 }
 
 function projectPaymentIntent(intent: PaymentTransaction): PaymentIntentResponse {
-  // `provider` is free-form `text` in the DB, but this service only ever
-  // writes `'aeropay'` (normal) or `'bypass'` (test-mode) rows in the same
-  // transaction it projects from — narrow to the response discriminator.
+  // `provider` is free-form `text` in the DB, but checkout only ever writes
+  // `'aeropay'` or `'bypass'` rows.
   const provider = intent.provider === 'bypass' ? 'bypass' : 'aeropay';
   return {
     id: intent.id,
@@ -1048,53 +1353,8 @@ function projectPaymentIntent(intent: PaymentTransaction): PaymentIntentResponse
     providerRef: intent.providerRef,
     status: intent.status,
     amountCents: intent.amountCents,
-    // Aeropay's bank-account flow does not return a client-secret —
-    // the bank account was linked in the prior /v1/payment-methods
-    // session, so there is no in-iframe step at checkout. The field
-    // stays in the schema (nullable) so a future card-on-file flow
-    // that uses an iframe token can populate it without a wire change.
+    // Aeropay's bank-account flow has no client secret; the field stays in
+    // the schema (nullable) for a future card-on-file flow.
     clientSecret: null,
   };
-}
-
-/**
- * Map Aeropay's payment lifecycle status to our local `payment_status`
- * enum. The lifecycles match value-for-value for the states we expect
- * on `createPayment` success (`initiated`, `authorized`, `settled`);
- * `failed` / `canceled` / `refunded` are pre-screened by the caller and
- * never reach this mapper.
- */
-function aeropayPaymentStatusToLocal(status: AeropayPaymentStatus): PaymentStatus {
-  switch (status) {
-    case 'initiated':
-      return 'initiated';
-    case 'authorized':
-      return 'authorized';
-    case 'settled':
-      return 'settled';
-    case 'failed':
-      return 'failed';
-    case 'canceled':
-      return 'canceled';
-    case 'refunded':
-      return 'refunded';
-  }
-}
-
-/**
- * Specialised error for expired carts. Extends DomainError directly
- * (not ConflictError, whose statusCode is literally typed as 409) so it
- * can surface as HTTP 410 Gone — the semantic for "this resource was
- * here and no longer is". The global filter still recognizes it via the
- * DomainError base.
- */
-export class CartExpiredError extends DomainError {
-  public readonly code = 'CART_EXPIRED';
-  public readonly statusCode = 410;
-  constructor(cartId: string, expiresAt: Date) {
-    super(`Cart ${cartId} expired at ${expiresAt.toISOString()}`, {
-      cartId,
-      expiresAt: expiresAt.toISOString(),
-    });
-  }
 }

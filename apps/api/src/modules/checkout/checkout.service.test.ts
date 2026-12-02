@@ -42,15 +42,25 @@ import {
   RepositoryError,
   ValidationError,
 } from '@dankdash/types';
+import { OrderError } from '@dankdash/orders';
 import { type EventEmitter2 } from '@nestjs/event-emitter';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   CartExpiredError,
   CheckoutService,
+  type CheckoutOrderTransitions,
   type CheckoutScopedRepos,
   type CheckoutScopedReposFactory,
+  type PaymentSettlementPort,
 } from './checkout.service.js';
+import { OrderingUnavailableError } from '../cart/ordering-availability.js';
+import { AddressValidationError } from '../geocoding/address-verification.js';
 import { type OrderPlacedEvent } from '../orders/order-placed.events.js';
+import type { OrderTransitionedEvent } from '../orders/order-transition.events.js';
+import type {
+  DeferredTransitionResult,
+  TransitionRequest,
+} from '../orders/order-transition.service.js';
 import type { AeropayClientLike } from '../payments/tokens.js';
 import type {
   Cart,
@@ -158,7 +168,7 @@ function makeListing(overrides: Partial<DispensaryListing> = {}): DispensaryList
     compareAtPriceCents: null,
     quantityAvailable: 25,
     imageKeys: [],
-    metrcPackageTag: null,
+    metrcPackageTag: '1A4FF0100000022000000123',
     lastSyncedAt: null,
     isActive: true,
     createdAt,
@@ -362,9 +372,18 @@ class FakePromoCodesRepo implements Pick<PromoCodesRepository, 'findByIdForUpdat
 
 class FakePromoRedemptionsRepo implements Pick<
   PromoRedemptionsRepository,
-  'create' | 'countForPromo' | 'countForPromoAndUser'
+  'create' | 'countForPromo' | 'countForPromoAndUser' | 'deleteForOrder'
 > {
   public created: NewPromoRedemption[] = [];
+  public released: string[] = [];
+
+  deleteForOrder(orderId: string): Promise<number> {
+    this.released.push(orderId);
+    const before = this.created.length;
+    this.created = this.created.filter((r) => r.orderId !== orderId);
+    return Promise.resolve(before - this.created.length);
+  }
+
   public global = new Map<string, number>();
   public perUser = new Map<string, number>();
 
@@ -430,8 +449,18 @@ class FakeListingsRepo implements Pick<
   }
 }
 
-class FakeDispensariesRepo implements Pick<DispensariesRepository, 'findById'> {
+class FakeDispensariesRepo implements Pick<
+  DispensariesRepository,
+  'findById' | 'deliveryPolygonContains'
+> {
   public rows = new Map<string, Dispensary>();
+  /** What the (PostGIS) geofence probe answers. */
+  public insidePolygon = true;
+  public containsCalls: { dispensaryId: string; point: UserAddress['location'] }[] = [];
+  deliveryPolygonContains(dispensaryId: string, point: UserAddress['location']): Promise<boolean> {
+    this.containsCalls.push({ dispensaryId, point });
+    return Promise.resolve(this.insidePolygon);
+  }
   seed(row: Dispensary): void {
     this.rows.set(row.id, row);
   }
@@ -472,17 +501,58 @@ class FakeProductsRepo implements Pick<ProductsRepository, 'findManyByIds'> {
   }
 }
 
-class FakeOrdersRepo implements Pick<OrdersRepository, 'create' | 'shortCodeExistsSince'> {
+class FakeOrdersRepo implements Pick<
+  OrdersRepository,
+  | 'create'
+  | 'createWithUniqueShortCode'
+  | 'findById'
+  | 'findByCheckoutIdempotencyKey'
+  | 'recordCheckoutIdempotencyKey'
+> {
   public rows = new Map<string, Order>();
-  public shortCodeChecks: { code: string; since: Date }[] = [];
+  public shortCodeChecks: { code: string }[] = [];
   /** Set to a function to control which generated short codes are
    *  reported as already-existing. Default: nothing collides. */
   public shortCodeExistsImpl: (code: string) => boolean = () => false;
+  public idempotencyKeys = new Map<string, string>();
+  /** When set, `recordCheckoutIdempotencyKey` throws it (race simulation). */
+  public recordKeyThrows: unknown = null;
+  /** Runs when `recordKeyThrows` fires (lets a test bind the winner). */
+  public onRecordKeyConflict: () => void = () => undefined;
   private idSeq = 1;
 
-  shortCodeExistsSince(code: string, since: Date): Promise<boolean> {
-    this.shortCodeChecks.push({ code, since });
-    return Promise.resolve(this.shortCodeExistsImpl(code));
+  async createWithUniqueShortCode(
+    input: Omit<NewOrder, 'id' | 'shortCode'> & { readonly id?: string },
+    generate: () => string,
+    maxAttempts = 8,
+  ): Promise<Order> {
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      const code = generate();
+      this.shortCodeChecks.push({ code });
+      if (this.shortCodeExistsImpl(code)) continue;
+      return this.create({ ...input, shortCode: code });
+    }
+    throw new RepositoryError(`no unique short code after ${String(maxAttempts)} attempts`);
+  }
+
+  findById(id: string): Promise<Order | null> {
+    return Promise.resolve(this.rows.get(id) ?? null);
+  }
+
+  findByCheckoutIdempotencyKey(userId: string, key: string): Promise<Order | null> {
+    const orderId = this.idempotencyKeys.get(`${userId}:${key}`);
+    return Promise.resolve(orderId === undefined ? null : (this.rows.get(orderId) ?? null));
+  }
+
+  recordCheckoutIdempotencyKey(userId: string, key: string, orderId: string): Promise<void> {
+    if (this.recordKeyThrows !== null) {
+      const err = this.recordKeyThrows;
+      this.recordKeyThrows = null;
+      this.onRecordKeyConflict();
+      return Promise.reject(err instanceof Error ? err : new TypeError('non-error'));
+    }
+    this.idempotencyKeys.set(`${userId}:${key}`, orderId);
+    return Promise.resolve();
   }
 
   create(input: Omit<NewOrder, 'id'> & { readonly id?: string }): Promise<Order> {
@@ -546,9 +616,13 @@ class FakeOrdersRepo implements Pick<OrdersRepository, 'create' | 'shortCodeExis
   }
 }
 
-class FakeOrderItemsRepo implements Pick<OrderItemsRepository, 'createMany'> {
+class FakeOrderItemsRepo implements Pick<OrderItemsRepository, 'createMany' | 'listForOrder'> {
   public rows: OrderItem[] = [];
   private idSeq = 1;
+
+  listForOrder(orderId: string): Promise<readonly OrderItem[]> {
+    return Promise.resolve(this.rows.filter((r) => r.orderId === orderId));
+  }
 
   createMany(
     inputs: readonly (Omit<NewOrderItem, 'id'> & { readonly id?: string })[],
@@ -620,9 +694,41 @@ class FakePaymentMethodsRepo implements Pick<
   }
 }
 
-class FakePaymentTransactionsRepo implements Pick<PaymentTransactionsRepository, 'create'> {
+class FakePaymentTransactionsRepo implements Pick<
+  PaymentTransactionsRepository,
+  'create' | 'completeInitiated' | 'findById' | 'listForOrder'
+> {
   public rows: PaymentTransaction[] = [];
   private idSeq = 1;
+
+  findById(id: string): Promise<PaymentTransaction | null> {
+    return Promise.resolve(this.rows.find((r) => r.id === id) ?? null);
+  }
+
+  listForOrder(orderId: string): Promise<readonly PaymentTransaction[]> {
+    return Promise.resolve(this.rows.filter((r) => r.orderId === orderId));
+  }
+
+  completeInitiated(
+    id: string,
+    patch: Partial<NewPaymentTransaction> & Pick<NewPaymentTransaction, 'status'>,
+  ): Promise<PaymentTransaction | null> {
+    const idx = this.rows.findIndex((r) => r.id === id && r.status === 'initiated');
+    const existing = this.rows[idx];
+    if (existing === undefined) return Promise.resolve(null);
+    const next: PaymentTransaction = {
+      ...existing,
+      status: patch.status,
+      providerRef: patch.providerRef ?? existing.providerRef,
+      authorizedAt: patch.authorizedAt ?? existing.authorizedAt,
+      failedAt: patch.failedAt ?? existing.failedAt,
+      failureCode: patch.failureCode ?? existing.failureCode,
+      failureReason: patch.failureReason ?? existing.failureReason,
+      rawResponse: patch.rawResponse ?? existing.rawResponse,
+    };
+    this.rows[idx] = next;
+    return Promise.resolve(next);
+  }
 
   create(
     input: Omit<NewPaymentTransaction, 'id'> & { readonly id?: string },
@@ -715,6 +821,12 @@ function coerceToError(value: unknown): Error {
 
 class FakeAeropayClient implements AeropayClientLike {
   public createCalls: CreatePaymentInput[] = [];
+  /** Transaction depth observed at each createPayment call. */
+  public txDepthAtCall: number[] = [];
+  /** How many consecutive calls `nextThrow` applies to. */
+  public throwTimes = 1;
+  /** Reads the rig's current transaction depth. */
+  public txDepth: () => number = () => 0;
   /** Synchronous result that the next `createPayment` returns. Tests
    *  override this when they need to simulate an authorize/settle/fail. */
   public nextStatus: AeropayPaymentStatus = 'initiated';
@@ -722,15 +834,26 @@ class FakeAeropayClient implements AeropayClientLike {
   public nextThrow: unknown = null;
   private idSeq = 1;
 
+  /** Aeropay coalesces calls that share an idempotency key. */
+  private readonly byKey = new Map<string, string>();
+
   createPayment = (input: CreatePaymentInput): Promise<AeropayPayment> => {
     this.createCalls.push(input);
+    this.txDepthAtCall.push(this.txDepth());
     if (this.nextThrow !== null) {
       const err = this.nextThrow;
-      this.nextThrow = null;
+      this.throwTimes -= 1;
+      if (this.throwTimes <= 0) {
+        this.nextThrow = null;
+        this.throwTimes = 1;
+      }
       return Promise.reject(coerceToError(err));
     }
+    const existingId = this.byKey.get(input.idempotencyKey);
+    const id = existingId ?? `pay_test_${String(this.idSeq++).padStart(6, '0')}`;
+    this.byKey.set(input.idempotencyKey, id);
     return Promise.resolve({
-      id: `pay_test_${String(this.idSeq++).padStart(6, '0')}`,
+      id,
       status: this.nextStatus,
       amountCents: input.amountCents,
       bankAccountId: input.bankAccountId,
@@ -748,9 +871,65 @@ class FakeAeropayClient implements AeropayClientLike {
   createPayout = (): Promise<never> => Promise.reject(new Error('not used in checkout'));
 }
 
+/** Records PAYMENT_FAILED transitions and applies them to the fake orders. */
+class FakeOrderTransitions implements CheckoutOrderTransitions {
+  public calls: TransitionRequest[] = [];
+  public emitted: OrderTransitionedEvent[] = [];
+  /** When set, the next transition throws it. */
+  public nextThrow: unknown = null;
+
+  constructor(private readonly orders: FakeOrdersRepo) {}
+
+  transitionWithinTx = (req: TransitionRequest): Promise<DeferredTransitionResult> => {
+    this.calls.push(req);
+    if (this.nextThrow !== null) {
+      const err = this.nextThrow;
+      this.nextThrow = null;
+      return Promise.reject(err instanceof Error ? err : new TypeError('non-error'));
+    }
+    const order = this.orders.rows.get(req.orderId);
+    if (order === undefined) return Promise.reject(new RepositoryError('order missing'));
+    this.orders.rows.set(order.id, { ...order, status: 'payment_failed' });
+    const deferredEvent = {
+      orderId: order.id,
+      event: req.event,
+    } as unknown as OrderTransitionedEvent;
+    return Promise.resolve({
+      result: { orderId: order.id, fromStatus: 'placed', toStatus: 'payment_failed' },
+      deferredEvent,
+    });
+  };
+
+  emitDeferred = (event: OrderTransitionedEvent): void => {
+    this.emitted.push(event);
+  };
+}
+
+class FakeSettlement implements PaymentSettlementPort {
+  public calls: { aeropayPaymentId: string; occurredAt: Date }[] = [];
+  public nextThrow: unknown = null;
+  constructor(private readonly payments: FakePaymentTransactionsRepo) {}
+
+  settleAeropayPayment = (aeropayPaymentId: string, occurredAt: Date): Promise<void> => {
+    this.calls.push({ aeropayPaymentId, occurredAt });
+    if (this.nextThrow !== null) {
+      const err = this.nextThrow;
+      this.nextThrow = null;
+      return Promise.reject(err instanceof Error ? err : new TypeError('non-error'));
+    }
+    const idx = this.payments.rows.findIndex((r) => r.providerRef === aeropayPaymentId);
+    const row = this.payments.rows[idx];
+    if (row !== undefined)
+      this.payments.rows[idx] = { ...row, status: 'settled', settledAt: occurredAt };
+    return Promise.resolve();
+  };
+}
+
 interface Rig {
   readonly service: CheckoutService;
   readonly eventEmitter: EventEmitter2;
+  readonly transitions: FakeOrderTransitions;
+  readonly settlement: FakeSettlement;
   readonly carts: FakeCartsRepo;
   readonly items: FakeCartItemsRepo;
   readonly listings: FakeListingsRepo;
@@ -786,9 +965,18 @@ function makeRig(options: { readonly paymentsBypassEnabled?: boolean } = {}): Ri
   const promoCodes = new FakePromoCodesRepo();
   const promoRedemptions = new FakePromoRedemptionsRepo();
   const aeropay = new FakeAeropayClient();
+  let txDepth = 0;
   const fakeDb = {
-    transaction: <T>(fn: (tx: unknown) => Promise<T>): Promise<T> => fn({}),
+    transaction: async <T>(fn: (tx: unknown) => Promise<T>): Promise<T> => {
+      txDepth += 1;
+      try {
+        return await fn({});
+      } finally {
+        txDepth -= 1;
+      }
+    },
   } as unknown as Database;
+  aeropay.txDepth = () => txDepth;
   const factory: CheckoutScopedReposFactory = () =>
     ({
       carts,
@@ -808,6 +996,8 @@ function makeRig(options: { readonly paymentsBypassEnabled?: boolean } = {}): Ri
       promoRedemptions,
     }) as unknown as CheckoutScopedRepos;
   const eventEmitter = { emit: vi.fn() } as unknown as EventEmitter2;
+  const transitions = new FakeOrderTransitions(orders);
+  const settlement = new FakeSettlement(paymentTransactions);
   return {
     service: new CheckoutService(
       fakeDb,
@@ -815,8 +1005,12 @@ function makeRig(options: { readonly paymentsBypassEnabled?: boolean } = {}): Ri
       aeropay,
       options.paymentsBypassEnabled ?? false,
       eventEmitter,
+      transitions,
+      settlement,
     ),
     eventEmitter,
+    transitions,
+    settlement,
     carts,
     items,
     listings,
@@ -1461,7 +1655,7 @@ describe('CheckoutService.checkout — Aeropay charge', () => {
     vi.useRealTimers();
   });
 
-  it('forwards the local payment_transactions.id as the Aeropay idempotency key', async () => {
+  it('charges with an idempotency key derived from the order id (stable across retries)', async () => {
     const res = await rig.service.checkout(USER_ID, CART_ID, {
       deliveryAddressId: ADDRESS_ID,
       driverTipCents: 0,
@@ -1469,8 +1663,37 @@ describe('CheckoutService.checkout — Aeropay charge', () => {
 
     expect(rig.aeropay.createCalls).toHaveLength(1);
     const [call] = rig.aeropay.createCalls;
-    expect(call?.idempotencyKey).toBe(res.paymentIntent.id);
-    expect(call?.idempotencyKey).toMatch(/^[0-9a-f-]{36}$/);
+    expect(call?.idempotencyKey).toBe(`checkout:${res.order.id}`);
+  });
+
+  it('runs the charge outside any database transaction (no row locks across HTTP)', async () => {
+    await rig.service.checkout(USER_ID, CART_ID, {
+      deliveryAddressId: ADDRESS_ID,
+      driverTipCents: 0,
+    });
+
+    expect(rig.aeropay.txDepthAtCall).toEqual([0]);
+  });
+
+  it('commits the order with an initiated payment before charging, then records the charge', async () => {
+    let rowAtChargeTime: { status: string; providerRef: string } | undefined;
+    const original = rig.aeropay.createPayment;
+    rig.aeropay.createPayment = (input) => {
+      const row = rig.paymentTransactions.rows[0];
+      rowAtChargeTime =
+        row === undefined ? undefined : { status: row.status, providerRef: row.providerRef };
+      return original(input);
+    };
+
+    const res = await rig.service.checkout(USER_ID, CART_ID, {
+      deliveryAddressId: ADDRESS_ID,
+      driverTipCents: 0,
+    });
+
+    expect(rowAtChargeTime?.status).toBe('initiated');
+    expect(rowAtChargeTime?.providerRef).toBe(`pending:${res.paymentIntent.id}`);
+    expect(res.paymentIntent.providerRef).toMatch(/^pay_test_\d{6}$/);
+    expect(rig.ledgerEntries.rows).toHaveLength(2);
   });
 
   it('passes the linked bank-account ref + amount + customer/order refs to Aeropay', async () => {
@@ -1504,7 +1727,7 @@ describe('CheckoutService.checkout — Aeropay charge', () => {
     expect(row?.canceledAt).toBeNull();
   });
 
-  it('persists status=settled + both authorizedAt and settledAt on sync-settle', async () => {
+  it('hands a sync-settled payment to the webhook settlement handler (M-5)', async () => {
     rig.aeropay.nextStatus = 'settled';
 
     const res = await rig.service.checkout(USER_ID, CART_ID, {
@@ -1512,11 +1735,38 @@ describe('CheckoutService.checkout — Aeropay charge', () => {
       driverTipCents: 0,
     });
 
+    // Recorded as authorized first, so the handler's replay guard does not
+    // skip it; the handler then settles it with the settlement ledger.
+    expect(rig.settlement.calls).toEqual([
+      { aeropayPaymentId: res.paymentIntent.providerRef, occurredAt: PINNED_NOW },
+    ]);
     expect(res.paymentIntent.status).toBe('settled');
     const row = rig.paymentTransactions.rows[0];
     expect(row?.status).toBe('settled');
     expect(row?.authorizedAt).toEqual(PINNED_NOW);
     expect(row?.settledAt).toEqual(PINNED_NOW);
+  });
+
+  it('still returns the order when sync settlement fails (the webhook retries it)', async () => {
+    rig.aeropay.nextStatus = 'settled';
+    rig.settlement.nextThrow = new RepositoryError('ledger down');
+
+    const res = await rig.service.checkout(USER_ID, CART_ID, {
+      deliveryAddressId: ADDRESS_ID,
+      driverTipCents: 0,
+    });
+
+    expect(res.paymentIntent.status).toBe('authorized');
+    expect(rig.eventEmitter.emit).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not call the settlement handler for an authorized payment', async () => {
+    rig.aeropay.nextStatus = 'authorized';
+    await rig.service.checkout(USER_ID, CART_ID, {
+      deliveryAddressId: ADDRESS_ID,
+      driverTipCents: 0,
+    });
+    expect(rig.settlement.calls).toEqual([]);
   });
 
   it('persists raw response payload with the Aeropay payment id, status, and bank ref', async () => {
@@ -1550,15 +1800,48 @@ describe('CheckoutService.checkout — Aeropay charge', () => {
       details: { aeropayStatus: 'failed' },
     });
 
-    // Aeropay was called once, then the throw aborted subsequent steps.
-    // The fake `db.transaction` is a passthrough so prior in-memory writes
-    // are not undone; the assertions here verify the throw fired between
-    // steps 16 and 17 (no payment_transactions row, no ledger entries).
-    // In production the surrounding transaction rollback also undoes the
-    // order / order_items / inventory / cart-delete writes.
+    // The order was committed before the charge, so a decline moves it to
+    // payment_failed through the transition chokepoint; the payment row is
+    // failed with the Aeropay id, and no placement ledger is written.
     expect(rig.aeropay.createCalls).toHaveLength(1);
-    expect(rig.paymentTransactions.rows).toHaveLength(0);
+    const [row] = rig.paymentTransactions.rows;
+    expect(row?.status).toBe('failed');
+    expect(row?.providerRef).toMatch(/^pay_test_\d{6}$/);
+    expect(row?.failureCode).toBe('aeropay_failed');
     expect(rig.ledgerEntries.rows).toHaveLength(0);
+    const [order] = [...rig.orders.rows.values()];
+    expect(order?.status).toBe('payment_failed');
+    expect(rig.transitions.calls).toEqual([
+      expect.objectContaining({
+        orderId: order?.id,
+        event: 'PAYMENT_FAILED',
+        actor: { role: 'system' },
+      }),
+    ]);
+    expect(rig.transitions.emitted).toHaveLength(1);
+    // The vendor's new-order chime never fires for a declined order.
+    expect(rig.eventEmitter.emit).not.toHaveBeenCalled();
+    await expect(promise).rejects.toMatchObject({ details: { orderId: order?.id } });
+  });
+
+  it('still marks the payment failed when the order can no longer move to payment_failed', async () => {
+    rig.aeropay.nextStatus = 'failed';
+    rig.transitions.nextThrow = new OrderError('ORDER_INVALID_TRANSITION', 'already canceled');
+
+    await expect(
+      rig.service.checkout(USER_ID, CART_ID, { deliveryAddressId: ADDRESS_ID, driverTipCents: 0 }),
+    ).rejects.toMatchObject({ code: 'PAYMENT_DECLINED' });
+    expect(rig.paymentTransactions.rows[0]?.status).toBe('failed');
+    expect(rig.transitions.emitted).toEqual([]);
+  });
+
+  it('propagates an unexpected transition failure', async () => {
+    rig.aeropay.nextStatus = 'failed';
+    rig.transitions.nextThrow = new RepositoryError('db down');
+
+    await expect(
+      rig.service.checkout(USER_ID, CART_ID, { deliveryAddressId: ADDRESS_ID, driverTipCents: 0 }),
+    ).rejects.toBeInstanceOf(RepositoryError);
   });
 
   it('throws 402 PaymentError when Aeropay returns canceled on createPayment', async () => {
@@ -1576,7 +1859,24 @@ describe('CheckoutService.checkout — Aeropay charge', () => {
     });
   });
 
-  it('wraps a non-DomainError throw from Aeropay as ExternalServiceError(502)', async () => {
+  it('retries a transport failure once under the same key and succeeds', async () => {
+    rig.aeropay.nextThrow = new Error('ECONNRESET');
+
+    const res = await rig.service.checkout(USER_ID, CART_ID, {
+      deliveryAddressId: ADDRESS_ID,
+      driverTipCents: 0,
+    });
+
+    expect(rig.aeropay.createCalls).toHaveLength(2);
+    expect(rig.aeropay.createCalls[0]?.idempotencyKey).toBe(
+      rig.aeropay.createCalls[1]?.idempotencyKey,
+    );
+    expect(res.order.status).toBe('placed');
+    expect(rig.ledgerEntries.rows).toHaveLength(2);
+  });
+
+  it('fails closed with ExternalServiceError(502) when the outcome stays unknown', async () => {
+    rig.aeropay.throwTimes = 2;
     rig.aeropay.nextThrow = new Error('ECONNRESET');
 
     const promise = rig.service.checkout(USER_ID, CART_ID, {
@@ -1588,7 +1888,11 @@ describe('CheckoutService.checkout — Aeropay charge', () => {
       statusCode: 502,
       details: { service: 'aeropay' },
     });
-    expect(rig.paymentTransactions.rows).toHaveLength(0);
+    expect(rig.aeropay.createCalls).toHaveLength(2);
+    const [row] = rig.paymentTransactions.rows;
+    expect(row?.status).toBe('failed');
+    expect(row?.failureCode).toBe('CHARGE_OUTCOME_UNKNOWN');
+    expect([...rig.orders.rows.values()][0]?.status).toBe('payment_failed');
     expect(rig.ledgerEntries.rows).toHaveLength(0);
   });
 
@@ -1750,7 +2054,7 @@ describe('CheckoutService.checkout — short code generation', () => {
     vi.useRealTimers();
   });
 
-  it('retries when the first generated short code collides within the 30-day window', async () => {
+  it('retries when the first generated short code is already taken (global uniqueness)', async () => {
     let calls = 0;
     rig.orders.shortCodeExistsImpl = () => {
       calls += 1;
@@ -1764,9 +2068,7 @@ describe('CheckoutService.checkout — short code generation', () => {
 
     expect(res.order.shortCode).toMatch(/^[0-9A-HJKMNP-TV-Z]{6}$/);
     expect(rig.orders.shortCodeChecks).toHaveLength(2);
-    // Window is 30 days before `now`.
-    const expectedSince = new Date(PINNED_NOW.getTime() - 30 * 24 * 60 * 60 * 1000);
-    expect(rig.orders.shortCodeChecks[0]?.since.getTime()).toBe(expectedSince.getTime());
+    expect(res.order.shortCode).toBe(rig.orders.shortCodeChecks[1]?.code);
   });
 });
 
@@ -1927,5 +2229,284 @@ describe('CheckoutService.checkout — promo codes', () => {
       rig.service.checkout(USER_ID, CART_ID, { deliveryAddressId: ADDRESS_ID, driverTipCents: 0 }),
     ).rejects.toMatchObject({ code: 'PROMO_EXHAUSTED' });
     expect(rig.orders.rows.size).toBe(0);
+  });
+});
+
+describe('CheckoutService.checkout — sellability gates inside the transaction (H-3)', () => {
+  let rig: Rig;
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(PINNED_NOW);
+    rig = makeRig();
+    seedHappyPath(rig);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const body = { deliveryAddressId: ADDRESS_ID, driverTipCents: 0 } as const;
+
+  it.each([
+    ['paused', { status: 'paused' as const }],
+    ['onboarding', { status: 'onboarding' as const }],
+    ['not accepting orders', { isAcceptingOrders: false }],
+    ['soft-deleted', { deletedAt: new Date('2026-05-01T00:00:00.000Z') }],
+  ])('rejects a %s dispensary with 409 and creates nothing', async (_label, overrides) => {
+    rig.dispensaries.seed(makeDispensary(overrides));
+
+    const promise = rig.service.checkout(USER_ID, CART_ID, body);
+    await expect(promise).rejects.toBeInstanceOf(OrderingUnavailableError);
+    await expect(promise).rejects.toMatchObject({
+      code: 'DISPENSARY_NOT_ACCEPTING_ORDERS',
+      statusCode: 409,
+    });
+    expect(rig.orders.rows.size).toBe(0);
+    expect(rig.aeropay.createCalls).toEqual([]);
+  });
+
+  it('rejects a listing deactivated after it was carted (409 LISTING_UNAVAILABLE)', async () => {
+    rig.listings.seed(makeListing({ quantityAvailable: 10, isActive: false }));
+
+    await expect(rig.service.checkout(USER_ID, CART_ID, body)).rejects.toMatchObject({
+      code: 'LISTING_UNAVAILABLE',
+      statusCode: 409,
+      details: { listingIds: [LISTING_ID] },
+    });
+    expect(rig.orders.rows.size).toBe(0);
+  });
+
+  it.each([
+    ['inactive', { isActive: false }],
+    ['deleted', { deletedAt: new Date('2026-05-10T00:00:00.000Z') }],
+  ])('rejects a %s product (409 PRODUCT_UNAVAILABLE)', async (_label, overrides) => {
+    rig.products.seed(makeProduct(overrides));
+
+    await expect(rig.service.checkout(USER_ID, CART_ID, body)).rejects.toMatchObject({
+      code: 'PRODUCT_UNAVAILABLE',
+      statusCode: 409,
+    });
+    expect(rig.orders.rows.size).toBe(0);
+  });
+
+  it('rejects a cannabis line without a Metrc package tag (422)', async () => {
+    rig.listings.seed(makeListing({ quantityAvailable: 10, metrcPackageTag: null }));
+
+    const promise = rig.service.checkout(USER_ID, CART_ID, body);
+    await expect(promise).rejects.toBeInstanceOf(ComplianceError);
+    await expect(promise).rejects.toMatchObject({
+      code: 'COMPLIANCE_PRODUCT_INVALID',
+      statusCode: 422,
+      details: { reason: 'METRC_PACKAGE_TAG_MISSING', listingIds: [LISTING_ID] },
+    });
+    expect(rig.orders.rows.size).toBe(0);
+  });
+
+  it('allows a non-cannabis accessory without a Metrc tag', async () => {
+    rig.listings.seed(makeListing({ quantityAvailable: 10, metrcPackageTag: null }));
+    rig.products.seed(
+      makeProduct({
+        productType: 'accessory',
+        thcMgPerUnit: '0',
+        cbdMgPerUnit: '0',
+        weightGramsPerUnit: '0',
+      }),
+    );
+
+    const res = await rig.service.checkout(USER_ID, CART_ID, body);
+    expect(res.order.status).toBe('placed');
+  });
+
+  it('snapshots the listing Metrc package tag onto order_items', async () => {
+    await rig.service.checkout(USER_ID, CART_ID, body);
+    expect(rig.orderItems.rows[0]?.metrcPackageTag).toBe('1A4FF0100000022000000123');
+  });
+});
+
+describe('CheckoutService.checkout — delivery address and geofence (H-2, L-17)', () => {
+  let rig: Rig;
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(PINNED_NOW);
+    rig = makeRig();
+    seedHappyPath(rig);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const body = { deliveryAddressId: ADDRESS_ID, driverTipCents: 0 } as const;
+
+  it('rejects an address the server never validated (422 ADDRESS_NOT_VALIDATED)', async () => {
+    rig.userAddresses.seed(makeUserAddress({ isValidated: false, validatedAt: null }));
+
+    const promise = rig.service.checkout(USER_ID, CART_ID, body);
+    await expect(promise).rejects.toBeInstanceOf(AddressValidationError);
+    await expect(promise).rejects.toMatchObject({
+      code: 'ADDRESS_NOT_VALIDATED',
+      statusCode: 422,
+    });
+    expect(rig.orders.rows.size).toBe(0);
+  });
+
+  it('rejects an address whose region is not Minnesota', async () => {
+    rig.userAddresses.seed(makeUserAddress({ region: 'WI' }));
+    await expect(rig.service.checkout(USER_ID, CART_ID, body)).rejects.toMatchObject({
+      code: 'ADDRESS_REGION_NOT_SERVED',
+    });
+  });
+
+  it('rejects an address outside the US', async () => {
+    rig.userAddresses.seed(makeUserAddress({ country: 'CA' }));
+    await expect(rig.service.checkout(USER_ID, CART_ID, body)).rejects.toMatchObject({
+      code: 'ADDRESS_REGION_NOT_SERVED',
+    });
+  });
+
+  it('asks PostGIS and fails compliance when the database says outside the polygon', async () => {
+    // The point IS inside the engine's polygon; only the database says no.
+    rig.dispensaries.insidePolygon = false;
+
+    const promise = rig.service.checkout(USER_ID, CART_ID, body);
+    await expect(promise).rejects.toBeInstanceOf(ComplianceError);
+    expect(rig.dispensaries.containsCalls).toEqual([
+      { dispensaryId: DISPENSARY_ID, point: makeUserAddress().location },
+    ]);
+    expect(rig.orders.rows.size).toBe(0);
+  });
+
+  it('snapshots the PostGIS geofence answer on the order', async () => {
+    const res = await rig.service.checkout(USER_ID, CART_ID, body);
+    const geofence = res.complianceCheck.rules.find((r) => r.rule === 'delivery_geofence');
+    expect(geofence?.details).toMatchObject({
+      method: 'postgis',
+      databaseInside: true,
+      rayCastInside: true,
+    });
+    const order = rig.orders.rows.get(res.order.id);
+    expect(order?.complianceCheckPayload).toEqual(res.complianceCheck);
+  });
+});
+
+describe('CheckoutService.checkout — Idempotency-Key (M-4)', () => {
+  let rig: Rig;
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(PINNED_NOW);
+    rig = makeRig();
+    seedHappyPath(rig);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const body = { deliveryAddressId: ADDRESS_ID, driverTipCents: 300 } as const;
+
+  it('binds the key to the order and replays it on retry without a second order or charge', async () => {
+    const first = await rig.service.checkout(USER_ID, CART_ID, body, 'key-1');
+    expect(rig.orders.idempotencyKeys.get(`${USER_ID}:key-1`)).toBe(first.order.id);
+
+    const second = await rig.service.checkout(USER_ID, CART_ID, body, 'key-1');
+
+    expect(second.order.id).toBe(first.order.id);
+    expect(second.paymentIntent).toEqual(first.paymentIntent);
+    expect(second.complianceCheck).toEqual(first.complianceCheck);
+    expect(rig.orders.rows.size).toBe(1);
+    expect(rig.aeropay.createCalls).toHaveLength(1);
+    expect(rig.eventEmitter.emit).toHaveBeenCalledTimes(1);
+  });
+
+  it('replays a declined checkout as 402 without charging again', async () => {
+    rig.aeropay.nextStatus = 'failed';
+    await expect(rig.service.checkout(USER_ID, CART_ID, body, 'key-1')).rejects.toMatchObject({
+      code: 'PAYMENT_DECLINED',
+    });
+    await expect(rig.service.checkout(USER_ID, CART_ID, body, 'key-1')).rejects.toMatchObject({
+      code: 'PAYMENT_DECLINED',
+      statusCode: 402,
+    });
+    expect(rig.aeropay.createCalls).toHaveLength(1);
+  });
+
+  it('resumes a charge the first attempt never recorded, under the same Aeropay key', async () => {
+    // Simulate a first attempt that died after phase 1 committed but before
+    // the charge was recorded (e.g. the process was killed mid-request):
+    // put the payment row back to pending and drop the placement ledger.
+    const first = await rig.service.checkout(USER_ID, CART_ID, body, 'key-1');
+    const row = rig.paymentTransactions.rows[0];
+    if (row === undefined) throw new TypeError('missing payment row');
+    rig.paymentTransactions.rows[0] = {
+      ...row,
+      status: 'initiated',
+      providerRef: `pending:${row.id}`,
+    };
+    rig.ledgerEntries.rows.length = 0;
+
+    const resumed = await rig.service.checkout(USER_ID, CART_ID, body, 'key-1');
+
+    expect(resumed.order.id).toBe(first.order.id);
+    expect(rig.aeropay.createCalls).toHaveLength(2);
+    expect(rig.aeropay.createCalls[1]?.idempotencyKey).toBe(`checkout:${first.order.id}`);
+    // Aeropay coalesced to the same payment.
+    expect(resumed.paymentIntent.providerRef).toBe(first.paymentIntent.providerRef);
+    expect(rig.ledgerEntries.rows).toHaveLength(2);
+  });
+
+  it('rejects reuse of a key for a different checkout (422)', async () => {
+    await rig.service.checkout(USER_ID, CART_ID, body, 'key-1');
+    await expect(
+      rig.service.checkout(USER_ID, CART_ID, { ...body, driverTipCents: 900 }, 'key-1'),
+    ).rejects.toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED', statusCode: 422 });
+  });
+
+  it.each(['', 'has space', 'x'.repeat(256), 'tab\tkey'])(
+    'rejects a malformed key %j (422)',
+    async (key) => {
+      await expect(rig.service.checkout(USER_ID, CART_ID, body, key)).rejects.toMatchObject({
+        code: 'IDEMPOTENCY_KEY_INVALID',
+        statusCode: 422,
+      });
+      expect(rig.orders.rows.size).toBe(0);
+    },
+  );
+
+  it('resolves to the winner when a concurrent request claims the key first', async () => {
+    const winner = await rig.service.checkout(USER_ID, CART_ID, body);
+    seedHappyPath(rig);
+    rig.orders.recordKeyThrows = Object.assign(new Error('duplicate key'), {
+      code: '23505',
+      constraint_name: 'checkout_idempotency_keys_pkey',
+    });
+    rig.orders.onRecordKeyConflict = () => {
+      rig.orders.idempotencyKeys.set(`${USER_ID}:key-1`, winner.order.id);
+    };
+
+    const res = await rig.service.checkout(USER_ID, CART_ID, body, 'key-1');
+
+    expect(res.order.id).toBe(winner.order.id);
+    expect(rig.aeropay.createCalls).toHaveLength(1);
+  });
+
+  it('resolves to the winner when the cart was already consumed by the same key', async () => {
+    const winner = await rig.service.checkout(USER_ID, CART_ID, body);
+    // The cart is gone; a racing duplicate that saw no key at its first
+    // lookup now finds the winner's binding.
+    let lookups = 0;
+    const original = rig.orders.findByCheckoutIdempotencyKey.bind(rig.orders);
+    rig.orders.findByCheckoutIdempotencyKey = (userId, key) => {
+      lookups += 1;
+      if (lookups === 1) return Promise.resolve(null);
+      rig.orders.idempotencyKeys.set(`${USER_ID}:key-1`, winner.order.id);
+      return original(userId, key);
+    };
+
+    const res = await rig.service.checkout(USER_ID, CART_ID, body, 'key-1');
+    expect(res.order.id).toBe(winner.order.id);
+  });
+
+  it('still 404s a missing cart when no order holds the key', async () => {
+    rig.carts.rows.clear();
+    await expect(rig.service.checkout(USER_ID, CART_ID, body, 'key-1')).rejects.toBeInstanceOf(
+      NotFoundError,
+    );
   });
 });

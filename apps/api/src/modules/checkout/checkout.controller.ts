@@ -28,6 +28,12 @@
  * checkout-spam attack surface. A real customer rarely checks out more
  * than once per minute; the limit only bites pathological cases.
  *
+ * Idempotency: an optional `Idempotency-Key` header (1-255 printable ASCII,
+ * scoped to the caller) makes retries safe. A retry with the same key gets
+ * the order the first attempt created (201) or its payment failure (402),
+ * never a second order or charge. Reusing a key for a different checkout is
+ * 422 IDEMPOTENCY_KEY_REUSED.
+ *
  * The endpoint always responds 201 on success (an order was created).
  * 422 maps to a compliance failure or an empty cart; 409 to an inventory
  * shortfall; 410 to an expired cart; 404 to an unowned cart or address.
@@ -37,6 +43,7 @@
 import {
   Body,
   Controller,
+  Headers,
   HttpCode,
   HttpStatus,
   Param,
@@ -65,7 +72,8 @@ export class CheckoutController {
     @CurrentUser() user: AuthenticatedUser,
     @Param('id', new ParseUUIDPipe()) cartId: string,
     @Body() body: CheckoutRequestDto,
+    @Headers('idempotency-key') idempotencyKey: string | undefined,
   ): Promise<CheckoutResponse> {
-    return this.checkout.checkout(user.userId, cartId, body);
+    return this.checkout.checkout(user.userId, cartId, body, idempotencyKey);
   }
 }

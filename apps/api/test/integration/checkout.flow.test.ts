@@ -38,6 +38,8 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import { DRIZZLE_DB } from '../../src/infrastructure/drizzle.module.js';
 import { createCheckoutScopedRepos } from '../../src/modules/checkout/checkout.module.js';
 import { CheckoutService } from '../../src/modules/checkout/checkout.service.js';
+import { OrderTransitionService } from '../../src/modules/orders/order-transition.service.js';
+import { PaymentMethodsService } from '../../src/modules/payments/payment-methods.service.js';
 import { AEROPAY_CLIENT, type AeropayClientLike } from '../../src/modules/payments/tokens.js';
 import { buildTestApp } from '../helpers/build-app.js';
 import {
@@ -78,24 +80,48 @@ class FakeAeropayClient implements AeropayClientLike {
   public readonly createCalls: CreatePaymentInput[] = [];
   public nextStatus: AeropayPaymentStatus = 'initiated';
   public nextThrow: unknown = null;
+  /** How many consecutive calls `nextThrow` applies to. */
+  public throwTimes = 1;
+  /** Runs at the start of every createPayment (observation hook). */
+  public onCreate: (() => Promise<void>) | null = null;
+  public readonly observed: { status: string; provider_ref: string }[] = [];
+  /** Aeropay coalesces requests that share an idempotency key. */
+  private readonly byKey = new Map<string, string>();
   private idSeq = 1;
 
-  createPayment = (input: CreatePaymentInput): Promise<AeropayPayment> => {
+  reset(): void {
+    this.createCalls.length = 0;
+    this.observed.length = 0;
+    this.nextStatus = 'initiated';
+    this.nextThrow = null;
+    this.throwTimes = 1;
+    this.onCreate = null;
+  }
+
+  createPayment = async (input: CreatePaymentInput): Promise<AeropayPayment> => {
     this.createCalls.push(input);
+    if (this.onCreate !== null) await this.onCreate();
     if (this.nextThrow !== null) {
       const err = this.nextThrow;
-      this.nextThrow = null;
-      return Promise.reject(coerceToError(err));
+      this.throwTimes -= 1;
+      if (this.throwTimes <= 0) {
+        this.nextThrow = null;
+        this.throwTimes = 1;
+      }
+      throw coerceToError(err);
     }
-    return Promise.resolve({
-      id: `pay_test_${String(this.idSeq++).padStart(6, '0')}`,
+    const id =
+      this.byKey.get(input.idempotencyKey) ?? `pay_test_${String(this.idSeq++).padStart(6, '0')}`;
+    this.byKey.set(input.idempotencyKey, id);
+    return {
+      id,
       status: this.nextStatus,
       amountCents: input.amountCents,
       bankAccountId: input.bankAccountId,
       customerRef: input.customerRef,
       orderRef: input.orderRef,
       createdAt: new Date(),
-    });
+    };
   };
 
   // Webhook + payment-method paths aren't exercised by /v1/carts/:id/checkout
@@ -237,11 +263,10 @@ describe('/v1/carts/:id/checkout — atomic transaction', () => {
     // overriding AEROPAY_CLIENT in buildTestApp.
     expect(body.paymentIntent.providerRef).toMatch(/^pay_test_\d{6}$/);
     expect(body.paymentIntent.amountCents).toBe(body.order.totalCents);
-    // The checkout service must have forwarded the local
-    // payment_transactions.id as Aeropay's idempotency key so a network
-    // retry coalesces to the same upstream charge.
+    // The charge key is derived from the order id, so every attempt to
+    // charge this order (retry, resume) coalesces to one upstream payment.
     const aeropayCall = aeropay.createCalls.at(-1);
-    expect(aeropayCall?.idempotencyKey).toBe(body.paymentIntent.id);
+    expect(aeropayCall?.idempotencyKey).toBe(`checkout:${body.order.id}`);
     expect(aeropayCall?.bankAccountId).toBe('aeropay-pm-alice');
     expect(aeropayCall?.amountCents).toBe(body.order.totalCents);
     expect(aeropayCall?.customerRef).toBe(SEED_IDS.user.customer1);
@@ -535,14 +560,22 @@ describe('/v1/carts/:id/checkout — PAYMENTS_BYPASS_ENABLED test mode', () => {
         { token: AEROPAY_CLIENT, value: aeropay },
         {
           token: CheckoutService,
-          inject: [DRIZZLE_DB, AEROPAY_CLIENT, EventEmitter2],
-          factory: (db, ap, eventEmitter) =>
+          inject: [
+            DRIZZLE_DB,
+            AEROPAY_CLIENT,
+            EventEmitter2,
+            OrderTransitionService,
+            PaymentMethodsService,
+          ],
+          factory: (db, ap, eventEmitter, transitions, paymentMethods) =>
             new CheckoutService(
               db as Database,
               createCheckoutScopedRepos,
               ap as AeropayClientLike,
               true,
               eventEmitter as EventEmitter2,
+              transitions as OrderTransitionService,
+              paymentMethods as PaymentMethodsService,
             ),
         },
       ],
@@ -639,6 +672,346 @@ describe('/v1/carts/:id/checkout — PAYMENTS_BYPASS_ENABLED test mode', () => {
     expect(await countRows('orders', `user_id = $1`, [SEED_IDS.user.customer1])).toBe(0);
   });
 });
+
+describe('/v1/carts/:id/checkout — audit remediation (H-2, H-3, L-17, M-4, M-5)', () => {
+  let app: NestFastifyApplication;
+  let aeropay: FakeAeropayClient;
+
+  beforeAll(async () => {
+    aeropay = new FakeAeropayClient();
+    app = await buildTestApp({
+      overrides: [{ token: AEROPAY_CLIENT, value: aeropay }],
+    });
+  }, 120_000);
+
+  afterAll(async () => {
+    await app.close();
+  });
+
+  beforeEach(async () => {
+    freezeToBusinessHours();
+    await seedFixtures();
+    await force24HourHours();
+    resetRateLimit(app);
+    aeropay.reset();
+  });
+
+  afterEach(() => {
+    restoreClock();
+  });
+
+  function checkoutReq(
+    token: string,
+    cartId: string,
+    extraHeaders: Record<string, string> = {},
+    payload: Record<string, unknown> = { deliveryAddressId: ALICE_ADDRESS_ID, driverTipCents: 300 },
+  ): ReturnType<NestFastifyApplication['inject']> {
+    return app.inject({
+      method: 'POST',
+      url: `/v1/carts/${cartId}/checkout`,
+      headers: { ...bearer(token), 'content-type': 'application/json', ...extraHeaders },
+      payload,
+    });
+  }
+
+  function aliceToken(): string {
+    return signTokenFor(app, { userId: SEED_IDS.user.customer1, role: 'customer' });
+  }
+
+  it('M-4: the order and an initiated payment row are committed before Aeropay is called', async () => {
+    const token = aliceToken();
+    const cart = await buildCart(app, token, [
+      { listingId: MPLS_NORTHERN_LIGHTS_LISTING_ID, quantity: 1 },
+    ]);
+    // Observed from a separate connection while the charge is in flight:
+    // only committed rows are visible, and no checkout lock blocks the read.
+    aeropay.onCreate = async () => {
+      const rows = await getPool().sql.unsafe<{ status: string; provider_ref: string }[]>(
+        `SELECT pt.status, pt.provider_ref
+           FROM payment_transactions pt JOIN orders o ON o.id = pt.order_id
+          WHERE o.user_id = $1`,
+        [SEED_IDS.user.customer1],
+      );
+      aeropay.observed.push(...rows);
+    };
+
+    const resp = await checkoutReq(token, cart.id);
+    expect(resp.statusCode, resp.body).toBe(201);
+    expect(aeropay.observed).toHaveLength(1);
+    expect(aeropay.observed[0]?.status).toBe('initiated');
+    expect(aeropay.observed[0]?.provider_ref).toMatch(/^pending:/);
+
+    const body = resp.json<CheckoutBody>();
+    const rows = await fetchPaymentTransactionsForOrder(body.order.id);
+    expect(rows[0]?.provider_ref).toBe(body.paymentIntent.providerRef);
+  });
+
+  it('M-4: a declined charge leaves the order in payment_failed via the transition chokepoint', async () => {
+    const token = aliceToken();
+    const cart = await buildCart(app, token, [
+      { listingId: MPLS_NORTHERN_LIGHTS_LISTING_ID, quantity: 1 },
+    ]);
+    aeropay.nextStatus = 'failed';
+
+    const resp = await checkoutReq(token, cart.id);
+    expect(resp.statusCode, resp.body).toBe(402);
+    const err = resp.json<ErrorBody & { error: { details: { orderId: string } } }>();
+    expect(err.error.code).toBe('PAYMENT_DECLINED');
+    const orderId = err.error.details.orderId;
+
+    const order = await fetchOrderStatus(orderId);
+    expect(order).toBe('payment_failed');
+    const history = await countRows(
+      'order_status_history',
+      `order_id = $1 AND to_status = 'payment_failed'`,
+      [orderId],
+    );
+    expect(history).toBe(1);
+    const payments = await fetchPaymentTransactionsForOrder(orderId);
+    expect(payments[0]?.status).toBe('failed');
+    expect(await fetchLedgerForOrder(orderId)).toHaveLength(0);
+  });
+
+  it('M-4: an unknown charge outcome is retried once with the same key, then fails closed', async () => {
+    const token = aliceToken();
+    const cart = await buildCart(app, token, [
+      { listingId: MPLS_NORTHERN_LIGHTS_LISTING_ID, quantity: 1 },
+    ]);
+    aeropay.throwTimes = 2;
+    aeropay.nextThrow = new Error('ECONNRESET');
+
+    const resp = await checkoutReq(token, cart.id);
+    expect(resp.statusCode, resp.body).toBe(502);
+    expect(aeropay.createCalls).toHaveLength(2);
+    expect(aeropay.createCalls[0]?.idempotencyKey).toBe(aeropay.createCalls[1]?.idempotencyKey);
+    const [order] = await getPool().sql.unsafe<{ id: string; status: string }[]>(
+      `SELECT id, status FROM orders WHERE user_id = $1`,
+      [SEED_IDS.user.customer1],
+    );
+    expect(order?.status).toBe('payment_failed');
+  });
+
+  it('M-4: an Idempotency-Key retry returns the same order and never charges twice', async () => {
+    const token = aliceToken();
+    const cart = await buildCart(app, token, [
+      { listingId: MPLS_NORTHERN_LIGHTS_LISTING_ID, quantity: 1 },
+    ]);
+    const headers = { 'idempotency-key': 'retry-abc-123' };
+
+    const first = await checkoutReq(token, cart.id, headers);
+    expect(first.statusCode, first.body).toBe(201);
+    const second = await checkoutReq(token, cart.id, headers);
+    expect(second.statusCode, second.body).toBe(201);
+
+    expect(second.json<CheckoutBody>().order.id).toBe(first.json<CheckoutBody>().order.id);
+    expect(aeropay.createCalls).toHaveLength(1);
+    expect(await countRows('orders', `user_id = $1`, [SEED_IDS.user.customer1])).toBe(1);
+  });
+
+  it('M-4: concurrent duplicates with the same Idempotency-Key produce one order and one charge', async () => {
+    const token = aliceToken();
+    const cart = await buildCart(app, token, [
+      { listingId: MPLS_NORTHERN_LIGHTS_LISTING_ID, quantity: 1 },
+    ]);
+    const headers = { 'idempotency-key': 'concurrent-key-1' };
+
+    const [a, b] = await Promise.all([
+      checkoutReq(token, cart.id, headers),
+      checkoutReq(token, cart.id, headers),
+    ]);
+
+    expect(a.statusCode, a.body).toBe(201);
+    expect(b.statusCode, b.body).toBe(201);
+    expect(a.json<CheckoutBody>().order.id).toBe(b.json<CheckoutBody>().order.id);
+    expect(await countRows('orders', `user_id = $1`, [SEED_IDS.user.customer1])).toBe(1);
+    expect(new Set(aeropay.createCalls.map((c) => c.idempotencyKey)).size).toBe(1);
+  });
+
+  it('M-4: reusing an Idempotency-Key for a different checkout is 422', async () => {
+    const token = aliceToken();
+    const cart = await buildCart(app, token, [
+      { listingId: MPLS_NORTHERN_LIGHTS_LISTING_ID, quantity: 1 },
+    ]);
+    const headers = { 'idempotency-key': 'reuse-key' };
+    expect((await checkoutReq(token, cart.id, headers)).statusCode).toBe(201);
+
+    const reused = await checkoutReq(token, cart.id, headers, {
+      deliveryAddressId: ALICE_ADDRESS_ID,
+      driverTipCents: 900,
+    });
+    expect(reused.statusCode).toBe(422);
+    expect(reused.json<ErrorBody>().error.code).toBe('IDEMPOTENCY_KEY_REUSED');
+  });
+
+  it('M-5: a sync-settled payment gets the settlement ledger, not just a settled status', async () => {
+    const token = aliceToken();
+    const cart = await buildCart(app, token, [
+      { listingId: MPLS_NORTHERN_LIGHTS_LISTING_ID, quantity: 1 },
+    ]);
+    aeropay.nextStatus = 'settled';
+
+    const resp = await checkoutReq(token, cart.id);
+    expect(resp.statusCode, resp.body).toBe(201);
+    const body = resp.json<CheckoutBody>();
+    expect(body.paymentIntent.status).toBe('settled');
+
+    const ledger = await fetchLedgerForOrder(body.order.id);
+    // 2 placement legs plus the settlement distribution legs.
+    expect(ledger.length).toBeGreaterThan(2);
+    const accounts = new Set(ledger.map((r) => r.account_type));
+    expect(accounts.has('dispensary')).toBe(true);
+    const debits = ledger.reduce((acc, r) => acc + Number(r.debit_cents), 0);
+    const credits = ledger.reduce((acc, r) => acc + Number(r.credit_cents), 0);
+    expect(debits).toBe(credits);
+  });
+
+  it.each([
+    ['paused', `status = 'paused'`],
+    ['not accepting orders', `is_accepting_orders = false`],
+    ['soft-deleted', `deleted_at = NOW()`],
+  ])('H-3: a %s dispensary cannot take the order (409)', async (_label, set) => {
+    const token = aliceToken();
+    const cart = await buildCart(app, token, [
+      { listingId: MPLS_NORTHERN_LIGHTS_LISTING_ID, quantity: 1 },
+    ]);
+    await getPool().sql.unsafe(`UPDATE dispensaries SET ${set} WHERE id = $1`, [
+      SEED_IDS.dispensary.mpls,
+    ]);
+
+    const resp = await checkoutReq(token, cart.id);
+    expect(resp.statusCode, resp.body).toBe(409);
+    expect(resp.json<ErrorBody>().error.code).toBe('DISPENSARY_NOT_ACCEPTING_ORDERS');
+    expect(await countRows('orders', `user_id = $1`, [SEED_IDS.user.customer1])).toBe(0);
+    expect(aeropay.createCalls).toHaveLength(0);
+  });
+
+  it('H-3: a listing deactivated after cart-add cannot be checked out (409)', async () => {
+    const token = aliceToken();
+    const cart = await buildCart(app, token, [
+      { listingId: MPLS_NORTHERN_LIGHTS_LISTING_ID, quantity: 1 },
+    ]);
+    await getPool().sql.unsafe(`UPDATE dispensary_listings SET is_active = false WHERE id = $1`, [
+      MPLS_NORTHERN_LIGHTS_LISTING_ID,
+    ]);
+
+    const resp = await checkoutReq(token, cart.id);
+    expect(resp.statusCode, resp.body).toBe(409);
+    expect(resp.json<ErrorBody>().error.code).toBe('LISTING_UNAVAILABLE');
+  });
+
+  it('H-3: a recalled product cannot be checked out (409)', async () => {
+    const token = aliceToken();
+    const cart = await buildCart(app, token, [
+      { listingId: MPLS_NORTHERN_LIGHTS_LISTING_ID, quantity: 1 },
+    ]);
+    await getPool().sql.unsafe(`UPDATE products SET is_active = false WHERE id = $1`, [
+      SEED_IDS.product.northernLights7g,
+    ]);
+
+    const resp = await checkoutReq(token, cart.id);
+    expect(resp.statusCode, resp.body).toBe(409);
+    expect(resp.json<ErrorBody>().error.code).toBe('PRODUCT_UNAVAILABLE');
+  });
+
+  it('H-3: a cannabis listing without a Metrc tag cannot be sold (422)', async () => {
+    const token = aliceToken();
+    const cart = await buildCart(app, token, [
+      { listingId: MPLS_NORTHERN_LIGHTS_LISTING_ID, quantity: 1 },
+    ]);
+    await getPool().sql.unsafe(
+      `UPDATE dispensary_listings SET metrc_package_tag = NULL WHERE id = $1`,
+      [MPLS_NORTHERN_LIGHTS_LISTING_ID],
+    );
+
+    const resp = await checkoutReq(token, cart.id);
+    expect(resp.statusCode, resp.body).toBe(422);
+    expect(resp.json<ErrorBody>().error.code).toBe('COMPLIANCE_PRODUCT_INVALID');
+  });
+
+  it('H-3: cart create is refused at a paused dispensary (409)', async () => {
+    const token = aliceToken();
+    await getPool().sql.unsafe(`UPDATE dispensaries SET status = 'paused' WHERE id = $1`, [
+      SEED_IDS.dispensary.mpls,
+    ]);
+    const resp = await app.inject({
+      method: 'POST',
+      url: '/v1/carts',
+      headers: { ...bearer(token), 'content-type': 'application/json' },
+      payload: { dispensaryId: SEED_IDS.dispensary.mpls },
+    });
+    expect(resp.statusCode).toBe(409);
+    expect(resp.json<ErrorBody>().error.code).toBe('DISPENSARY_NOT_ACCEPTING_ORDERS');
+  });
+
+  it('H-2: an address the server never validated cannot be used (422)', async () => {
+    const token = aliceToken();
+    const cart = await buildCart(app, token, [
+      { listingId: MPLS_NORTHERN_LIGHTS_LISTING_ID, quantity: 1 },
+    ]);
+    await getPool().sql.unsafe(
+      `UPDATE user_addresses SET is_validated = false, validated_at = NULL WHERE id = $1`,
+      [ALICE_ADDRESS_ID],
+    );
+
+    const resp = await checkoutReq(token, cart.id);
+    expect(resp.statusCode, resp.body).toBe(422);
+    expect(resp.json<ErrorBody>().error.code).toBe('ADDRESS_NOT_VALIDATED');
+  });
+
+  it('L-17: the geofence is decided by PostGIS and snapshotted on the order', async () => {
+    const token = aliceToken();
+    const cart = await buildCart(app, token, [
+      { listingId: MPLS_NORTHERN_LIGHTS_LISTING_ID, quantity: 1 },
+    ]);
+
+    const resp = await checkoutReq(token, cart.id);
+    expect(resp.statusCode, resp.body).toBe(201);
+    const body = resp.json<{
+      readonly order: { readonly id: string };
+      readonly complianceCheck: {
+        readonly rules: ReadonlyArray<{
+          readonly rule: string;
+          readonly details: Record<string, unknown>;
+        }>;
+      };
+    }>();
+    const geofence = body.complianceCheck.rules.find((r) => r.rule === 'delivery_geofence');
+    expect(geofence?.details).toMatchObject({ method: 'postgis', databaseInside: true });
+
+    const [row] = await getPool().sql.unsafe<{ payload: string }[]>(
+      `SELECT compliance_check_payload::text AS payload FROM orders WHERE id = $1`,
+      [body.order.id],
+    );
+    expect(row?.payload).toContain('"method": "postgis"');
+  });
+
+  it('L-17: an address outside the polygon in the database fails compliance', async () => {
+    const token = aliceToken();
+    const cart = await buildCart(app, token, [
+      { listingId: MPLS_NORTHERN_LIGHTS_LISTING_ID, quantity: 1 },
+    ]);
+    // Move the stored point to Hudson, WI (still flagged validated so the
+    // geofence, not the address gate, is what rejects it).
+    await getPool().sql.unsafe(
+      `UPDATE user_addresses
+          SET location = ST_SetSRID(ST_MakePoint(-92.7568, 44.9747), 4326)::geography
+        WHERE id = $1`,
+      [ALICE_ADDRESS_ID],
+    );
+
+    const resp = await checkoutReq(token, cart.id);
+    expect(resp.statusCode, resp.body).toBe(422);
+    expect(resp.json<ErrorBody>().error.code).toBe('COMPLIANCE_EVALUATION_FAILED');
+  });
+});
+
+async function fetchOrderStatus(orderId: string): Promise<string | undefined> {
+  const rows = await getPool().sql.unsafe<{ status: string }[]>(
+    `SELECT status FROM orders WHERE id = $1`,
+    [orderId],
+  );
+  return rows[0]?.status;
+}
 
 // ---------------------------------------------------------------------------
 // Helpers — small, test-local, no abstractions hiding what the test is doing.
