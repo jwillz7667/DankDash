@@ -107,6 +107,19 @@ describe('rating aggregation — POST /v1/orders/:id/rate folds driver + dispens
     expect(dispensary.rating_count).toBe(215);
   });
 
+  it('folds exactly once when two ratings race (audit M-28)', async () => {
+    const responses = await Promise.all(
+      [5, 1, 3, 2].map((score) => rate(ORDER_A, { driverRating: score, dispensaryRating: score })),
+    );
+    const codes = responses.map((r) => r.statusCode).sort((a, b) => a - b);
+    expect(codes).toEqual([200, 409, 409, 409]);
+
+    const driver = await driverRating(DRIVER_1_USER_ID);
+    expect(driver.rating_count).toBe(1);
+    const dispensary = await dispensaryRating(SEED_IDS.dispensary.mpls);
+    expect(dispensary.rating_count).toBe(215);
+  });
+
   it('does not touch the driver aggregate when only the dispensary is rated', async () => {
     const res = await rate(ORDER_B, { dispensaryRating: 3 });
     expect(res.statusCode, res.body).toBe(200);
