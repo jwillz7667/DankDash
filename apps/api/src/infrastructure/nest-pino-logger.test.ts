@@ -3,7 +3,7 @@
  * shared pino instance so the @dankdash/config redaction list applies.
  */
 import { createLogger } from '@dankdash/config';
-import { Logger } from '@nestjs/common';
+import { ConsoleLogger, Logger } from '@nestjs/common';
 import { type DestinationStream } from 'pino';
 import { afterEach, describe, expect, it } from 'vitest';
 import { NestPinoLogger, normaliseNestLogCall } from './nest-pino-logger.js';
@@ -33,12 +33,15 @@ function install(): () => Record<string, unknown>[] {
     environment: 'production',
     destination: sink.destination,
   });
+  // An earlier suite in the same fork may have left Nest's boot-time log
+  // buffer attached (NestFactory bufferLogs); write straight through.
+  Logger.flush();
   Logger.overrideLogger(new NestPinoLogger(pino));
   return sink.lines;
 }
 
 afterEach(() => {
-  Logger.overrideLogger(false);
+  Logger.overrideLogger(new ConsoleLogger());
 });
 
 describe('NestPinoLogger', () => {
