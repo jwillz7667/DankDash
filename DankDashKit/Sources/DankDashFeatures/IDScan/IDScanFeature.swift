@@ -36,6 +36,8 @@ public struct IDScanFeature: Sendable {
     public var attempts: Int
     public var errorBanner: String?
     public var route: ActiveRoute?
+    /// `POST /v1/driver/orders/:id/return` in flight.
+    public var isReturningToDispensary: Bool = false
 
     public var id: UUID { orderId }
 
@@ -92,6 +94,7 @@ public struct IDScanFeature: Sendable {
     case errorBannerDismissed
     case contactSupportTapped
     case returnToDispensaryTapped
+    case returnToDispensaryFinished(IDScanErrorBox?)
     case backTapped
 
     case delegate(Delegate)
@@ -107,9 +110,9 @@ public struct IDScanFeature: Sendable {
       /// Driver tapped Contact Support after exhausting retries — the
       /// parent owns the support intent (in-app form, dialer, etc).
       case escalatedContactSupport(orderId: UUID)
-      /// Driver tapped Return to Dispensary — parent should pop to the
-      /// shift home + present a follow-up sheet (or route an ops
-      /// notification — that decision lives at the parent layer).
+      /// The server accepted Return to Dispensary: the order left this
+      /// driver (`DRIVER_RETURNED`) and the driver is free. The parent pops
+      /// to the shift home and refreshes it.
       case escalatedReturnToDispensary(orderId: UUID)
     }
   }
@@ -118,9 +121,14 @@ public struct IDScanFeature: Sendable {
     case startSession
     case sdkLaunch
     case submitResult
+    case returnToDispensary
   }
 
+  /// Sent with the return so ops can see why the bag came back.
+  static let returnReason = "ID verification did not pass at handoff"
+
   @Dependency(\.driverIDScanAPIClient) var idScanAPI
+  @Dependency(\.driverOrdersAPIClient) var ordersAPI
   @Dependency(\.identityVerificationClient) var identityClient
   @Dependency(\.hapticsClient) var haptics
 
@@ -163,8 +171,18 @@ public struct IDScanFeature: Sendable {
         .cancellable(id: CancelID.sdkLaunch, cancelInFlight: true)
 
       case .sessionStarted(.failure(let box)):
-        // Session-start failures are network / configuration issues,
-        // NOT verification failures — banner only, no attempt
+        if box.isAttemptsExhausted {
+          // The server enforces the per-order cap (409
+          // ID_SCAN_ATTEMPTS_EXHAUSTED) whatever this screen's counter
+          // says — e.g. after the app was relaunched. Lock the budget so
+          // only the escalation CTAs remain.
+          state.attempts = max(state.attempts, IDScanFeature.maxAttempts)
+          state.status = .failed(reason: "No verification attempts left for this order.")
+          state.errorBanner = box.userFacingMessage()
+          return .none
+        }
+        // Other session-start failures are network / configuration
+        // issues, NOT verification failures — banner only, no attempt
         // increment. Revert to .notStarted so the driver can tap
         // Begin Scan again.
         state.status = .notStarted
@@ -246,7 +264,34 @@ public struct IDScanFeature: Sendable {
         return .send(.delegate(.escalatedContactSupport(orderId: state.orderId)))
 
       case .returnToDispensaryTapped:
+        // Only offered once the budget is spent; the server transition is
+        // what actually frees the driver and sends the order back, so the
+        // screen waits for it instead of just popping.
+        guard state.shouldShowEscalation, !state.isReturningToDispensary else { return .none }
+        state.isReturningToDispensary = true
+        state.errorBanner = nil
+        let orderId = state.orderId
+        return .run { [ordersAPI] send in
+          do {
+            try await ordersAPI.returnToDispensary(
+              orderId,
+              DriverReturnToDispensaryRequestDTO(reason: IDScanFeature.returnReason)
+            )
+            await send(.returnToDispensaryFinished(nil))
+          } catch {
+            await send(.returnToDispensaryFinished(IDScanErrorBox(error)))
+          }
+        }
+        .cancellable(id: CancelID.returnToDispensary, cancelInFlight: true)
+
+      case .returnToDispensaryFinished(nil):
+        state.isReturningToDispensary = false
         return .send(.delegate(.escalatedReturnToDispensary(orderId: state.orderId)))
+
+      case .returnToDispensaryFinished(.some(let box)):
+        state.isReturningToDispensary = false
+        state.errorBanner = box.userFacingMessage()
+        return .none
 
       case .backTapped:
         return .merge(
@@ -288,6 +333,9 @@ public struct IDScanFeature: Sendable {
 public struct IDScanErrorBox: Error, Equatable, Sendable {
   public enum Kind: Equatable, Sendable {
     case verificationMismatch
+    /// 409 `ID_SCAN_ATTEMPTS_EXHAUSTED`: the server allows no more Veriff
+    /// sessions for this order.
+    case attemptsExhausted
     case transport
     case unauthorized
     case malformed(String)
@@ -310,6 +358,8 @@ public struct IDScanErrorBox: Error, Equatable, Sendable {
       case .server(_, let envelope):
         if envelope.error.code == "ID_SCAN_VERIFICATION_MISMATCH" {
           self.kind = .verificationMismatch
+        } else if envelope.error.code == "ID_SCAN_ATTEMPTS_EXHAUSTED" {
+          self.kind = .attemptsExhausted
         } else {
           self.kind = .server(message: envelope.error.message, code: envelope.error.code)
         }
@@ -328,9 +378,15 @@ public struct IDScanErrorBox: Error, Equatable, Sendable {
     return false
   }
 
+  public var isAttemptsExhausted: Bool {
+    if case .attemptsExhausted = kind { return true }
+    return false
+  }
+
   public func userFacingMessage() -> String {
     switch kind {
     case .verificationMismatch: "Session expired. Tap Re-Scan to start a fresh verification."
+    case .attemptsExhausted: "This order has used all its ID verification attempts. Return it to the dispensary."
     case .transport: "Couldn't reach DankDash. Check your connection."
     case .unauthorized: "Sign in again to continue."
     case .malformed: "Couldn't read the response. Tap Re-Scan to retry."

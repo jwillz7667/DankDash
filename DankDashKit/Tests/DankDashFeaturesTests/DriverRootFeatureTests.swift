@@ -141,10 +141,10 @@ final class DriverRootFeatureTests: XCTestCase {
 
   // MARK: - Deep links across bootstrap
 
-  func test_deepLinkDuringBootstrap_survivesAndReplaysIntoActiveRoute() async {
+  func test_deepLinkDuringBootstrap_survivesAndReplaysIntoOfferSheet() async {
     // Cold-start APNs path: an offer push arrives while the app is still
     // bootstrapping a stored session. It must stash (no gate to pass) and
-    // replay into the active route once the driver record loads.
+    // replay into the offer's accept step once the driver record loads.
     let orderId = UUID(uuidString: "11111111-2222-3333-4444-555555555555")!
     let url = URL(string: "dankdasher://offer/\(orderId.uuidString)")!
     let driver = Self.passedDriver()
@@ -164,6 +164,7 @@ final class DriverRootFeatureTests: XCTestCase {
         getEarnings: { _ in throw DriverAPIError.unimplemented("getEarnings") },
         getShifts: { throw DriverAPIError.unimplemented("getShifts") }
       )
+      $0.offerSubscriptionClient = Self.pendingOffers([Self.offer(orderId: orderId)])
     }
     store.exhaustivity = .off
 
@@ -174,8 +175,9 @@ final class DriverRootFeatureTests: XCTestCase {
     await store.send(.onAppear)
     await store.skipReceivedActions()
 
-    XCTAssertEqual(store.state.screen, .activeRoute)
-    XCTAssertEqual(store.state.activeRoute?.orderId, orderId)
+    XCTAssertEqual(store.state.screen, .shift)
+    XCTAssertNil(store.state.activeRoute, "an offer link never starts the route without accept")
+    XCTAssertEqual(store.state.shift.presentedOffer?.offer.orderId, orderId)
     XCTAssertNil(store.state.pendingDeepLinkURL, "stashed URL consumed on replay")
   }
 
@@ -585,24 +587,46 @@ final class DriverRootFeatureTests: XCTestCase {
     }
   }
 
-  func test_deepLinkReceived_offerURLWhileOnShift_routesToActiveRoute() async {
+  /// L-23: `dankdasher://offer/<id>` used to start the active route with no
+  /// accept call. It now opens the offer's accept sheet.
+  func test_deepLinkReceived_offerURLWhileOnShift_opensOfferAcceptStep() async {
     let orderId = UUID(uuidString: "11111111-2222-3333-4444-555555555555")!
     let url = URL(string: "dankdasher://offer/\(orderId.uuidString)")!
     let store = TestStore(initialState: DriverRootFeature.State(screen: .shift)) {
       DriverRootFeature()
     } withDependencies: {
       Self.disableDependencies(&$0)
+      $0.offerSubscriptionClient = Self.pendingOffers([Self.offer(orderId: orderId)])
     }
     store.exhaustivity = .off
 
     await store.send(.deepLinkReceived(url))
     await store.skipReceivedActions()
-    XCTAssertEqual(store.state.screen, .activeRoute)
-    XCTAssertEqual(store.state.activeRoute?.orderId, orderId)
+    XCTAssertEqual(store.state.screen, .shift)
+    XCTAssertNil(store.state.activeRoute)
+    XCTAssertEqual(store.state.shift.presentedOffer?.offer.orderId, orderId)
     XCTAssertNil(
       store.state.pendingDeepLinkURL,
       "consumed on successful route — must not replay on next bootstrap"
     )
+  }
+
+  func test_deepLinkReceived_offerNoLongerPending_bannersOnShift() async {
+    let orderId = UUID()
+    let url = URL(string: "dankdasher://offer/\(orderId.uuidString)")!
+    let store = TestStore(initialState: DriverRootFeature.State(screen: .shift)) {
+      DriverRootFeature()
+    } withDependencies: {
+      Self.disableDependencies(&$0)
+      $0.offerSubscriptionClient = Self.pendingOffers([])
+    }
+    store.exhaustivity = .off
+
+    await store.send(.deepLinkReceived(url))
+    await store.skipReceivedActions()
+    XCTAssertNil(store.state.activeRoute)
+    XCTAssertNil(store.state.shift.presentedOffer)
+    XCTAssertEqual(store.state.shift.errorBanner, "That offer is no longer available.")
   }
 
   func test_deepLinkReceived_offerURLWhileBootstrapping_stashesUntilShiftLands() async {
@@ -657,13 +681,15 @@ final class DriverRootFeatureTests: XCTestCase {
         getEarnings: { _ in throw DriverAPIError.unimplemented("getEarnings") },
         getShifts: { throw DriverAPIError.unimplemented("getShifts") }
       )
+      $0.offerSubscriptionClient = Self.pendingOffers([Self.offer(orderId: orderId)])
     }
     store.exhaustivity = .off
 
     await store.send(.driverLoaded(.success(driver)))
     await store.skipReceivedActions()
-    XCTAssertEqual(store.state.screen, .activeRoute)
-    XCTAssertEqual(store.state.activeRoute?.orderId, orderId)
+    XCTAssertEqual(store.state.screen, .shift)
+    XCTAssertNil(store.state.activeRoute)
+    XCTAssertEqual(store.state.shift.presentedOffer?.offer.orderId, orderId)
     XCTAssertNil(store.state.pendingDeepLinkURL, "stashed URL consumed on replay")
   }
 
@@ -780,6 +806,39 @@ final class DriverRootFeatureTests: XCTestCase {
     XCTAssertEqual(store.state.activeRoute?.orderId, orderId)
     XCTAssertNil(store.state.idScan)
     XCTAssertNil(store.state.deliveryComplete)
+  }
+
+  /// M-24: leaving the scan screen and coming back used to reset the
+  /// attempt counter to zero.
+  func test_idScanReentry_keepsAttemptsUsedForTheOrder() async {
+    let orderId = UUID()
+    let handoff = DeliveryHandoff(orderId: orderId, passed: false, verificationId: nil, scannedAt: nil)
+    let store = TestStore(
+      initialState: DriverRootFeature.State(
+        screen: .idScan,
+        activeRoute: ActiveRouteFeature.State(orderId: orderId),
+        idScan: IDScanFeature.State(orderId: orderId, idScan: handoff)
+      )
+    ) {
+      DriverRootFeature()
+    } withDependencies: {
+      Self.disableDependencies(&$0)
+    }
+    store.exhaustivity = .off
+
+    // Two failed attempts on the scan screen.
+    await store.send(.idScan(.sdkOutcomeReceived(.error(reason: "camera failed"))))
+    await store.send(.idScan(.sdkOutcomeReceived(.error(reason: "camera failed"))))
+    XCTAssertEqual(store.state.idScanAttemptsByOrder[orderId], 2)
+
+    // Back out, then the route is re-entered and requests the scan again.
+    await store.send(.idScan(.backTapped))
+    await store.skipReceivedActions()
+    XCTAssertNil(store.state.idScan)
+    await store.send(.startActiveRoute(orderId: orderId))
+    await store.send(.activeRoute(.delegate(.requestedIdScan(orderId: orderId, idScan: handoff))))
+
+    XCTAssertEqual(store.state.idScan?.attempts, 2, "re-entry resumes the order's attempt count")
   }
 
   func test_activeRouteRequestedIdScan_routesToIdScan() async {
@@ -1047,6 +1106,28 @@ final class DriverRootFeatureTests: XCTestCase {
     values.hapticsClient = .noop
     values.continuousClock = ImmediateClock()
     values.date = .constant(Date(timeIntervalSince1970: 1_700_000_000))
+  }
+
+  nonisolated private static func offer(orderId: UUID) -> DispatchOffer {
+    DispatchOffer(
+      id: UUID(uuidString: "00000000-0000-0000-0000-0000000000f1")!,
+      orderId: orderId,
+      driverId: UUID(uuidString: "00000000-0000-0000-0000-0000000000d1")!,
+      offeredAt: Date(timeIntervalSince1970: 1_700_000_000),
+      expiresAt: Date(timeIntervalSince1970: 1_700_000_030),
+      payoutEstimateCents: 900,
+      distanceMiles: Decimal(string: "2.4")!,
+      status: .offered,
+      respondedAt: nil,
+      declineReason: nil
+    )
+  }
+
+  nonisolated private static func pendingOffers(_ offers: [DispatchOffer]) -> OfferSubscriptionClient {
+    OfferSubscriptionClient(
+      stream: { AsyncStream { $0.finish() } },
+      fetchPending: { offers }
+    )
   }
 
   nonisolated private static func activeRoute(orderId: UUID) -> ActiveRoute {

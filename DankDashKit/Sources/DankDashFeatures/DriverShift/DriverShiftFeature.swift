@@ -181,6 +181,11 @@ public struct DriverShiftFeature: Sendable {
     // Dispatch offer subscription
     case offerReceived(DispatchOffer)
     case offerStreamFinished
+
+    /// `dankdasher://offer/<orderId>` (a tapped offer push). Opens the
+    /// offer's accept step; it never starts a route by itself.
+    case offerDeepLinkOpened(orderId: UUID)
+    case offerDeepLinkResolved(orderId: UUID, Result<DispatchOffer?, ShiftErrorBox>)
     case presentedOffer(DispatchOfferFeature.Action)
     case offerSheetDismissed
 
@@ -754,6 +759,48 @@ public struct DriverShiftFeature: Sendable {
         // dependency closed the stream). Cleanup is handled by the
         // `.toggleOnlineTapped` / `.shiftEnded` paths; nothing to do
         // here except acknowledge the terminal yield.
+        return .none
+
+      case .offerDeepLinkOpened(let orderId):
+        // Already accepted (e.g. the push was tapped after accepting in
+        // the app): go back to that delivery.
+        if state.driver?.currentOrderId == orderId {
+          return .send(.delegate(.resumeActiveDelivery(orderId: orderId)))
+        }
+        if state.presentedOffer?.offer.orderId == orderId { return .none }
+        // Open-pool order on the board: open its Accept sheet.
+        if let delivery = state.availableDeliveries.first(where: { $0.orderId == orderId }) {
+          return .send(.deliveryPinTapped(delivery))
+        }
+        // Targeted offer: fetch the authoritative pending list. The push
+        // payload is never trusted to mount the sheet on its own.
+        return .run { [offerSubscription] send in
+          do {
+            let offers = try await offerSubscription.fetchPending()
+            let match = offers.first { $0.orderId == orderId }
+            await send(.offerDeepLinkResolved(orderId: orderId, .success(match)))
+          } catch {
+            await send(.offerDeepLinkResolved(orderId: orderId, .failure(ShiftErrorBox(error))))
+          }
+        }
+        .cancellable(id: CancelID.offerFetch, cancelInFlight: true)
+
+      case .offerDeepLinkResolved(_, .success(let offer?)):
+        // The driver tapped this offer explicitly, so it is shown even if
+        // the shift snapshot has not reloaded yet after a cold launch; the
+        // server re-checks eligibility on accept. Never stack sheets.
+        guard state.presentedOffer == nil else { return .none }
+        state.presentedOffer = DispatchOfferFeature.State(offer: offer)
+        return .none
+
+      case .offerDeepLinkResolved(_, .success(nil)):
+        state.errorBanner = "That offer is no longer available."
+        return .none
+
+      case .offerDeepLinkResolved(_, .failure(let box)):
+        state.errorBanner = box.userFacingMessage().isEmpty
+          ? "Couldn't load that offer. Try again."
+          : box.userFacingMessage()
         return .none
 
       case .dispatchEventReceived(let event):

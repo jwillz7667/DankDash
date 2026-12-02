@@ -58,6 +58,12 @@ public struct DriverRootFeature: Sendable {
     public var deliveryComplete: DeliveryCompleteFeature.State?
     public var driverLoadError: String?
 
+    /// Verification attempts used per order. The ID-scan screen is
+    /// recreated every time the route requests it, so its own counter
+    /// used to restart at zero on each re-entry; this ledger seeds it.
+    /// The server's 409 `ID_SCAN_ATTEMPTS_EXHAUSTED` is the real cap.
+    public var idScanAttemptsByOrder: [UUID: Int] = [:]
+
     /// Parsed-but-not-yet-handled deep link. The dispatch-offer push
     /// hand-off in Phase 20 lands here via `dankdasher://offer/<id>`;
     /// Phase 19 wires the surface but the route table is empty, so
@@ -197,6 +203,12 @@ public struct DriverRootFeature: Sendable {
     }
 
     Reduce { state, action in
+      // The ID-scan child has already run for this action (`ifLet` runs
+      // the child first); record its attempt count before any delegate
+      // branch below discards the child state.
+      if case .idScan = action, let scan = state.idScan {
+        state.idScanAttemptsByOrder[scan.orderId] = scan.attempts
+      }
       switch action {
       case .onAppear:
         guard case .bootstrapping = state.screen else { return .none }
@@ -388,6 +400,7 @@ public struct DriverRootFeature: Sendable {
         state.idScan = IDScanFeature.State(
           orderId: orderId,
           idScan: handoff,
+          attempts: state.idScanAttemptsByOrder[orderId] ?? 0,
           route: state.activeRoute?.route
         )
         state.screen = .idScan
@@ -428,18 +441,31 @@ public struct DriverRootFeature: Sendable {
         return .none
 
       case .idScan(.delegate(.dismissed)),
-           .idScan(.delegate(.escalatedContactSupport)),
-           .idScan(.delegate(.escalatedReturnToDispensary)):
+           .idScan(.delegate(.escalatedContactSupport)):
         state.idScan = nil
         state.activeRoute = nil
         state.deliveryComplete = nil
         state.screen = .shift
         return .none
 
+      case .idScan(.delegate(.escalatedReturnToDispensary(let orderId))):
+        // The server recorded DRIVER_RETURNED: the order is no longer
+        // this driver's and the driver is free. Pop home and refetch the
+        // shift so the pill and offer stream reflect it immediately.
+        state.idScanAttemptsByOrder[orderId] = nil
+        state.idScan = nil
+        state.activeRoute = nil
+        state.deliveryComplete = nil
+        state.screen = .shift
+        return .send(.shift(.onAppear))
+
       case .idScan:
         return .none
 
       case .deliveryComplete(.delegate(.completed)):
+        if let orderId = state.deliveryComplete?.orderId {
+          state.idScanAttemptsByOrder[orderId] = nil
+        }
         state.deliveryComplete = nil
         state.idScan = nil
         state.activeRoute = nil
@@ -502,7 +528,10 @@ public struct DriverRootFeature: Sendable {
           // bootstrap path inspects `pendingDeepLinkURL` and re-fires.
           guard state.screen == .shift else { return .none }
           state.pendingDeepLinkURL = nil
-          return .send(.startActiveRoute(orderId: orderId))
+          // An offer link opens the offer's accept step on the shift
+          // home. It used to start the active route directly, skipping
+          // the accept the server requires.
+          return .send(.shift(.offerDeepLinkOpened(orderId: orderId)))
         }
 
       case .deepLinkConsumed:
@@ -546,6 +575,7 @@ public struct DriverRootFeature: Sendable {
     state.activeRoute = nil
     state.idScan = nil
     state.deliveryComplete = nil
+    state.idScanAttemptsByOrder = [:]
     state.pendingDeepLinkURL = nil
     state.screen = .auth
   }

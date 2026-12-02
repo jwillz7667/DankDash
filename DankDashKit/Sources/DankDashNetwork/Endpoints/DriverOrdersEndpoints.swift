@@ -64,6 +64,23 @@ public enum DriverOrdersEndpoints {
     )
   }
 
+  /// Post-custody exit: fires `DRIVER_RETURNED` (from `id_scan_failed`
+  /// and the other states the order machine allows), frees the driver and
+  /// restocks. Used when the ID scan cannot pass, so the cannabis goes
+  /// back to the store instead of staying assigned in a dropoff state.
+  /// Any 2xx body is accepted.
+  public static func returnToDispensary(
+    id: UUID,
+    body: DriverReturnToDispensaryRequestDTO
+  ) -> Endpoint<EmptyResponse> {
+    Endpoint(
+      method: .POST,
+      path: "v1/driver/orders/\(id.uuidString.lowercased())/return",
+      body: AnyEncodableBody(body),
+      requiresAuth: true
+    )
+  }
+
   /// Transitions the order `picked_up → en_route_dropoff` once the
   /// driver leaves the store with the package. The response is the full
   /// refreshed order detail; the reducer flips to the dropoff leg and

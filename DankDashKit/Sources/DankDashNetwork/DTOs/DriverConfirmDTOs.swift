@@ -84,6 +84,17 @@ public struct DriverPickupConfirmRequestDTO: Encodable, Sendable, Equatable {
   }
 }
 
+/// Body for `POST /v1/driver/orders/:id/return` — the post-custody exit
+/// back to the store. `reason` is free text, trimmed and capped at 280
+/// chars like the cancel reason.
+public struct DriverReturnToDispensaryRequestDTO: Encodable, Sendable, Equatable {
+  public let reason: String
+
+  public init(reason: String) {
+    self.reason = String(reason.trimmingCharacters(in: .whitespacesAndNewlines).prefix(280))
+  }
+}
+
 /// Body for `POST /v1/driver/orders/:id/cancel` — the pre-custody
 /// bail-out (`driver_assigned | en_route_pickup → awaiting_driver`).
 /// `reason` is the driver's optional free-text ("car trouble"); capped

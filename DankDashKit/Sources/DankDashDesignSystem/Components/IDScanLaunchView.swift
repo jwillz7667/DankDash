@@ -159,9 +159,11 @@ public struct IDScanLaunchView: View {
     }
   }
 
+  /// Shown once the order's attempts are spent (locally or per the
+  /// server's 409 `ID_SCAN_ATTEMPTS_EXHAUSTED`): no further scan is
+  /// possible, so there is no Re-scan button, only the exits.
   private var escalationStack: some View {
     VStack(spacing: DankSpacing.sm) {
-      escalationButton(title: "Re-scan ID", action: onRetry, isPrimary: false)
       escalationButton(title: "Contact Support", action: onContactSupport, isPrimary: false)
       escalationButton(
         title: "Return to Dispensary",

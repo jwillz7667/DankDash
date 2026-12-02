@@ -494,7 +494,12 @@ final class IDScanFeatureTests: XCTestCase {
     await store.receive(\.delegate.escalatedContactSupport)
   }
 
-  func test_returnToDispensary_firesDelegate() async {
+  /// M-24: Return to Dispensary used to only pop the UI, leaving the order
+  /// assigned in a dropoff state. It now calls the return endpoint and only
+  /// reports success once the server accepted it.
+  func test_returnToDispensary_callsReturnEndpoint_thenFiresDelegate() async {
+    let calls = LockIsolated<[DriverReturnToDispensaryRequestDTO]>([])
+    let orderIds = LockIsolated<[UUID]>([])
     let store = TestStore(
       initialState: IDScanFeature.State(
         orderId: Self.orderId,
@@ -506,10 +511,89 @@ final class IDScanFeatureTests: XCTestCase {
       IDScanFeature()
     } withDependencies: {
       Self.disableDependencies(&$0)
+      $0.driverOrdersAPIClient.returnToDispensary = { orderId, body in
+        orderIds.withValue { $0.append(orderId) }
+        calls.withValue { $0.append(body) }
+      }
+    }
+
+    await store.send(.returnToDispensaryTapped) { $0.isReturningToDispensary = true }
+    await store.receive(\.returnToDispensaryFinished) { $0.isReturningToDispensary = false }
+    await store.receive(\.delegate.escalatedReturnToDispensary)
+
+    XCTAssertEqual(orderIds.value, [Self.orderId])
+    XCTAssertEqual(calls.value, [DriverReturnToDispensaryRequestDTO(reason: IDScanFeature.returnReason)])
+  }
+
+  func test_returnToDispensary_failure_bannersAndStays() async {
+    let envelope = Self.envelope(code: "ORDER_INVALID_TRANSITION", message: "Can't return this order now.")
+    let store = TestStore(
+      initialState: IDScanFeature.State(
+        orderId: Self.orderId,
+        idScan: Self.handoff(passed: false),
+        status: .failed(reason: "didn't pass"),
+        attempts: 3
+      )
+    ) {
+      IDScanFeature()
+    } withDependencies: {
+      Self.disableDependencies(&$0)
+      $0.driverOrdersAPIClient.returnToDispensary = { _, _ in
+        throw APIError.server(status: 422, envelope: envelope)
+      }
+    }
+
+    await store.send(.returnToDispensaryTapped) { $0.isReturningToDispensary = true }
+    await store.receive(\.returnToDispensaryFinished) {
+      $0.isReturningToDispensary = false
+      $0.errorBanner = "Can't return this order now."
+    }
+  }
+
+  func test_returnToDispensary_beforeAttemptsExhausted_isNoOp() async {
+    let store = TestStore(
+      initialState: IDScanFeature.State(
+        orderId: Self.orderId,
+        idScan: Self.handoff(passed: false),
+        attempts: 1
+      )
+    ) {
+      IDScanFeature()
+    } withDependencies: {
+      Self.disableDependencies(&$0)
     }
 
     await store.send(.returnToDispensaryTapped)
-    await store.receive(\.delegate.escalatedReturnToDispensary)
+  }
+
+  /// M-24: the server caps verification sessions per order. Its 409 locks
+  /// the screen into escalation even when the local counter (e.g. after a
+  /// relaunch) still thinks attempts remain.
+  func test_sessionStart_409AttemptsExhausted_locksIntoEscalation() async {
+    let envelope = Self.envelope(code: "ID_SCAN_ATTEMPTS_EXHAUSTED", message: "server copy")
+    let store = TestStore(
+      initialState: IDScanFeature.State(
+        orderId: Self.orderId,
+        idScan: Self.handoff(passed: false)
+      )
+    ) {
+      IDScanFeature()
+    } withDependencies: {
+      Self.disableDependencies(&$0)
+      $0.driverIDScanAPIClient = DriverIDScanAPIClient(
+        startSession: { _ in throw APIError.server(status: 409, envelope: envelope) },
+        submitResult: { _, _ in throw DriverAPIError.unimplemented("submitResult") }
+      )
+    }
+
+    await store.send(.beginScanTapped) { $0.status = .sessionRequested }
+    await store.receive(\.sessionStarted.failure) {
+      $0.attempts = IDScanFeature.maxAttempts
+      $0.status = .failed(reason: "No verification attempts left for this order.")
+      $0.errorBanner = "This order has used all its ID verification attempts. Return it to the dispensary."
+    }
+    XCTAssertTrue(store.state.shouldShowEscalation)
+    XCTAssertFalse(store.state.canBeginScan)
   }
 
   func test_back_firesDismissedDelegate() async {
@@ -731,6 +815,7 @@ final class IDScanFeatureTests: XCTestCase {
   /// binding being touched.
   static func disableDependencies(_ values: inout DependencyValues) {
     values.driverIDScanAPIClient = .unimplemented
+    values.driverOrdersAPIClient = .unimplemented
     values.identityVerificationClient = .unimplemented
     values.hapticsClient = .noop
   }
