@@ -74,6 +74,33 @@ Privileged roles = `manager`, `owner`, `admin`, `superadmin` (budtender, custome
   checkout-web pre-selects it.
 - A handoff `?handoff=` parameter always replaces any existing `dd_checkout` session cookie.
 
+## Checkout, cart and addresses (owner: checkout; consumers: checkout-web, ios)
+
+Added by the checkout work package (findings H-2, H-3, M-4, M-12). No request or response body
+changed shape; these are new headers and error codes clients should handle.
+
+- `POST /v1/carts/:id/checkout` accepts an optional `Idempotency-Key` header (1-255 printable
+  ASCII, scoped to the caller). checkout-web and iOS should send a fresh key per checkout attempt
+  and reuse it on retries. A retry returns the original order (201) or its payment failure (402);
+  reusing a key with a different address or tip is `422 IDEMPOTENCY_KEY_REUSED`; a malformed key
+  is `422 IDEMPOTENCY_KEY_INVALID`.
+- A declined charge is `402 PAYMENT_DECLINED` with `details.orderId`; the order exists in
+  `payment_failed` and the cart is gone. An unknown charge outcome is `502`; the order is also
+  moved to `payment_failed`.
+- New checkout / cart errors: `409 DISPENSARY_NOT_ACCEPTING_ORDERS`, `409 LISTING_UNAVAILABLE`,
+  `409 PRODUCT_UNAVAILABLE`, `422 COMPLIANCE_PRODUCT_INVALID` with
+  `details.reason = 'METRC_PACKAGE_TAG_MISSING'`, `422 ADDRESS_NOT_VALIDATED`,
+  `422 ADDRESS_REGION_NOT_SERVED`. Cart create/add apply the dispensary/listing/product gates too.
+- Every cart-id route answers `410 CART_EXPIRED` once `expiresAt` has passed; the client starts
+  over with `POST /v1/carts`, which returns a fresh empty cart.
+- `POST/PATCH /v1/addresses` geocode server-side and may answer `422` with
+  `ADDRESS_COUNTRY_NOT_SERVED`, `ADDRESS_REGION_NOT_SERVED`, `ADDRESS_NOT_GEOCODABLE`,
+  `ADDRESS_OUT_OF_STATE`, `ADDRESS_IMPRECISE` or `ADDRESS_LOCATION_MISMATCH` (the pin is farther
+  than `GEOCODING_MAX_DRIFT_METERS` from the street address). The stored `location` is the
+  server's geocode. Addresses saved before this change have `isValidated: false` and fail
+  checkout with `ADDRESS_NOT_VALIDATED` until any PATCH re-validates them; iOS should prompt the
+  customer to re-confirm such an address.
+
 ## Push tokens (owner: metrc-workers server side; ios client side)
 
 - `POST /v1/me/push-tokens` response includes the row `id`. Registering a token deactivates any
