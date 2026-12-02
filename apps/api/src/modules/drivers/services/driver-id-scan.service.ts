@@ -44,6 +44,21 @@
  *     order stays in id_scan_pending; the driver can re-launch the
  *     SDK without a new backend session.
  *
+ * Server-side handoff checks (audit 2026-12-02 C-4, H-4, M-24). An
+ * `approved` Veriff decision only proves the document is authentic and
+ * belongs to the person holding it. Before ID_SCAN_PASSED fires, the
+ * decision's `person` block must show the holder is >= 21 on the
+ * America/Chicago calendar date of the decision and that the document
+ * names match the order's customer (see `assessHandoffIdentity`), and the
+ * dispensary must be inside its effective sale window right now (see
+ * `handoff-hours.ts`). Any failure, including missing person data, fires
+ * ID_SCAN_FAILED instead (fail closed), so the order can only be
+ * re-scanned or returned. The parsed document DOB is stored on
+ * `age_verifications.document_dob_value`; DOB and names are never logged.
+ * `startSession` refuses a new Veriff session with 409
+ * ID_SCAN_ATTEMPTS_EXHAUSTED once the order has `MAX_FAILED_ID_SCAN_ATTEMPTS`
+ * failed verifications; the driver's only exit is then the return route.
+ *
  * Status guards live inside the XState machine (`@dankdash/orders`):
  * DRIVER_ID_SCAN_STARTED is only legal from `arrived_at_dropoff`;
  * ID_SCAN_PASSED / ID_SCAN_FAILED are only legal from `id_scan_pending`;
@@ -56,6 +71,7 @@
 import {
   type AgeVerificationsRepository,
   type Database,
+  type DispensariesRepository,
   type Order,
   type OrdersRepository,
   type UsersRepository,
@@ -67,13 +83,41 @@ import {
   type DriverIdScanResultRequest,
   type DriverIdScanSessionResponse,
 } from '../../identity-verification/dto/index.js';
+import { assessHandoffIdentity } from '../../identity-verification/handoff-identity.js';
 import { VeriffClient, type VeriffDecision } from '../../identity-verification/veriff.client.js';
 import { OrderTransitionService } from '../../orders/order-transition.service.js';
+import { isOpenForHandoff } from './handoff-hours.js';
+
+/**
+ * Failed door-scan verifications allowed per order (audit M-24). Counted
+ * server-side from `age_verifications` (one `passed = false` row per
+ * failed Veriff session), so reinstalling the app or re-entering the
+ * screen does not reset it. Pinned in the remediation contracts doc.
+ */
+export const MAX_FAILED_ID_SCAN_ATTEMPTS = 3;
 
 export interface DriverIdScanScopedRepos {
   readonly orders: OrdersRepository;
   readonly users: UsersRepository;
   readonly ageVerifications: AgeVerificationsRepository;
+  readonly dispensaries: DispensariesRepository;
+}
+
+/**
+ * What one Veriff decision means for the door handoff once the server-side
+ * checks ran:
+ *   - `verified`: the identity check itself passed (the `age_verifications`
+ *     row's `passed`).
+ *   - `handoff`: whether the order may advance (`passed` -> ID_SCAN_PASSED,
+ *     `failed` -> ID_SCAN_FAILED, `none` -> stay in id_scan_pending).
+ *   - `reason`: machine-readable failure reason for the audit row and the
+ *     transition payload.
+ */
+interface HandoffOutcome {
+  readonly verified: boolean;
+  readonly handoff: 'passed' | 'failed' | 'none';
+  readonly reason: string | null;
+  readonly dateOfBirth: string | null;
 }
 
 export type DriverIdScanScopedReposFactory = (db: Database) => DriverIdScanScopedRepos;
@@ -85,6 +129,8 @@ export interface DriverIdScanServiceConfig {
    * (the iOS app never sees it). The webhook path is appended here.
    */
   readonly webhookBaseUrl: string;
+  /** Test seam for the sale-hours gate; defaults to the wall clock. */
+  readonly clock?: () => Date;
 }
 
 @Injectable()
@@ -108,6 +154,21 @@ export class DriverIdScanService {
     const customer = await scoped.users.findById(order.userId);
     if (customer === null) {
       throw new NotFoundError('Order customer', order.userId);
+    }
+
+    // Server-side attempt cap (M-24): checked before paying for a new
+    // Veriff session. The client offers only "Return to dispensary" on
+    // this code.
+    const failedAttempts = await scoped.ageVerifications.countFailedForOrder(
+      orderId,
+      'delivery_handoff',
+    );
+    if (failedAttempts >= MAX_FAILED_ID_SCAN_ATTEMPTS) {
+      throw new ConflictError(
+        'ID_SCAN_ATTEMPTS_EXHAUSTED',
+        'the ID scan attempt limit for this order is reached; return the order to the dispensary',
+        { orderId, failedAttempts, maxAttempts: MAX_FAILED_ID_SCAN_ATTEMPTS },
+      );
     }
 
     const person: { firstName?: string; lastName?: string } = {};
@@ -254,9 +315,7 @@ export class DriverIdScanService {
 
     const scoped = this.reposFor(this.db);
     const decisionAt = new Date(decision.decisionAt);
-    const passed = decision.type === 'approved';
-    const failureReason =
-      decision.type === 'declined' || decision.type === 'resubmission' ? decision.reason : null;
+    const outcome = await this.resolveOutcome(scoped, decision, order, decisionAt);
 
     // Step 1: idempotent age_verifications row. The unique constraint on
     // (provider, provider_session_id) makes a duplicate webhook a no-op.
@@ -266,32 +325,29 @@ export class DriverIdScanService {
       orderId: order.id,
       provider: 'veriff',
       providerSessionId: decision.verificationId,
-      passed,
-      passedAt: passed ? decisionAt : null,
-      failureReason: failureReason ?? null,
+      passed: outcome.verified,
+      passedAt: outcome.verified ? decisionAt : null,
+      failureReason: outcome.verified ? null : outcome.reason,
+      documentDobValue: outcome.dateOfBirth,
     });
 
-    // Step 2: short-circuit if the order already settled on the same
-    // outcome. Two webhooks for the same approval should not produce
-    // two `order_id_scan_passed` events.
-    if (order.status === 'id_scan_passed' && passed) return;
-    if (order.status === 'id_scan_failed' && decision.type === 'declined') return;
-    if (order.status === 'delivered') {
-      // Once delivered, no further id-scan transitions are meaningful.
+    // Step 2: only an order still waiting on this scan transitions. A
+    // second delivery of the same decision (webhook racing the SDK
+    // callback) finds the order already settled (id_scan_passed,
+    // id_scan_failed, delivered, ...) and stops at the audit row instead
+    // of tripping the state machine.
+    if (order.status !== 'id_scan_pending') {
+      this.logger.log(
+        { orderId: order.id, verificationId: decision.verificationId, status: order.status },
+        'Veriff decision for an order no longer awaiting a scan — audit row only',
+      );
       return;
     }
 
-    // Step 3: transition the order. Non-terminal Veriff states
-    // (resubmission / expired) keep the order in id_scan_pending —
-    // the driver can re-launch the SDK without a new backend session,
-    // so we just record the audit row and stop.
-    //
-    // ID_SCAN_PASSED / ID_SCAN_FAILED are system events in the auth
-    // matrix (Veriff is the truth source); the driver's identity is
-    // already preserved on the age_verifications row and in the event
-    // payload below. The actor is always system here so the canonical
-    // transition does not reject a driver-relayed pass/fail.
-    if (decision.type === 'approved') {
+    // Step 3: transition. ID_SCAN_PASSED / ID_SCAN_FAILED are system
+    // events in the auth matrix (Veriff plus the server checks are the
+    // truth source); the relaying actor is preserved in the payload.
+    if (outcome.handoff === 'passed') {
       await this.orderTransitions.transition({
         orderId: order.id,
         event: 'ID_SCAN_PASSED',
@@ -312,7 +368,7 @@ export class DriverIdScanService {
       return;
     }
 
-    if (decision.type === 'declined') {
+    if (outcome.handoff === 'failed') {
       await this.orderTransitions.transition({
         orderId: order.id,
         event: 'ID_SCAN_FAILED',
@@ -320,7 +376,7 @@ export class DriverIdScanService {
         payload: {
           verificationId: decision.verificationId,
           decisionAt: decision.decisionAt,
-          reason: decision.reason,
+          reason: outcome.reason,
           code: decision.code,
           relayActorUserId: actorUserId,
           relayActorRole: actorRole,
@@ -339,5 +395,70 @@ export class DriverIdScanService {
       },
       'Veriff decision did not transition order — driver can retry',
     );
+  }
+
+  /**
+   * Turn a Veriff verdict into a handoff outcome. Only `approved` can pass,
+   * and only when the document holder is of age, is the order's customer,
+   * and the dispensary is inside its sale window right now.
+   */
+  private async resolveOutcome(
+    scoped: DriverIdScanScopedRepos,
+    decision: Exclude<VeriffDecision, { readonly type: 'pending' }>,
+    order: Order,
+    decisionAt: Date,
+  ): Promise<HandoffOutcome> {
+    if (decision.type === 'declined') {
+      return { verified: false, handoff: 'failed', reason: decision.reason, dateOfBirth: null };
+    }
+    if (decision.type === 'resubmission') {
+      return { verified: false, handoff: 'none', reason: decision.reason, dateOfBirth: null };
+    }
+    if (decision.type === 'expired') {
+      return { verified: false, handoff: 'none', reason: null, dateOfBirth: null };
+    }
+
+    const customer = await scoped.users.findById(order.userId);
+    const identity = assessHandoffIdentity({
+      document: decision.person,
+      recipient: {
+        firstName: customer?.firstName ?? null,
+        lastName: customer?.lastName ?? null,
+      },
+      decisionAt,
+    });
+    if (!identity.ok) {
+      // Reason only: never the DOB or the names.
+      this.logger.warn(
+        { orderId: order.id, verificationId: decision.verificationId, reason: identity.reason },
+        'Veriff approved the document but the server-side handoff check failed',
+      );
+      return {
+        verified: false,
+        handoff: 'failed',
+        reason: `handoff_${identity.reason}`,
+        dateOfBirth: identity.dateOfBirth,
+      };
+    }
+
+    const dispensary = await scoped.dispensaries.findById(order.dispensaryId);
+    if (!isOpenForHandoff(dispensary, this.now())) {
+      this.logger.warn(
+        { orderId: order.id, dispensaryId: order.dispensaryId },
+        'ID scan passed outside the dispensary sale window — failing the handoff',
+      );
+      return {
+        verified: true,
+        handoff: 'failed',
+        reason: 'outside_sale_hours',
+        dateOfBirth: identity.dateOfBirth,
+      };
+    }
+
+    return { verified: true, handoff: 'passed', reason: null, dateOfBirth: identity.dateOfBirth };
+  }
+
+  private now(): Date {
+    return this.config.clock?.() ?? new Date();
   }
 }

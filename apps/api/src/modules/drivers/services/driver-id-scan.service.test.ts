@@ -18,17 +18,27 @@
  */
 import { ConflictError, NotFoundError } from '@dankdash/types';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { DriverIdScanService, type DriverIdScanScopedRepos } from './driver-id-scan.service.js';
+import {
+  DriverIdScanService,
+  MAX_FAILED_ID_SCAN_ATTEMPTS,
+  type DriverIdScanScopedRepos,
+} from './driver-id-scan.service.js';
 import type {
   OrderTransitionService,
   TransitionRequest,
   TransitionResult,
 } from '../../orders/order-transition.service.js';
-import type { VeriffClient, VeriffDecision } from '../../identity-verification/veriff.client.js';
+import type {
+  VeriffClient,
+  VeriffDecision,
+  VeriffDecisionPerson,
+} from '../../identity-verification/veriff.client.js';
 import type {
   AgeVerification,
   AgeVerificationsRepository,
   Database,
+  DispensariesRepository,
+  Dispensary,
   NewAgeVerification,
   NewOrder,
   Order,
@@ -47,6 +57,13 @@ const SESSION_URL = 'https://magic.veriff.me/v/01935f3d-0000-7000-8000-000000000
 const SESSION_TOKEN = 'tok_test_01935f3d_aa0';
 const WEBHOOK_BASE_URL = 'https://api.dankdash.com';
 const FAKE_DB = {} as Database;
+/** 16:00 America/Chicago (CDT) — inside the seeded 09:00–21:00 window. */
+const OPEN_CLOCK = new Date('2026-05-15T21:00:00.000Z');
+/** 03:00 America/Chicago (CDT) — inside MN's statutory 02:00–08:00 closure. */
+const CLOSED_CLOCK = new Date('2026-05-16T08:00:00.000Z');
+
+/** Document data that matches the seeded customer (Sam Jenkins, adult). */
+const SAM_DOCUMENT = { firstName: 'SAM', lastName: 'JENKINS', dateOfBirth: '1996-01-01' } as const;
 
 const SAMPLE_SNAPSHOT = {
   id: ADDRESS_ID,
@@ -194,8 +211,16 @@ class FakeUsersRepo implements Pick<UsersRepository, 'findById'> {
   }
 }
 
-class FakeAgeVerificationsRepo implements Pick<AgeVerificationsRepository, 'recordIdempotent'> {
+class FakeAgeVerificationsRepo implements Pick<
+  AgeVerificationsRepository,
+  'recordIdempotent' | 'countFailedForOrder'
+> {
   public records: (Omit<NewAgeVerification, 'id'> & { readonly id?: string })[] = [];
+  public failedCount = 0;
+
+  countFailedForOrder(): Promise<number> {
+    return Promise.resolve(this.failedCount);
+  }
 
   recordIdempotent(
     input: Omit<NewAgeVerification, 'id'> & { readonly id?: string },
@@ -220,6 +245,27 @@ class FakeAgeVerificationsRepo implements Pick<AgeVerificationsRepository, 'reco
   }
 }
 
+const OPEN_HOURS = { open: '09:00', close: '21:00' };
+
+class FakeDispensariesRepo implements Pick<DispensariesRepository, 'findById'> {
+  public row: Dispensary | null = {
+    id: DISPENSARY_ID,
+    hoursJson: {
+      mon: OPEN_HOURS,
+      tue: OPEN_HOURS,
+      wed: OPEN_HOURS,
+      thu: OPEN_HOURS,
+      fri: OPEN_HOURS,
+      sat: OPEN_HOURS,
+      sun: OPEN_HOURS,
+    },
+  } as Dispensary;
+
+  findById(): Promise<Dispensary | null> {
+    return Promise.resolve(this.row);
+  }
+}
+
 class FakeVeriffClient {
   public createSessionCalls: Parameters<VeriffClient['createSession']>[0][] = [];
   public getDecisionCalls: string[] = [];
@@ -229,6 +275,7 @@ class FakeVeriffClient {
     orderId: ORDER_ID,
     decisionAt: '2026-05-15T21:00:00.000Z',
     code: 9001,
+    person: SAM_DOCUMENT,
   };
 
   createSession = (
@@ -299,29 +346,36 @@ interface Rig {
   readonly orders: FakeOrdersRepo;
   readonly users: FakeUsersRepo;
   readonly ageVerifications: FakeAgeVerificationsRepo;
+  readonly dispensaries: FakeDispensariesRepo;
   readonly veriff: FakeVeriffClient;
   readonly transitions: FakeOrderTransitionService;
+  readonly clock: { now: Date };
 }
 
 function makeRig(): Rig {
   const orders = new FakeOrdersRepo();
   const users = new FakeUsersRepo();
   const ageVerifications = new FakeAgeVerificationsRepo();
+  const dispensaries = new FakeDispensariesRepo();
   const veriff = new FakeVeriffClient();
   const transitions = new FakeOrderTransitionService(orders);
+  const clock = { now: OPEN_CLOCK };
   const scoped: DriverIdScanScopedRepos = {
     orders: orders as unknown as OrdersRepository,
     users: users as unknown as UsersRepository,
     ageVerifications: ageVerifications as unknown as AgeVerificationsRepository,
+    dispensaries: dispensaries as unknown as DispensariesRepository,
   };
   const service = new DriverIdScanService(
     FAKE_DB,
     () => scoped,
     veriff as unknown as VeriffClient,
     transitions as unknown as OrderTransitionService,
-    { webhookBaseUrl: WEBHOOK_BASE_URL },
+    { webhookBaseUrl: WEBHOOK_BASE_URL, clock: () => clock.now },
   );
-  return { service, orders, users, ageVerifications, veriff, transitions };
+  // The order's customer exists unless a test removes it.
+  users.seed(makeCustomer());
+  return { service, orders, users, ageVerifications, dispensaries, veriff, transitions, clock };
 }
 
 describe('DriverIdScanService.startSession', () => {
@@ -398,7 +452,7 @@ describe('DriverIdScanService.startSession', () => {
 
   it('throws NotFoundError when the customer row is missing', async () => {
     rig.orders.seedForDriver(makeOrder());
-    // No customer seeded.
+    rig.users.rows.clear();
 
     await expect(rig.service.startSession(DRIVER_USER_ID, ORDER_ID)).rejects.toBeInstanceOf(
       NotFoundError,
@@ -413,6 +467,163 @@ describe('DriverIdScanService.startSession', () => {
     await rig.service.startSession(DRIVER_USER_ID, ORDER_ID);
 
     expect(rig.veriff.createSessionCalls[0]!.person).toEqual({});
+  });
+
+  it('refuses a new session with 409 ID_SCAN_ATTEMPTS_EXHAUSTED after 3 failed attempts (M-24)', async () => {
+    rig.orders.seedForDriver(makeOrder({ status: 'id_scan_failed' }));
+    rig.ageVerifications.failedCount = MAX_FAILED_ID_SCAN_ATTEMPTS;
+
+    const promise = rig.service.startSession(DRIVER_USER_ID, ORDER_ID);
+    await expect(promise).rejects.toBeInstanceOf(ConflictError);
+    await expect(promise).rejects.toMatchObject({
+      code: 'ID_SCAN_ATTEMPTS_EXHAUSTED',
+      statusCode: 409,
+    });
+    expect(rig.veriff.createSessionCalls).toHaveLength(0);
+    expect(rig.transitions.calls).toHaveLength(0);
+  });
+
+  it('still allows the third attempt after two failures', async () => {
+    rig.orders.seedForDriver(makeOrder({ status: 'id_scan_failed' }));
+    rig.ageVerifications.failedCount = MAX_FAILED_ID_SCAN_ATTEMPTS - 1;
+
+    await rig.service.startSession(DRIVER_USER_ID, ORDER_ID);
+
+    expect(rig.veriff.createSessionCalls).toHaveLength(1);
+    expect(rig.transitions.calls[0]!.event).toBe('DRIVER_ID_SCAN_RETRY');
+  });
+});
+
+describe('DriverIdScanService server-side handoff checks (C-4, H-4)', () => {
+  let rig: Rig;
+  beforeEach(() => {
+    rig = makeRig();
+    rig.orders.seedForDriver(
+      makeOrder({ status: 'id_scan_pending', deliveryIdScanRef: VERIFICATION_ID }),
+    );
+  });
+
+  function approved(person: VeriffDecisionPerson | null): VeriffDecision {
+    return {
+      type: 'approved',
+      verificationId: VERIFICATION_ID,
+      orderId: ORDER_ID,
+      decisionAt: '2026-05-15T21:00:00.000Z',
+      code: 9001,
+      person,
+    };
+  }
+
+  it('stores the document DOB on the passed audit row', async () => {
+    await rig.service.applyWebhookDecision(approved(SAM_DOCUMENT));
+
+    expect(rig.ageVerifications.records[0]).toMatchObject({
+      passed: true,
+      documentDobValue: '1996-01-01',
+    });
+    expect(rig.transitions.calls[0]!.event).toBe('ID_SCAN_PASSED');
+  });
+
+  it('fails an approved scan of an under-21 document', async () => {
+    await rig.service.applyWebhookDecision(
+      approved({ ...SAM_DOCUMENT, dateOfBirth: '2006-01-01' }),
+    );
+
+    expect(rig.ageVerifications.records[0]).toMatchObject({
+      passed: false,
+      passedAt: null,
+      failureReason: 'handoff_underage',
+      documentDobValue: '2006-01-01',
+    });
+    expect(rig.transitions.calls).toHaveLength(1);
+    expect(rig.transitions.calls[0]!.event).toBe('ID_SCAN_FAILED');
+    expect(rig.transitions.calls[0]!.payload).toMatchObject({ reason: 'handoff_underage' });
+    expect(rig.transitions.calls[0]!.patch).toEqual({ deliveryIdScanPassed: false });
+  });
+
+  it('fails an approved scan of someone else’s ID (name mismatch)', async () => {
+    await rig.service.applyWebhookDecision(
+      approved({ firstName: 'DEREK', lastName: 'OLSON', dateOfBirth: '1990-01-01' }),
+    );
+
+    expect(rig.ageVerifications.records[0]).toMatchObject({
+      passed: false,
+      failureReason: 'handoff_name_mismatch',
+    });
+    expect(rig.transitions.calls[0]!.event).toBe('ID_SCAN_FAILED');
+  });
+
+  it('fails closed when Veriff returns no person data', async () => {
+    await rig.service.applyWebhookDecision(approved(null));
+
+    expect(rig.ageVerifications.records[0]).toMatchObject({
+      passed: false,
+      failureReason: 'handoff_person_missing',
+      documentDobValue: null,
+    });
+    expect(rig.transitions.calls[0]!.event).toBe('ID_SCAN_FAILED');
+  });
+
+  it('fails closed when the customer row has vanished', async () => {
+    rig.users.rows.clear();
+    await rig.service.applyWebhookDecision(approved(SAM_DOCUMENT));
+
+    expect(rig.ageVerifications.records[0]).toMatchObject({
+      passed: false,
+      failureReason: 'handoff_recipient_name_missing',
+    });
+    expect(rig.transitions.calls[0]!.event).toBe('ID_SCAN_FAILED');
+  });
+
+  it('fails the handoff outside the sale window even though the ID verified (H-4)', async () => {
+    rig.clock.now = CLOSED_CLOCK;
+    await rig.service.applyWebhookDecision(approved(SAM_DOCUMENT));
+
+    expect(rig.ageVerifications.records[0]).toMatchObject({
+      passed: true,
+      failureReason: null,
+      documentDobValue: '1996-01-01',
+    });
+    expect(rig.transitions.calls).toHaveLength(1);
+    expect(rig.transitions.calls[0]!.event).toBe('ID_SCAN_FAILED');
+    expect(rig.transitions.calls[0]!.payload).toMatchObject({ reason: 'outside_sale_hours' });
+  });
+
+  it('treats a missing dispensary row as closed', async () => {
+    rig.dispensaries.row = null;
+    await rig.service.applyWebhookDecision(approved(SAM_DOCUMENT));
+
+    expect(rig.transitions.calls[0]!.event).toBe('ID_SCAN_FAILED');
+  });
+
+  it('expired decisions record the audit row without a transition', async () => {
+    await rig.service.applyWebhookDecision({
+      type: 'expired',
+      verificationId: VERIFICATION_ID,
+      orderId: ORDER_ID,
+      decisionAt: '2026-05-15T21:00:00.000Z',
+      code: null,
+    });
+
+    expect(rig.ageVerifications.records[0]).toMatchObject({ passed: false, failureReason: null });
+    expect(rig.transitions.calls).toHaveLength(0);
+  });
+
+  it('a decline for an order already passed is recorded but never re-transitions', async () => {
+    rig.orders.seedForDriver(
+      makeOrder({ status: 'id_scan_passed', deliveryIdScanRef: VERIFICATION_ID }),
+    );
+    await rig.service.applyWebhookDecision({
+      type: 'declined',
+      verificationId: VERIFICATION_ID,
+      orderId: ORDER_ID,
+      decisionAt: '2026-05-15T21:00:00.000Z',
+      reason: 'face_mismatch',
+      code: 9102,
+    });
+
+    expect(rig.ageVerifications.records).toHaveLength(1);
+    expect(rig.transitions.calls).toHaveLength(0);
   });
 });
 
@@ -432,6 +643,7 @@ describe('DriverIdScanService.submitResult', () => {
       orderId: ORDER_ID,
       decisionAt: '2026-05-15T21:00:00.000Z',
       code: 9001,
+      person: SAM_DOCUMENT,
     };
 
     await rig.service.submitResult(DRIVER_USER_ID, ORDER_ID, {
@@ -540,6 +752,7 @@ describe('DriverIdScanService.applyWebhookDecision', () => {
       orderId: ORDER_ID,
       decisionAt: '2026-05-15T21:00:00.000Z',
       code: 9001,
+      person: SAM_DOCUMENT,
     });
 
     expect(rig.ageVerifications.records).toHaveLength(1);
@@ -563,6 +776,7 @@ describe('DriverIdScanService.applyWebhookDecision', () => {
       orderId: ORDER_ID,
       decisionAt: '2026-05-15T21:00:00.000Z',
       code: 9001,
+      person: SAM_DOCUMENT,
     });
 
     expect(rig.ageVerifications.records).toHaveLength(1);
@@ -598,6 +812,7 @@ describe('DriverIdScanService.applyWebhookDecision', () => {
       orderId: ORDER_ID,
       decisionAt: '2026-05-15T21:00:00.000Z',
       code: 9001,
+      person: SAM_DOCUMENT,
     });
 
     expect(rig.ageVerifications.records).toHaveLength(0);
@@ -611,6 +826,7 @@ describe('DriverIdScanService.applyWebhookDecision', () => {
       orderId: ORDER_ID,
       decisionAt: '2026-05-15T21:00:00.000Z',
       code: 9001,
+      person: SAM_DOCUMENT,
     });
 
     expect(rig.ageVerifications.records).toHaveLength(0);
@@ -664,6 +880,7 @@ describe('DriverIdScanService.applyWebhookDecision', () => {
       orderId: ORDER_ID,
       decisionAt: '2026-05-15T21:00:00.000Z',
       code: 9001,
+      person: SAM_DOCUMENT,
     });
 
     expect(rig.ageVerifications.records).toHaveLength(1);
@@ -681,6 +898,7 @@ describe('DriverIdScanService.applyWebhookDecision', () => {
       orderId: null,
       decisionAt: '2026-05-15T21:00:00.000Z',
       code: 9001,
+      person: SAM_DOCUMENT,
     });
 
     expect(rig.orders.findByRefCalls).toEqual([VERIFICATION_ID]);

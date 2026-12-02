@@ -39,6 +39,7 @@ const APPROVED_DECISION: VeriffDecision = {
   orderId: '01935f3d-0000-7000-8000-0000000007b1',
   decisionAt: '2026-05-19T20:30:00.000Z',
   code: 9001,
+  person: { firstName: 'SAM', lastName: 'JENKINS', dateOfBirth: '1996-01-01' },
 };
 
 class FakeVeriffClient {

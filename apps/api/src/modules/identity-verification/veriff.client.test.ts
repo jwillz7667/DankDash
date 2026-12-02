@@ -192,6 +192,12 @@ describe('VeriffClient.getDecision', () => {
           code: 9001,
           vendorData: ORDER_ID,
           decisionTime: '2026-05-15T20:31:00.000Z',
+          person: {
+            firstName: 'ALICE',
+            lastName: 'KIM',
+            dateOfBirth: '1990-05-17',
+            idNumber: null,
+          },
         },
       }),
     );
@@ -218,6 +224,26 @@ describe('VeriffClient.getDecision', () => {
       orderId: ORDER_ID,
       decisionAt: '2026-05-15T20:31:00.000Z',
       code: 9001,
+      person: { firstName: 'ALICE', lastName: 'KIM', dateOfBirth: '1990-05-17' },
+    });
+  });
+
+  it('keeps a partial person block with nulls so the handoff check can fail closed', async () => {
+    const { client } = makeClient(() =>
+      jsonResponse({
+        verification: {
+          id: VERIFICATION_ID,
+          status: 'approved',
+          person: { firstName: 'ALICE', dateOfBirth: null },
+        },
+      }),
+    );
+
+    const decision = await client.getDecision(VERIFICATION_ID);
+
+    expect(decision).toMatchObject({
+      type: 'approved',
+      person: { firstName: 'ALICE', lastName: null, dateOfBirth: null },
     });
   });
 
@@ -346,6 +372,7 @@ describe('VeriffClient.handleWebhook', () => {
       orderId: ORDER_ID,
       decisionAt: '2026-05-15T20:33:00.000Z',
       code: 9001,
+      person: null,
     });
   });
 

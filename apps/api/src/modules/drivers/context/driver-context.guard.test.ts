@@ -68,6 +68,8 @@ function makeDriver(overrides: Partial<Driver> = {}): Driver {
     vehiclePlate: null,
     vehicleColor: null,
     insuranceDocKey: null,
+    licenseDocKey: null,
+    registrationDocKey: null,
     insuranceExpiresAt: null,
     backgroundCheckPassedAt: null,
     backgroundCheckProviderRef: null,
