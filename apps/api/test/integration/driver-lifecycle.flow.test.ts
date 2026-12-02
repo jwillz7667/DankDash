@@ -106,9 +106,10 @@ describe('driver lifecycle remediation (C-1, H-12, H-4, M-24, C-4)', () => {
     await getPool().sql.unsafe(
       `UPDATE drivers
          SET current_location = (SELECT location FROM dispensaries WHERE id = $2::uuid),
-             current_location_updated_at = now()
+             current_location_updated_at = $3::timestamptz
        WHERE id = $1::uuid`,
-      [DRIVER_ID, SEED_IDS.dispensary.mpls],
+      // The app clock is frozen; stamp the fix on the same clock.
+      [DRIVER_ID, SEED_IDS.dispensary.mpls, new Date().toISOString()],
     );
     const claim = await post(`/v1/driver/deliveries/${next}/claim`, {});
     expect(claim.statusCode, claim.body).toBe(200);
@@ -149,10 +150,16 @@ describe('driver lifecycle remediation (C-1, H-12, H-4, M-24, C-4)', () => {
         `UPDATE drivers
            SET current_location = ST_SetSRID(ST_MakePoint(
                  ST_X(d.location::geometry) + $3, ST_Y(d.location::geometry)), 4326)::geography,
-               current_location_updated_at = now() - make_interval(secs => $4)
+               current_location_updated_at = $4::timestamptz
          FROM dispensaries d
          WHERE drivers.id = $1::uuid AND d.id = $2::uuid`,
-        [DRIVER_ID, SEED_IDS.dispensary.mpls, lngOffset, ageSeconds],
+        // Ages are relative to the frozen app clock, not the DB's now().
+        [
+          DRIVER_ID,
+          SEED_IDS.dispensary.mpls,
+          lngOffset,
+          new Date(Date.now() - ageSeconds * 1000).toISOString(),
+        ],
       );
     };
 
