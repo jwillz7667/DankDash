@@ -1013,20 +1013,41 @@ export class OrdersRepository extends BaseRepository {
   }
 
   /**
-   * Record a failed drain emit and schedule the next attempt. Leaves
-   * `dispatched_at` NULL so the row is retried.
+   * Record why a drain emit rejected. Leaves `dispatched_at` NULL and does
+   * not touch `next_attempt_at`, so the row becomes claimable again when the
+   * claim lease taken by `claimUndispatchedTransitions` runs out.
+   *
+   * Defensive only: every production `ORDER_TRANSITIONED_EVENT` listener is
+   * registered with `suppressErrors: true` and catches internally, so
+   * `emitAsync` does not reject in practice. See the drainer's header.
    */
-  async recordTransitionDispatchFailure(
-    eventId: string,
-    error: string,
-    nextAttemptAt: Date,
-  ): Promise<void> {
+  async recordTransitionDispatchFailure(eventId: string, error: string): Promise<void> {
     await this.db
       .update(orderTransitionOutbox)
-      .set({ lastError: error.slice(0, 1000), nextAttemptAt })
+      .set({ lastError: error.slice(0, 1000) })
       .where(
         and(eq(orderTransitionOutbox.id, eventId), isNull(orderTransitionOutbox.dispatchedAt)),
       );
+  }
+
+  /**
+   * Retention for the outbox (audit M-14 follow-up). Deletes up to `limit`
+   * rows that were dispatched before `dispatchedBefore`. Undispatched rows
+   * are never deleted. The outbox is derived delivery state: the audit
+   * record of every transition lives in `order_events` /
+   * `order_status_history`. Returns the number of rows deleted.
+   */
+  async purgeDispatchedTransitions(dispatchedBefore: Date, limit: number): Promise<number> {
+    const doomed = this.db
+      .select({ id: orderTransitionOutbox.id })
+      .from(orderTransitionOutbox)
+      .where(lt(orderTransitionOutbox.dispatchedAt, dispatchedBefore))
+      .limit(limit);
+    const deleted = await this.db
+      .delete(orderTransitionOutbox)
+      .where(inArray(orderTransitionOutbox.id, doomed))
+      .returning({ id: orderTransitionOutbox.id });
+    return deleted.length;
   }
 
   /**
@@ -1143,6 +1164,18 @@ async function restoreInventoryInTx(
     .onConflictDoNothing({ target: orderInventoryRestorations.orderId })
     .returning({ orderId: orderInventoryRestorations.orderId });
   if (marked.length === 0) return false;
+  // Lock the affected listings in primary-key order before updating them.
+  // An `UPDATE … FROM (subquery)` takes row locks in plan order, so two
+  // restores (or a restore and a checkout) over overlapping listings could
+  // lock them in opposite orders and deadlock (40P01). Checkout's
+  // `findManyByIdsForUpdate` locks in the same `ORDER BY id`.
+  await tx.execute(sql`
+    SELECT l.id
+    FROM dispensary_listings AS l
+    WHERE l.id IN (SELECT listing_id FROM order_items WHERE order_id = ${orderId})
+    ORDER BY l.id
+    FOR UPDATE OF l
+  `);
   await tx.execute(sql`
     UPDATE dispensary_listings AS l
     SET quantity_available = l.quantity_available + r.qty,

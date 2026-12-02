@@ -823,6 +823,53 @@ export class DispatchOffersRepository extends BaseRepository {
     return row;
   }
 
+  /**
+   * Issue the order's next live offer (audit L-19). In one transaction:
+   * first flip any of this order's `offered` rows whose `expires_at` has
+   * already passed to `expired`, then insert the new `offered` row.
+   *
+   * The dispatch orchestrator treats an `offered` row past its expiry as
+   * dead and picks the next driver, but the row keeps `status = 'offered'`
+   * until the 10s offer-expiry job flips it. Without the inline flip the
+   * new INSERT would hit `dispatch_offers_one_live_per_order_uq` and the
+   * rotation would stall until that job ran (or for good, if it stalled).
+   * A still-unexpired `offered` row is left alone, so a racing second tick
+   * still gets the unique violation.
+   *
+   * Returns the new offer plus the rows it expired, so the caller can fan
+   * `offer:expired` to those drivers exactly like the expiry job does.
+   */
+  async createLiveOffer(
+    input: Omit<NewDispatchOffer, 'id' | 'status'> & { readonly id?: string },
+    now: Date,
+  ): Promise<{ readonly offer: DispatchOffer; readonly expired: readonly ExpiredOffer[] }> {
+    return this.db.transaction(async (tx) => {
+      const expired = await tx
+        .update(dispatchOffers)
+        .set({ status: 'expired', respondedAt: now })
+        .where(
+          and(
+            eq(dispatchOffers.orderId, input.orderId),
+            eq(dispatchOffers.status, 'offered'),
+            lte(dispatchOffers.expiresAt, now),
+          ),
+        )
+        .returning({
+          id: dispatchOffers.id,
+          orderId: dispatchOffers.orderId,
+          driverId: dispatchOffers.driverId,
+        });
+      const [offer] = await tx
+        .insert(dispatchOffers)
+        .values({ ...input, id: input.id ?? newId(), status: 'offered' })
+        .returning();
+      if (offer === undefined) {
+        throw new RepositoryError('dispatch_offers insert returned no row');
+      }
+      return { offer, expired };
+    });
+  }
+
   async respond(
     id: string,
     status: Exclude<OfferStatus, 'offered'>,

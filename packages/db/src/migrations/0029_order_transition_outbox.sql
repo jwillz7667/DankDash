@@ -29,6 +29,14 @@
 --    column on `orders` keeps the hot orders row (and every Order fixture)
 --    unchanged.
 --
+--    The ledger is shared with the driver-lifecycle package: 0030 creates
+--    the identical table with IF NOT EXISTS for its explicit restore on
+--    DRIVER_RETURNED / STORE_CANCEL. Whichever of 0029 / 0030 a database
+--    applies first owns it, so this statement is IF NOT EXISTS as well
+--    (a database that applied 0030 first must still migrate). See the
+--    "Inventory restoration ledger" section of
+--    docs/audits/2026-12-02-remediation-contracts.md.
+--
 -- 3. ASAP ready_for_pickup sweep index (M-16). The scheduled-release tick
 --    now also re-queues ASAP orders (scheduled_for IS NULL) stuck in
 --    ready_for_pickup past a grace period; this partial index is exactly
@@ -70,7 +78,7 @@ CREATE INDEX "order_transition_outbox_order_idx"
 --> statement-breakpoint
 GRANT SELECT, INSERT, UPDATE ON "order_transition_outbox" TO app_vendor;
 --> statement-breakpoint
-CREATE TABLE "order_inventory_restorations" (
+CREATE TABLE IF NOT EXISTS "order_inventory_restorations" (
   "order_id" uuid PRIMARY KEY NOT NULL REFERENCES "orders" ("id") ON DELETE CASCADE,
   "event_id" uuid NOT NULL,
   "to_status" "order_status" NOT NULL,

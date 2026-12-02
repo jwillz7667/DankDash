@@ -105,3 +105,37 @@ Privileged roles = `manager`, `owner`, `admin`, `superadmin` (budtender, custome
   post-commit and marks the row dispatched; a drain loop emits anything left undispatched.
   Listeners must therefore be idempotent per `(orderId, toStatus, eventId)`.
 - `OrderTransitionedEvent` gains `eventId` (the `order_events` row id).
+
+- Delivery guarantee: at-least-once onto the in-process bus only. The outbox stamps a row
+  dispatched once `emitAsync` resolves. Listeners registered with `suppressErrors: true` (all
+  current ones) own their own retry/backstop; the outbox does not retry them. A listener that
+  needs outbox retry must register with `suppressErrors: false` (Nest defaults it to true) and rethrow; the drain then leaves the row for re-claim after its lease.
+- Ordering is not guaranteed. `order:status_changed` consumers (realtime, iOS, portal) order by
+  `payload.changedAt` and drop envelopes older than the status they already hold.
+- A redelivered `ready_for_pickup` that meets a canceled order (`ORDER_TERMINAL_STATE`) or an
+  already-dispatched one (`ORDER_INVALID_TRANSITION`) is benign for the auto-dispatch listener.
+- Dispatched outbox rows are deleted after 7 days by the API drainer. Undispatched rows are
+  never deleted. The audit trail is `order_events` / `order_status_history`.
+- Every multi-listing row locker takes `dispensary_listings` locks in `ORDER BY id`
+  (checkout `findManyByIdsForUpdate`, the in-transition inventory restore), so overlapping
+  lockers queue instead of deadlocking. New lockers must do the same.
+- The dispatch worker issues offers through `DispatchOffersRepository.createLiveOffer`, which
+  expires the order's lapsed-but-still-`offered` rows in the insert's tx (fanning `offer:expired`)
+  so the one-live-offer index never stalls a rotation.
+
+## Inventory restoration ledger (owners: order-events, driver-lifecycle)
+
+- `order_inventory_restorations` (PK `order_id` FK `orders` ON DELETE CASCADE, `event_id uuid NOT
+NULL`, `to_status order_status NOT NULL`, `restored_at timestamptz NOT NULL DEFAULT now()`;
+  `GRANT SELECT, INSERT … TO app_vendor`) is the one-shot ledger for putting an order's stock
+  back. Both 0029 (order-events, in-transition hook in `OrdersRepository.applyTransition`) and
+  0030 (driver-lifecycle, explicit restore on `DRIVER_RETURNED` / `STORE_CANCEL`) write it with
+  `INSERT … ON CONFLICT (order_id) DO NOTHING` and only restock when the insert produced a row,
+  so the two paths can never double-restock.
+- Both 0029 and 0030 create the table with `CREATE TABLE IF NOT EXISTS` and the identical shape,
+  so either may be applied first. Any change to the shape needs a new migration, not an edit.
+- Neither down migration drops the table: the other migration may still rely on it, and dropping
+  it would re-arm a second restock for every order already restored. It is additive and harmless
+  when unused. Rollback runs in reverse idx order as usual.
+- Restocking writers lock the affected listings in `ORDER BY id` before updating them (see
+  "Order events").

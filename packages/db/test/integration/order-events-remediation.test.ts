@@ -11,8 +11,10 @@
  *   - M-28: `recordRating` is one-shot under concurrency.
  *   - L-19: at most one live (`offered`) dispatch offer per order.
  */
+import { readFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
 import { ConflictError, RepositoryError } from '@dankdash/types';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   DispatchOffersRepository,
   OrdersRepository,
@@ -249,18 +251,75 @@ describe('order-events remediation (0029)', () => {
       const again = await repo.claimUndispatchedTransitions({ now, limit: 10, leaseMs: 30_000 });
       expect(again).toHaveLength(0);
 
-      // A recorded failure reschedules the row and keeps it undispatched.
+      // A recorded failure keeps the row undispatched; it is claimable
+      // again once the lease runs out (no separate backoff schedule).
       const first = ids[0]!;
-      const retryAt = new Date(now.getTime() + 5_000);
-      await repo.recordTransitionDispatchFailure(first, 'boom', retryAt);
+      await repo.recordTransitionDispatchFailure(first, 'boom');
+      for (const id of ids.slice(1)) await repo.markTransitionDispatched(id);
+      const stillLeased = await repo.claimUndispatchedTransitions({
+        now: new Date(now.getTime() + 29_000),
+        limit: 10,
+        leaseMs: 30_000,
+      });
+      expect(stillLeased).toHaveLength(0);
       const retried = await repo.claimUndispatchedTransitions({
-        now: retryAt,
+        now: new Date(now.getTime() + 30_000),
         limit: 10,
         leaseMs: 30_000,
       });
       expect(retried.map((r) => r.id)).toEqual([first]);
       expect(retried[0]!.lastError).toBe('boom');
       expect(retried[0]!.attempts).toBe(2);
+    });
+
+    it('purgeDispatchedTransitions deletes only rows dispatched before the cutoff', async () => {
+      const pool = getPool();
+      const repo = new OrdersRepository(pool.db);
+      const make = async (): Promise<string> => {
+        const orderId = await insertOrder('placed');
+        const applied = await repo.applyTransitionDetailed(orderId, () => ({
+          toStatus: 'accepted',
+          eventType: 'VENDOR_ACCEPT',
+          actorRole: 'vendor',
+        }));
+        return applied.eventId;
+      };
+      const old = await make();
+      const recent = await make();
+      const pending = await make();
+      const cutoff = new Date(Date.now() - 7 * 24 * 3_600_000);
+      await repo.markTransitionDispatched(old, new Date(cutoff.getTime() - 60_000));
+      await repo.markTransitionDispatched(recent, new Date(cutoff.getTime() + 60_000));
+
+      const purged = await repo.purgeDispatchedTransitions(cutoff, 10_000);
+
+      expect(purged).toBeGreaterThanOrEqual(1);
+      const left = await pool.sql<{ id: string }[]>`
+        SELECT id FROM order_transition_outbox WHERE id IN (${old}, ${recent}, ${pending})
+      `;
+      expect(new Set(left.map((r) => r.id))).toEqual(new Set([recent, pending]));
+      // The audit rows are untouched.
+      const audit = await pool.sql`SELECT 1 FROM order_events WHERE id = ${old}`;
+      expect(audit).toHaveLength(1);
+    });
+
+    it('purgeDispatchedTransitions honours the batch limit', async () => {
+      const pool = getPool();
+      const repo = new OrdersRepository(pool.db);
+      const cutoff = new Date(Date.now() - 7 * 24 * 3_600_000);
+      for (let i = 0; i < 3; i += 1) {
+        const orderId = await insertOrder('placed');
+        const applied = await repo.applyTransitionDetailed(orderId, () => ({
+          toStatus: 'accepted',
+          eventType: 'VENDOR_ACCEPT',
+          actorRole: 'vendor',
+        }));
+        await repo.markTransitionDispatched(applied.eventId, new Date(cutoff.getTime() - 1_000));
+      }
+
+      expect(await repo.purgeDispatchedTransitions(cutoff, 2)).toBe(2);
+      expect(await repo.purgeDispatchedTransitions(cutoff, 2)).toBe(1);
+      expect(await repo.purgeDispatchedTransitions(cutoff, 2)).toBe(0);
     });
   });
 
@@ -320,6 +379,131 @@ describe('order-events remediation (0029)', () => {
 
       expect(second.inventoryRestored).toBe(false);
       expect(await qtyOf(l1!.id)).toBe(before + 5);
+    });
+
+    it('locks the restored listings in id order before updating them', async () => {
+      const pool = getPool();
+      const [low, high] = await pickListings(2);
+      const orderId = await insertOrder('placed');
+      // Make physical/insertion order disagree with id order: the lower
+      // listing gets a fresh tuple version (scanned after the higher one)
+      // and the higher listing's line is inserted first.
+      await pool.sql`UPDATE dispensary_listings SET updated_at = now() WHERE id = ${low!.id}`;
+      await addItem(orderId, high!.id, 1);
+      await addItem(orderId, low!.id, 1);
+      const beforeLow = await qtyOf(low!.id);
+      const beforeHigh = await qtyOf(high!.id);
+
+      let releaseLow: () => void = () => undefined;
+      const lowHeld = new Promise<void>((resolve) => {
+        releaseLow = resolve;
+      });
+      let lowLocked: () => void = () => undefined;
+      const lowLockedP = new Promise<void>((resolve) => {
+        lowLocked = resolve;
+      });
+      // Another transaction holds the LOWER listing.
+      const holder = pool.sql.begin(async (tx) => {
+        await tx`SELECT id FROM dispensary_listings WHERE id = ${low!.id} FOR UPDATE`;
+        lowLocked();
+        await lowHeld;
+      });
+      await lowLockedP;
+
+      const restore = new OrdersRepository(pool.db).applyTransitionDetailed(orderId, () => ({
+        toStatus: 'canceled',
+        eventType: 'CUSTOMER_CANCEL',
+        actorRole: 'customer',
+      }));
+
+      // Wait until the restore is blocked on a row lock.
+      await vi.waitFor(
+        async () => {
+          const waiting = await pool.sql<{ n: number }[]>`
+            SELECT count(*)::int AS n FROM pg_stat_activity
+            WHERE wait_event_type = 'Lock' AND query ILIKE '%dispensary_listings%'
+          `;
+          expect(waiting[0]!.n).toBeGreaterThan(0);
+        },
+        { timeout: 10_000, interval: 50 },
+      );
+
+      // Ordered locking means the restore stopped at the lower id and has
+      // NOT taken the higher listing yet: a third tx can grab it at once.
+      const probe = await pool.sql.begin(async (tx) => {
+        const rows = await tx<{ id: string }[]>`
+          SELECT id FROM dispensary_listings WHERE id = ${high!.id} FOR UPDATE NOWAIT
+        `;
+        return rows.length;
+      });
+      expect(probe).toBe(1);
+
+      releaseLow();
+      await holder;
+      const applied = await restore;
+      expect(applied.inventoryRestored).toBe(true);
+      expect(await qtyOf(low!.id)).toBe(beforeLow + 1);
+      expect(await qtyOf(high!.id)).toBe(beforeHigh + 1);
+    });
+
+    it('concurrent restores over overlapping listings all commit (no deadlock)', async () => {
+      const pool = getPool();
+      const [a, b, c] = await pickListings(3);
+      const layouts = [
+        [a!, b!, c!],
+        [c!, b!, a!],
+        [b!, c!, a!],
+        [c!, a!, b!],
+        [a!, c!, b!],
+        [b!, a!, c!],
+      ];
+      const before = {
+        a: await qtyOf(a!.id),
+        b: await qtyOf(b!.id),
+        c: await qtyOf(c!.id),
+      };
+      const orderIds: string[] = [];
+      for (const layout of layouts) {
+        const orderId = await insertOrder('placed');
+        for (const listing of layout) await addItem(orderId, listing.id, 1);
+        orderIds.push(orderId);
+      }
+
+      const results = await Promise.all(
+        orderIds.map((orderId) =>
+          new OrdersRepository(pool.db).applyTransitionDetailed(orderId, () => ({
+            toStatus: 'canceled',
+            eventType: 'CUSTOMER_CANCEL',
+            actorRole: 'customer',
+          })),
+        ),
+      );
+
+      expect(results.every((r) => r.inventoryRestored)).toBe(true);
+      expect(await qtyOf(a!.id)).toBe(before.a + layouts.length);
+      expect(await qtyOf(b!.id)).toBe(before.b + layouts.length);
+      expect(await qtyOf(c!.id)).toBe(before.c + layouts.length);
+    });
+
+    it('the ledger DDL in 0029 is idempotent when 0030 created the table first', async () => {
+      const pool = getPool();
+      const file = await readFile(
+        fileURLToPath(
+          new URL('../../src/migrations/0029_order_transition_outbox.sql', import.meta.url),
+        ),
+        'utf8',
+      );
+      const statements = file
+        .split('--> statement-breakpoint')
+        .map((stmt) => stmt.trim())
+        .filter((stmt) => stmt.includes('"order_inventory_restorations"'));
+      expect(statements.length).toBeGreaterThanOrEqual(2);
+      // The table already exists (this database has 0029 applied, exactly as
+      // one that applied 0030 first would). Re-running the ledger DDL must
+      // not fail with "relation already exists".
+      for (const stmt of statements) {
+        await expect(pool.sql.unsafe(stmt)).resolves.toBeDefined();
+      }
     });
 
     it('does not touch stock on non-restoring transitions', async () => {
@@ -462,6 +646,81 @@ describe('order-events remediation (0029)', () => {
       // Once the first is no longer live, a new offer is allowed.
       await offers.respond(first.id, 'expired', new Date());
       await expect(offers.create({ ...base, driverId: d2!.id })).resolves.toBeDefined();
+    });
+
+    it('createLiveOffer expires a lapsed-but-unflipped offer and inserts in one tx', async () => {
+      const pool = getPool();
+      const offers = new DispatchOffersRepository(pool.db);
+      const orderId = await insertOrder('awaiting_driver');
+      const drivers = await pool.sql<{ id: string }[]>`SELECT id FROM drivers ORDER BY id LIMIT 2`;
+      const [d1, d2] = drivers;
+      const now = new Date();
+      // Lapsed 5s ago, but the offer-expiry job has not flipped it.
+      const lapsed = await offers.create({
+        orderId,
+        driverId: d1!.id,
+        offeredAt: new Date(now.getTime() - 35_000),
+        expiresAt: new Date(now.getTime() - 5_000),
+        payoutEstimateCents: 500,
+        distanceMiles: '1.00',
+        status: 'offered',
+      });
+
+      const created = await offers.createLiveOffer(
+        {
+          orderId,
+          driverId: d2!.id,
+          offeredAt: now,
+          expiresAt: new Date(now.getTime() + 30_000),
+          payoutEstimateCents: 500,
+          distanceMiles: '1.00',
+        },
+        now,
+      );
+
+      expect(created.offer.status).toBe('offered');
+      expect(created.offer.driverId).toBe(d2!.id);
+      expect(created.expired).toEqual([{ id: lapsed.id, orderId, driverId: d1!.id }]);
+      const after = await offers.findById(lapsed.id);
+      expect(after?.status).toBe('expired');
+      expect(after?.respondedAt?.getTime()).toBe(now.getTime());
+    });
+
+    it('createLiveOffer still refuses while an unexpired offer is live', async () => {
+      const pool = getPool();
+      const offers = new DispatchOffersRepository(pool.db);
+      const orderId = await insertOrder('awaiting_driver');
+      const drivers = await pool.sql<{ id: string }[]>`SELECT id FROM drivers ORDER BY id LIMIT 2`;
+      const [d1, d2] = drivers;
+      const now = new Date();
+      const live = await offers.create({
+        orderId,
+        driverId: d1!.id,
+        offeredAt: now,
+        expiresAt: new Date(now.getTime() + 30_000),
+        payoutEstimateCents: 500,
+        distanceMiles: '1.00',
+        status: 'offered',
+      });
+
+      let caught: unknown;
+      try {
+        await offers.createLiveOffer(
+          {
+            orderId,
+            driverId: d2!.id,
+            offeredAt: now,
+            expiresAt: new Date(now.getTime() + 30_000),
+            payoutEstimateCents: 500,
+            distanceMiles: '1.00',
+          },
+          now,
+        );
+      } catch (err) {
+        caught = err;
+      }
+      expect(isPgUniqueViolation(caught, 'dispatch_offers_one_live_per_order_uq')).toBe(true);
+      expect((await offers.findById(live.id))?.status).toBe('offered');
     });
   });
 });
