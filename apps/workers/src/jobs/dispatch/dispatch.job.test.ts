@@ -18,6 +18,7 @@ import {
   type DispatchOffer,
   type DispatchOffersRepository,
   type DriversRepository,
+  type ExpiredOffer,
   type NewDispatchOffer,
   type Order,
   type OrdersRepository,
@@ -180,18 +181,24 @@ function makeFakes(args: {
   const findCandidates = vi.fn().mockResolvedValue(args.candidates ?? []);
   const listForOrder = vi.fn().mockResolvedValue(args.history ?? []);
   const createOffer = vi.fn(
-    (input: NewDispatchOffer): Promise<DispatchOffer> =>
+    (
+      input: Omit<NewDispatchOffer, 'status'>,
+      _now: Date,
+    ): Promise<{ offer: DispatchOffer; expired: readonly ExpiredOffer[] }> =>
       Promise.resolve({
-        id: 'offer-new',
-        orderId: input.orderId,
-        driverId: input.driverId,
-        offeredAt: input.offeredAt ?? NOW,
-        expiresAt: input.expiresAt,
-        payoutEstimateCents: input.payoutEstimateCents,
-        distanceMiles: input.distanceMiles,
-        status: input.status ?? 'offered',
-        respondedAt: null,
-        declineReason: null,
+        offer: {
+          id: 'offer-new',
+          orderId: input.orderId,
+          driverId: input.driverId,
+          offeredAt: input.offeredAt ?? NOW,
+          expiresAt: input.expiresAt,
+          payoutEstimateCents: input.payoutEstimateCents,
+          distanceMiles: input.distanceMiles,
+          status: 'offered',
+          respondedAt: null,
+          declineReason: null,
+        },
+        expired: [],
       }),
   );
 
@@ -200,7 +207,10 @@ function makeFakes(args: {
     drivers: {
       findDispatchCandidatesNearDispensary: findCandidates,
     } as unknown as DriversRepository,
-    dispatchOffers: { listForOrder, create: createOffer } as unknown as DispatchOffersRepository,
+    dispatchOffers: {
+      listForOrder,
+      createLiveOffer: createOffer,
+    } as unknown as DispatchOffersRepository,
     listInStatus,
     applyTransition,
     findCandidates,
@@ -272,9 +282,9 @@ describe('runDispatchJob', () => {
       driverId: 'driver-1',
       payoutEstimateCents: 1000,
       distanceMiles: '1.00',
-      status: 'offered',
       offeredAt: NOW,
     });
+    expect(fakes.createOffer.mock.calls[0]?.[1]).toBe(NOW);
     expect(offerArg.expiresAt.getTime()).toBe(
       NOW.getTime() + DEFAULT_ATTEMPT_PARAMS.perDriverBudgetMs,
     );
@@ -399,6 +409,79 @@ describe('runDispatchJob', () => {
     expect(summary.offered).toBe(1);
     expect(summary.errors).toBe(0);
     expect(fakes.createOffer).toHaveBeenCalledTimes(1);
+  });
+
+  it('rotates past a lapsed offer the expiry job has not flipped yet (audit L-19)', async () => {
+    const order = makeOrder({ deliveryFeeCents: 800, driverTipCents: 200 });
+    // Still `offered` in the DB, but past its expiry: the orchestrator
+    // treats it as dead and picks the next driver.
+    const lapsed: DispatchOffer = {
+      id: 'offer-lapsed',
+      orderId: 'order-1',
+      driverId: 'driver-1',
+      offeredAt: new Date(NOW.getTime() - 40_000),
+      expiresAt: new Date(NOW.getTime() - 10_000),
+      payoutEstimateCents: 1000,
+      distanceMiles: '1.00',
+      status: 'offered',
+      respondedAt: null,
+      declineReason: null,
+    };
+    const fakes = makeFakes({
+      awaitingOrders: [order],
+      candidates: [
+        makeCandidate({ driverId: 'driver-1' }),
+        makeCandidate({ driverId: 'driver-2' }),
+      ],
+      history: [lapsed],
+    });
+    fakes.createOffer.mockImplementationOnce((input: Omit<NewDispatchOffer, 'status'>) =>
+      Promise.resolve({
+        offer: {
+          ...lapsed,
+          id: 'offer-new',
+          driverId: input.driverId,
+          offeredAt: NOW,
+          expiresAt: input.expiresAt,
+        },
+        expired: [{ id: 'offer-lapsed', orderId: 'order-1', driverId: 'driver-1' }],
+      }),
+    );
+    const publish = vi.fn().mockResolvedValue('1700000000000-0');
+    const ids = ['env-expired', 'env-new'];
+    const { logger } = makeLogger();
+
+    const summary = await runDispatchJob({
+      now: NOW,
+      deps: {
+        orders: fakes.orders,
+        drivers: fakes.drivers,
+        dispatchOffers: fakes.dispatchOffers,
+        logger: logger as never,
+        offerPublisher: { publish, idGen: () => ids.shift() ?? 'env-x' },
+      },
+    });
+
+    expect(summary.offered).toBe(1);
+    expect(summary.waited).toBe(0);
+    expect(fakes.createOffer).toHaveBeenCalledTimes(1);
+    expect((fakes.createOffer.mock.calls[0]?.[0] as NewDispatchOffer).driverId).toBe('driver-2');
+    expect(fakes.createOffer.mock.calls[0]?.[1]).toBe(NOW);
+    const types = publish.mock.calls.map((c) => (c[0] as { event: { type: string } }).event.type);
+    expect(types).toEqual(['offer:expired', 'offer:new']);
+    expect(publish.mock.calls[0]?.[0]).toMatchObject({
+      id: 'env-expired',
+      source: 'workers',
+      event: {
+        type: 'offer:expired',
+        payload: {
+          offerId: 'offer-lapsed',
+          orderId: 'order-1',
+          driverId: 'driver-1',
+          expiredAt: NOW.toISOString(),
+        },
+      },
+    });
   });
 
   it('does not create a new offer when a live offer is in flight', async () => {
