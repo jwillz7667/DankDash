@@ -72,8 +72,7 @@ final class SignUpFeatureTests: XCTestCase {
           XCTAssertEqual(request.dateOfBirth, "2000-05-01")
           XCTAssertEqual(request.password, "longenough123")
           return RegisterResponseDTO(user: user, tokens: tokens)
-        },
-        verifyMfa: { _ in throw APIError.configuration("not used") }
+        }
       )
       $0.tokenStore = TokenStore(
         loadAccess: { nil },
@@ -108,8 +107,7 @@ final class SignUpFeatureTests: XCTestCase {
     } withDependencies: {
       $0.authAPIClient = AuthAPIClient(
         login: { _ in throw APIError.configuration("not used") },
-        register: { _ in throw APIError.server(status: 409, envelope: envelope) },
-        verifyMfa: { _ in throw APIError.configuration("not used") }
+        register: { _ in throw APIError.server(status: 409, envelope: envelope) }
       )
       $0.tokenStore = .inMemory
     }

@@ -6,7 +6,9 @@ import DankDashNetwork
 /// Email + password login. The three response branches the backend
 /// produces (authenticated, mfa_required, server error) map onto three
 /// reducer transitions: post the tokens via delegate, push the MFA
-/// prompt, or surface the server message.
+/// prompt, or surface the server message. The MFA prompt submits by
+/// re-POSTing `/v1/auth/login` with `mfaCode` (the server's documented
+/// second step), never `/v1/auth/mfa/verify`.
 @Reducer
 public struct LoginFeature: Sendable {
   @ObservableState
@@ -55,7 +57,7 @@ public struct LoginFeature: Sendable {
     case loginTapped
     case mfaVerifyTapped
     case loginResponse(Result<LoginResponseDTO, APIErrorBox>)
-    case mfaResponse(Result<MfaVerifyResponseDTO, APIErrorBox>)
+    case mfaResponse(Result<LoginResponseDTO, APIErrorBox>)
     case delegate(Delegate)
 
     @CasePathable
@@ -102,13 +104,20 @@ public struct LoginFeature: Sendable {
         }
 
       case .mfaVerifyTapped:
-        guard let challengeId = state.mfaChallengeId, state.canSubmitMfa else { return .none }
+        // MFA login completes on the login endpoint itself: re-send the
+        // same credentials with the TOTP code. The challenge id only marks
+        // that the server asked for a code; it is not part of the request.
+        guard state.canSubmitMfa else { return .none }
         state.isSubmitting = true
         state.mfaError = nil
-        let request = MfaVerifyRequestDTO(challengeId: challengeId, code: state.mfaCode)
+        let request = LoginRequestDTO(
+          email: state.email.lowercased(),
+          password: state.password,
+          mfaCode: state.mfaCode
+        )
         return .run { send in
           do {
-            let response = try await auth.verifyMfa(request)
+            let response = try await auth.login(request)
             await send(.mfaResponse(.success(response)))
           } catch {
             await send(.mfaResponse(.failure(APIErrorBox(error))))
@@ -136,15 +145,24 @@ public struct LoginFeature: Sendable {
 
       case .mfaResponse(.success(let response)):
         state.isSubmitting = false
-        let tokenPair = response.tokens
-        let user = response.user
-        return .run { send in
-          await tokens.persist(tokenPair)
-          await send(.delegate(.authenticated(user: user, tokens: tokenPair)))
+        switch response {
+        case let .authenticated(user, tokenPair):
+          return .run { send in
+            await tokens.persist(tokenPair)
+            await send(.delegate(.authenticated(user: user, tokens: tokenPair)))
+          }
+        case let .mfaRequired(challengeId, _):
+          // The server asked for a code again: the one we sent was not
+          // accepted as a second factor. Stay on the code step.
+          state.mfaChallengeId = challengeId
+          state.mfaCode = ""
+          state.mfaError = "That code didn't work. Try again."
+          return .none
         }
 
       case .mfaResponse(.failure(let box)):
         state.isSubmitting = false
+        state.mfaCode = ""
         state.mfaError = box.userFacingMessage(default: "That code didn't work. Try again.")
         return .none
 

@@ -22,8 +22,7 @@ final class LoginFeatureTests: XCTestCase {
           XCTAssertEqual(request.password, "longenough123")
           return .authenticated(user: user, tokens: tokenPair)
         },
-        register: { _ in throw APIError.configuration("not used") },
-        verifyMfa: { _ in throw APIError.configuration("not used") }
+        register: { _ in throw APIError.configuration("not used") }
       )
       $0.tokenStore = TokenStore(
         loadAccess: { nil },
@@ -51,8 +50,7 @@ final class LoginFeatureTests: XCTestCase {
         login: { _ in
           .mfaRequired(challengeId: "chal_abc123", challengeExpiresAt: "2026-05-20T13:00:00Z")
         },
-        register: { _ in throw APIError.configuration("not used") },
-        verifyMfa: { _ in throw APIError.configuration("not used") }
+        register: { _ in throw APIError.configuration("not used") }
       )
       $0.tokenStore = .inMemory
     }
@@ -73,8 +71,7 @@ final class LoginFeatureTests: XCTestCase {
     } withDependencies: {
       $0.authAPIClient = AuthAPIClient(
         login: { _ in throw APIError.unauthorized },
-        register: { _ in throw APIError.configuration("not used") },
-        verifyMfa: { _ in throw APIError.configuration("not used") }
+        register: { _ in throw APIError.configuration("not used") }
       )
       $0.tokenStore = .inMemory
     }
@@ -99,8 +96,7 @@ final class LoginFeatureTests: XCTestCase {
     } withDependencies: {
       $0.authAPIClient = AuthAPIClient(
         login: { _ in throw APIError.server(status: 423, envelope: envelope) },
-        register: { _ in throw APIError.configuration("not used") },
-        verifyMfa: { _ in throw APIError.configuration("not used") }
+        register: { _ in throw APIError.configuration("not used") }
       )
       $0.tokenStore = .inMemory
     }
@@ -112,14 +108,18 @@ final class LoginFeatureTests: XCTestCase {
     }
   }
 
-  func test_mfaVerifySuccess_persistsTokens_emitsDelegate() async {
+  /// M-21: the second factor is submitted by re-POSTing the login endpoint
+  /// with `mfaCode`, carrying the same credentials. Nothing goes to
+  /// `/v1/auth/mfa/verify` (which is authenticated and returns 204).
+  func test_mfaVerify_resendsLoginWithMfaCode_persistsTokens_emitsDelegate() async {
     let user = Self.sampleUser
     let tokenPair = Self.sampleTokens
     let persistedTokens = TokensRecorder()
+    let loginRequests = LockIsolated<[LoginRequestDTO]>([])
 
     let store = TestStore(
       initialState: LoginFeature.State(
-        email: "user@example.com",
+        email: "User@Example.com",
         password: "longenough123",
         mfaChallengeId: "chal_abc123"
       )
@@ -127,13 +127,11 @@ final class LoginFeatureTests: XCTestCase {
       LoginFeature()
     } withDependencies: {
       $0.authAPIClient = AuthAPIClient(
-        login: { _ in throw APIError.configuration("not used") },
-        register: { _ in throw APIError.configuration("not used") },
-        verifyMfa: { request in
-          XCTAssertEqual(request.challengeId, "chal_abc123")
-          XCTAssertEqual(request.code, "123456")
-          return MfaVerifyResponseDTO(user: user, tokens: tokenPair)
-        }
+        login: { request in
+          loginRequests.withValue { $0.append(request) }
+          return .authenticated(user: user, tokens: tokenPair)
+        },
+        register: { _ in throw APIError.configuration("not used") }
       )
       $0.tokenStore = TokenStore(
         loadAccess: { nil },
@@ -148,8 +146,71 @@ final class LoginFeatureTests: XCTestCase {
     await store.receive(\.mfaResponse.success) { $0.isSubmitting = false }
     await store.receive(\.delegate.authenticated)
 
+    XCTAssertEqual(
+      loginRequests.value,
+      [LoginRequestDTO(email: "user@example.com", password: "longenough123", mfaCode: "123456")]
+    )
     let captured = await persistedTokens.value
     XCTAssertEqual(captured, tokenPair)
+  }
+
+  func test_mfaVerify_rejectedCode_staysOnCodeStepWithError() async {
+    let envelope = ErrorEnvelope(error: .init(
+      code: "AUTH_MFA_INVALID",
+      message: "That code is not valid."
+    ))
+    let store = TestStore(
+      initialState: LoginFeature.State(
+        email: "user@example.com",
+        password: "longenough123",
+        mfaChallengeId: "chal_abc123",
+        mfaCode: "000000"
+      )
+    ) {
+      LoginFeature()
+    } withDependencies: {
+      $0.authAPIClient = AuthAPIClient(
+        login: { _ in throw APIError.server(status: 401, envelope: envelope) },
+        register: { _ in throw APIError.configuration("not used") }
+      )
+      $0.tokenStore = .inMemory
+    }
+
+    await store.send(.mfaVerifyTapped) { $0.isSubmitting = true }
+    await store.receive(\.mfaResponse.failure) {
+      $0.isSubmitting = false
+      $0.mfaCode = ""
+      $0.mfaError = "That code is not valid."
+    }
+  }
+
+  func test_mfaVerify_serverAsksAgain_keepsChallengeAndSurfacesError() async {
+    let store = TestStore(
+      initialState: LoginFeature.State(
+        email: "user@example.com",
+        password: "longenough123",
+        mfaChallengeId: "chal_abc123",
+        mfaCode: "123456"
+      )
+    ) {
+      LoginFeature()
+    } withDependencies: {
+      $0.authAPIClient = AuthAPIClient(
+        login: { _ in
+          .mfaRequired(challengeId: "chal_next", challengeExpiresAt: "2026-05-20T13:00:00Z")
+        },
+        register: { _ in throw APIError.configuration("not used") }
+      )
+      $0.tokenStore = .inMemory
+    }
+
+    await store.send(.mfaVerifyTapped) { $0.isSubmitting = true }
+    await store.receive(\.mfaResponse.success) {
+      $0.isSubmitting = false
+      $0.mfaChallengeId = "chal_next"
+      $0.mfaCode = ""
+      $0.mfaError = "That code didn't work. Try again."
+    }
   }
 
   func test_mfaCodeChanged_stripsNonDigits() async {

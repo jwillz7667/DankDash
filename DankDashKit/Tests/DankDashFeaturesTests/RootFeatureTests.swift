@@ -70,8 +70,7 @@ final class RootFeatureTests: XCTestCase {
     } withDependencies: {
       $0.authAPIClient = AuthAPIClient(
         login: { _ in .authenticated(user: user, tokens: tokens) },
-        register: { _ in throw APIError.configuration("not used") },
-        verifyMfa: { _ in throw APIError.configuration("not used") }
+        register: { _ in throw APIError.configuration("not used") }
       )
       $0.tokenStore = .inMemory
     }
@@ -102,8 +101,7 @@ final class RootFeatureTests: XCTestCase {
     } withDependencies: {
       $0.authAPIClient = AuthAPIClient(
         login: { _ in throw APIError.configuration("not used") },
-        register: { _ in RegisterResponseDTO(user: user, tokens: tokens) },
-        verifyMfa: { _ in throw APIError.configuration("not used") }
+        register: { _ in RegisterResponseDTO(user: user, tokens: tokens) }
       )
       $0.tokenStore = .inMemory
     }
