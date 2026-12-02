@@ -9,6 +9,7 @@ import {
   pgTable,
   smallint,
   text,
+  primaryKey,
   timestamp,
   uuid,
 } from 'drizzle-orm/pg-core';
@@ -240,6 +241,40 @@ export const orderStatusHistory = pgTable(
     // PK + partition declared in raw migration SQL.
   ],
 );
+
+/**
+ * Client-supplied `Idempotency-Key` values from `POST /v1/carts/:id/checkout`
+ * (migration 0036, audit M-4). One row per (customer, key), written in the
+ * same transaction that creates the order, so a retried checkout resolves to
+ * the order the first attempt created instead of creating (and charging) a
+ * second one. Kept out of `orders` so the order row shape is unchanged.
+ */
+export const checkoutIdempotencyKeys = pgTable(
+  'checkout_idempotency_keys',
+  {
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    idempotencyKey: text('idempotency_key').notNull(),
+    orderId: uuid('order_id')
+      .notNull()
+      .unique('checkout_idempotency_keys_order_uq')
+      .references(() => orders.id, { onDelete: 'cascade' }),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({
+      name: 'checkout_idempotency_keys_pkey',
+      columns: [table.userId, table.idempotencyKey],
+    }),
+    check(
+      'checkout_idempotency_keys_key_len',
+      sql`char_length(${table.idempotencyKey}) BETWEEN 1 AND 255`,
+    ),
+  ],
+);
+
+export type CheckoutIdempotencyKey = typeof checkoutIdempotencyKeys.$inferSelect;
 
 export type Order = typeof orders.$inferSelect;
 export type NewOrder = typeof orders.$inferInsert;

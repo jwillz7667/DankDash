@@ -3,6 +3,7 @@ import { and, asc, desc, eq, gte, inArray, lt, lte, not, or, sql } from 'drizzle
 import { type OrderStatus } from '../schema/enums.js';
 import { users } from '../schema/identity.js';
 import {
+  checkoutIdempotencyKeys,
   orderEvents,
   orderItems,
   orders,
@@ -17,6 +18,23 @@ import {
   type OrderStatusHistoryRow,
 } from '../schema/orders.js';
 import { BaseRepository, newId } from './base.js';
+import { isUniqueViolation } from './pg-errors.js';
+
+/**
+ * Name of the global UNIQUE constraint on `orders.short_code` (declared inline
+ * in 0000_init, so Postgres named it `<table>_<column>_key`).
+ */
+export const ORDERS_SHORT_CODE_CONSTRAINT = 'orders_short_code_key';
+
+/** Primary key of `checkout_idempotency_keys` (user_id, idempotency_key), 0036. */
+export const CHECKOUT_IDEMPOTENCY_KEY_CONSTRAINT = 'checkout_idempotency_keys_pkey';
+
+/**
+ * Attempts budget for {@link OrdersRepository.createWithUniqueShortCode}.
+ * With 32^6 codes the per-attempt collision probability stays negligible for
+ * years of volume; exhausting it means the generator or the table is broken.
+ */
+export const SHORT_CODE_MAX_ATTEMPTS = 8;
 
 /**
  * Vendor-portal queue projection — an order row enriched with the
@@ -238,22 +256,89 @@ export class OrdersRepository extends BaseRepository {
   }
 
   /**
-   * Collision check for the short-code generator. Asks only about the live
-   * 30-day window (the spec's collision-uniqueness scope) so the index hit
-   * is on `orders_placed_at` rather than a sequential scan of every
-   * `short_code` ever issued. `orders.short_code` carries a UNIQUE index
-   * so an exact-match probe is a single index lookup either way; the
-   * `placed_at >= since` clause keeps the result honest about the time
-   * window in case a future archival strategy moves cold orders to a
-   * separate table and the UNIQUE index narrows with it.
+   * Collision check for the short-code generator. Matches the scope of the
+   * `orders.short_code` UNIQUE constraint exactly: the constraint is global
+   * (every order ever placed), so the probe is global too. A narrower probe
+   * (the old 30-day window) let a recycled code reach the INSERT and fail
+   * the whole checkout with a 500 (audit L-13).
    */
-  async shortCodeExistsSince(shortCode: string, since: Date): Promise<boolean> {
+  async shortCodeExists(shortCode: string): Promise<boolean> {
     const [row] = await this.db
       .select({ one: sql<number>`1` })
       .from(orders)
-      .where(and(eq(orders.shortCode, shortCode), gte(orders.placedAt, since)))
+      .where(eq(orders.shortCode, shortCode))
       .limit(1);
     return row !== undefined;
+  }
+
+  /**
+   * Customer-scoped lookup of the order a checkout `Idempotency-Key` already
+   * produced. `null` when this user has never used the key.
+   */
+  async findByCheckoutIdempotencyKey(userId: string, key: string): Promise<Order | null> {
+    const [row] = await this.db
+      .select({ order: orders })
+      .from(checkoutIdempotencyKeys)
+      .innerJoin(orders, eq(orders.id, checkoutIdempotencyKeys.orderId))
+      .where(
+        and(
+          eq(checkoutIdempotencyKeys.userId, userId),
+          eq(checkoutIdempotencyKeys.idempotencyKey, key),
+        ),
+      )
+      .limit(1);
+    return row?.order ?? null;
+  }
+
+  /**
+   * Binds a checkout `Idempotency-Key` to the order it created. Call inside
+   * the checkout transaction, right after the order INSERT. A concurrent
+   * checkout that already claimed the key makes this throw a unique violation
+   * on {@link CHECKOUT_IDEMPOTENCY_KEY_CONSTRAINT}; the caller rolls back and
+   * resolves the key to the winner's order instead.
+   */
+  async recordCheckoutIdempotencyKey(userId: string, key: string, orderId: string): Promise<void> {
+    await this.db.insert(checkoutIdempotencyKeys).values({ userId, idempotencyKey: key, orderId });
+  }
+
+  /**
+   * Inserts an order with a freshly generated, globally unique short code.
+   *
+   * Each candidate is probed with {@link shortCodeExists} first (cheap, and
+   * it keeps the common path free of failed INSERTs). The probe alone is not
+   * enough: a concurrent checkout can commit the same code between the probe
+   * and our INSERT. The INSERT therefore runs in a SAVEPOINT, and a unique
+   * violation on the short-code constraint rolls back just that savepoint
+   * and retries with a new code, leaving the caller's transaction usable.
+   * Any other error (including a violation of a different constraint, such
+   * as the checkout idempotency key) propagates unchanged.
+   */
+  async createWithUniqueShortCode(
+    input: Omit<NewOrder, 'id' | 'shortCode'> & { readonly id?: string },
+    generate: () => string,
+    maxAttempts: number = SHORT_CODE_MAX_ATTEMPTS,
+  ): Promise<Order> {
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      const shortCode = generate();
+      if (await this.shortCodeExists(shortCode)) continue;
+      try {
+        return await this.db.transaction(async (savepoint) => {
+          const [row] = await savepoint
+            .insert(orders)
+            .values({ ...input, id: input.id ?? newId(), shortCode })
+            .returning();
+          if (row === undefined) throw new RepositoryError('orders insert returned no row');
+          return row;
+        });
+      } catch (err) {
+        if (isUniqueViolation(err, ORDERS_SHORT_CODE_CONSTRAINT)) continue;
+        throw err;
+      }
+    }
+    throw new RepositoryError(
+      `orders.createWithUniqueShortCode: no unique short code after ${String(maxAttempts)} attempts`,
+      { maxAttempts },
+    );
   }
 
   async listForUser(userId: string, limit = 50): Promise<readonly Order[]> {

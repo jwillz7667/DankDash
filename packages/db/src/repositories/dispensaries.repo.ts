@@ -136,6 +136,26 @@ export class DispensariesRepository extends BaseRepository {
     return rows.map((row) => inflateDispensary(row));
   }
 
+  /**
+   * Authoritative delivery geofence: `ST_Contains(delivery_polygon, point)`
+   * evaluated by PostGIS. Checkout runs this inside its transaction and feeds
+   * the result to the compliance engine's geofence rule, so the snapshotted
+   * evaluation reflects the database answer rather than the engine's JS
+   * ray-casting fallback (audit L-17). `false` when the dispensary row does
+   * not exist.
+   */
+  async deliveryPolygonContains(dispensaryId: string, point: GeoPoint): Promise<boolean> {
+    const pointExpr = pointToSql(point);
+    const [row] = await this.db
+      .select({
+        inside: sql<boolean>`ST_Contains(${dispensaries.deliveryPolygon}::geometry, ${pointExpr}::geometry)`,
+      })
+      .from(dispensaries)
+      .where(eq(dispensaries.id, dispensaryId))
+      .limit(1);
+    return row?.inside === true;
+  }
+
   async listDeliveringTo(point: GeoPoint): Promise<readonly Dispensary[]> {
     const pointExpr = pointToSql(point);
     const rows = await this.db

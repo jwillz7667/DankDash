@@ -140,6 +140,20 @@ export class PromoRedemptionsRepository extends BaseRepository {
     return row;
   }
 
+  /**
+   * Releases the redemption an order consumed. Called when checkout's charge
+   * is declined and the order moves to `payment_failed`, so the customer's
+   * per-user cap and the promo's global cap are not burned by an order that
+   * never got paid for. Returns the number of rows removed (0 or 1; the
+   * `promo_redemptions_order_uq` UNIQUE allows at most one per order).
+   */
+  async deleteForOrder(orderId: string): Promise<number> {
+    const result = await this.db
+      .delete(promoRedemptions)
+      .where(eq(promoRedemptions.orderId, orderId));
+    return result.count;
+  }
+
   /** Total redemptions of a promo across all users. */
   async countForPromo(promoId: string): Promise<number> {
     const [row] = await this.db

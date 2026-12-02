@@ -200,6 +200,37 @@ export class PaymentTransactionsRepository extends BaseRepository {
     return row;
   }
 
+  /**
+   * Conditional update for a row still in `initiated`. Checkout persists the
+   * row as `initiated` before it calls the payment provider (no row lock is
+   * held across that HTTP call), then records the provider's answer here.
+   * The `status = 'initiated'` guard makes the write first-wins: a retried
+   * checkout that raced the original, or a webhook that already advanced the
+   * row, gets `null` back and must re-read instead of clobbering it.
+   */
+  async completeInitiated(
+    id: string,
+    patch: Pick<NewPaymentTransaction, 'status'> &
+      Partial<
+        Pick<
+          NewPaymentTransaction,
+          | 'providerRef'
+          | 'authorizedAt'
+          | 'failedAt'
+          | 'failureCode'
+          | 'failureReason'
+          | 'rawResponse'
+        >
+      >,
+  ): Promise<PaymentTransaction | null> {
+    const [row] = await this.db
+      .update(paymentTransactions)
+      .set({ ...patch, updatedAt: new Date() })
+      .where(and(eq(paymentTransactions.id, id), eq(paymentTransactions.status, 'initiated')))
+      .returning();
+    return row ?? null;
+  }
+
   async updateStatus(
     id: string,
     status: PaymentStatus,

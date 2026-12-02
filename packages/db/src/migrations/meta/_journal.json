@@ -155,6 +155,13 @@
       "when": 1751472000001,
       "tag": "0026_user_favorites",
       "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "7",
+      "when": 1764633600036,
+      "tag": "0036_checkout_hardening",
+      "breakpoints": true
     }
   ]
 }

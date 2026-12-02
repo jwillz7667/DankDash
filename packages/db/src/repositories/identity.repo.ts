@@ -244,12 +244,36 @@ export class UserAddressesRepository extends BaseRepository {
    * row (location parsed back into a GeoPoint), or `null` if no row matches —
    * the caller decides whether that means 404 or cross-user RLS reject.
    * `setDefault` is the only path for flipping `is_default`.
+   *
+   * Validation flag (audit H-2): pass `verification` when the API has just
+   * geocoded the patched address server-side; the row is then stamped
+   * `is_validated = true`. Without it, any change to a location-bearing
+   * field (street, city, region, ZIP, country, coordinates) clears the flag,
+   * so an unverified edit can never inherit an earlier verification.
    */
-  async update(id: string, patch: UpdateUserAddressPatch): Promise<UserAddress | null> {
+  async update(
+    id: string,
+    patch: UpdateUserAddressPatch,
+    verification?: { readonly validatedAt: Date },
+  ): Promise<UserAddress | null> {
     const { location, ...rest } = patch;
+    const touchesLocation =
+      location !== undefined ||
+      patch.line1 !== undefined ||
+      patch.city !== undefined ||
+      patch.region !== undefined ||
+      patch.postalCode !== undefined ||
+      patch.country !== undefined;
+    const validation =
+      verification !== undefined
+        ? { isValidated: true, validatedAt: verification.validatedAt }
+        : touchesLocation
+          ? { isValidated: false, validatedAt: null }
+          : {};
     const payload = {
       ...rest,
       ...(location !== undefined ? { location: pointToSql(location) } : {}),
+      ...validation,
       updatedAt: new Date(),
     };
     const [updated] = await this.db

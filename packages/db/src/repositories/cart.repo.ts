@@ -1,6 +1,7 @@
 import { RepositoryError } from '@dankdash/types';
-import { and, eq, lt, sql } from 'drizzle-orm';
+import { and, eq, gt, lte, sql } from 'drizzle-orm';
 import {
+  CART_LINE_QUANTITY_MAX,
   cartItems,
   carts,
   type Cart,
@@ -80,11 +81,26 @@ export class CartsRepository extends BaseRepository {
     return result.count > 0;
   }
 
-  async findActiveForUserAndDispensary(userId: string, dispensaryId: string): Promise<Cart | null> {
+  /**
+   * The caller's live cart for a dispensary. Expired rows (`expires_at <=
+   * now`) are invisible here: a cart past its TTL is dead even before the
+   * sweeper deletes it, so it is never handed back for reuse (audit M-12).
+   */
+  async findActiveForUserAndDispensary(
+    userId: string,
+    dispensaryId: string,
+    now: Date = new Date(),
+  ): Promise<Cart | null> {
     const [row] = await this.db
       .select()
       .from(carts)
-      .where(and(eq(carts.userId, userId), eq(carts.dispensaryId, dispensaryId)))
+      .where(
+        and(
+          eq(carts.userId, userId),
+          eq(carts.dispensaryId, dispensaryId),
+          gt(carts.expiresAt, now),
+        ),
+      )
       .limit(1);
     return row ?? null;
   }
@@ -100,11 +116,31 @@ export class CartsRepository extends BaseRepository {
    * see a 500 surface on a perfectly benign UI double-call.
    */
   async createOrGetActive(userId: string, dispensaryId: string): Promise<Cart> {
-    const existing = await this.findActiveForUserAndDispensary(userId, dispensaryId);
+    const now = new Date();
+    const existing = await this.findActiveForUserAndDispensary(userId, dispensaryId, now);
     if (existing !== null) return existing;
+    // An expired cart still occupies the (user_id, dispensary_id) unique slot
+    // until the sweeper reaps it. Delete it (conditionally: only while it is
+    // still expired, so a concurrent writer's fresh row is never touched) so
+    // the customer starts from an empty cart instead of resurrecting stale
+    // lines and stale prices.
+    await this.db
+      .delete(carts)
+      .where(
+        and(
+          eq(carts.userId, userId),
+          eq(carts.dispensaryId, dispensaryId),
+          lte(carts.expiresAt, now),
+        ),
+      );
     const [inserted] = await this.db
       .insert(carts)
-      .values({ id: newId(), userId, dispensaryId } satisfies NewCart)
+      .values({
+        id: newId(),
+        userId,
+        dispensaryId,
+        expiresAt: new Date(now.getTime() + CART_TTL_MS),
+      } satisfies NewCart)
       .onConflictDoNothing({ target: [carts.userId, carts.dispensaryId] })
       .returning();
     if (inserted !== undefined) return inserted;
@@ -112,7 +148,7 @@ export class CartsRepository extends BaseRepository {
     // same predicate. If we still get null something has corrupted the
     // unique-constraint invariant; the typed RepositoryError surfaces
     // that as a 500 rather than a silent retry loop.
-    const reread = await this.findActiveForUserAndDispensary(userId, dispensaryId);
+    const reread = await this.findActiveForUserAndDispensary(userId, dispensaryId, now);
     if (reread === null) {
       throw new RepositoryError(
         'carts.createOrGetActive: insert conflict but no row visible on re-read',
@@ -127,8 +163,8 @@ export class CartsRepository extends BaseRepository {
    * caller can project it without a second round trip — DB clock vs app
    * clock drift on the order of seconds is irrelevant for a 4-hour TTL.
    * Returns `null` when the id no longer exists (a concurrent delete
-   * raced past this update), which the service surfaces as 404 to keep
-   * the response consistent with a missing-cart read.
+   * raced past this update) OR the cart has already expired: an expired
+   * cart is dead and activity must never resurrect it (audit M-12).
    */
   async touch(id: string): Promise<Cart | null> {
     const now = new Date();
@@ -136,7 +172,7 @@ export class CartsRepository extends BaseRepository {
     const [row] = await this.db
       .update(carts)
       .set({ updatedAt: now, expiresAt })
-      .where(eq(carts.id, id))
+      .where(and(eq(carts.id, id), gt(carts.expiresAt, now)))
       .returning();
     return row ?? null;
   }
@@ -145,8 +181,8 @@ export class CartsRepository extends BaseRepository {
    * Attach or clear the applied promo and touch the TTL in one statement,
    * returning the refreshed row. `promoCodeId = null` removes the promo. Like
    * `touch`, recomputes `expiresAt` in JS so the caller can project the fresh
-   * expiry without a second round trip. Null on a concurrent delete → 404 at
-   * the service.
+   * expiry without a second round trip. Null on a concurrent delete or an
+   * already-expired cart (never resurrected) → 404/410 at the service.
    */
   async setPromoCode(id: string, promoCodeId: string | null): Promise<Cart | null> {
     const now = new Date();
@@ -154,13 +190,18 @@ export class CartsRepository extends BaseRepository {
     const [row] = await this.db
       .update(carts)
       .set({ promoCodeId, updatedAt: now, expiresAt })
-      .where(eq(carts.id, id))
+      .where(and(eq(carts.id, id), gt(carts.expiresAt, now)))
       .returning();
     return row ?? null;
   }
 
+  /**
+   * Hard-deletes every cart whose TTL has lapsed (`cart_items` cascades).
+   * Called by the workers' TTL sweeper. Uses `<=` so the predicate is the
+   * exact complement of the live-cart filter above.
+   */
   async deleteExpired(now: Date): Promise<number> {
-    const result = await this.db.delete(carts).where(lt(carts.expiresAt, now));
+    const result = await this.db.delete(carts).where(lte(carts.expiresAt, now));
     return result.count;
   }
 }
@@ -172,7 +213,10 @@ export class CartItemsRepository extends BaseRepository {
 
   /**
    * Upsert by (cart_id, listing_id) — increments quantity rather than
-   * stacking duplicate rows, which matches the spec's cart semantics.
+   * stacking duplicate rows, which matches the spec's cart semantics. The
+   * merged quantity is clamped in SQL to {@link CART_LINE_QUANTITY_MAX} so
+   * repeated adds can never overflow the integer column (audit L-11); the
+   * `cart_items_qty_max` CHECK backs this up.
    */
   async addOrIncrement(
     input: Omit<NewCartItem, 'id'> & { readonly id?: string },
@@ -183,7 +227,7 @@ export class CartItemsRepository extends BaseRepository {
       .onConflictDoUpdate({
         target: [cartItems.cartId, cartItems.listingId],
         set: {
-          quantity: sql`${cartItems.quantity} + ${input.quantity}`,
+          quantity: sql`LEAST(${cartItems.quantity} + ${input.quantity}, ${CART_LINE_QUANTITY_MAX})`,
           unitPriceCents: input.unitPriceCents,
           updatedAt: new Date(),
         },

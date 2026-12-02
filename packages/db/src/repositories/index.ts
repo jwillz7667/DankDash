@@ -11,6 +11,12 @@ export {
 export { AuditLogRepository } from './audit.repo.js';
 export { CartItemsRepository, CartsRepository, CART_TTL_MS } from './cart.repo.js';
 export {
+  isUniqueViolation,
+  pgErrorFields,
+  PG_UNIQUE_VIOLATION,
+  type PgErrorFields,
+} from './pg-errors.js';
+export {
   DispensaryListingsRepository,
   ProductCategoriesRepository,
   ProductLabResultsRepository,
@@ -60,9 +66,12 @@ export {
 } from './notifications.repo.js';
 export {
   type LockedOrderSnapshot,
+  CHECKOUT_IDEMPOTENCY_KEY_CONSTRAINT,
+  ORDERS_SHORT_CODE_CONSTRAINT,
   OrderEventsRepository,
   OrderItemsRepository,
   OrdersRepository,
+  SHORT_CODE_MAX_ATTEMPTS,
   type OrderStatusTransitionInput,
   type TransitionDecision,
   type TransitionResolver,
