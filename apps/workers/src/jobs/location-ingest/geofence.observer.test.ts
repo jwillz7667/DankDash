@@ -8,6 +8,17 @@ import type { Order, OrdersRepository } from '@dankdash/db';
 const DROPOFF_LOCATION = { type: 'Point' as const, coordinates: [-93.26528, 44.97798] as const };
 const DRIVER_A = '00000000-0000-0000-0000-00000000000a';
 const DRIVER_B = '00000000-0000-0000-0000-00000000000b';
+// `orders.driver_id` holds the driver's users.id; pings carry drivers.id
+// (audit M-15). The two never coincide, as in production.
+const USER_A = '00000000-0000-0000-0000-00000000010a';
+const USER_B = '00000000-0000-0000-0000-00000000010b';
+const USER_BY_DRIVER: Readonly<Record<string, string>> = { [DRIVER_A]: USER_A, [DRIVER_B]: USER_B };
+const DRIVERS = {
+  findById: (id: string): Promise<{ readonly userId: string } | null> => {
+    const userId = USER_BY_DRIVER[id];
+    return Promise.resolve(userId === undefined ? null : { userId });
+  },
+};
 const ORDER_ID = '00000000-0000-0000-0000-0000000000aa';
 
 interface CapturedLog {
@@ -73,7 +84,7 @@ function orderRow(overrides: Partial<Order> = {}): Order {
     shortCode: 'AB12CD',
     userId: '00000000-0000-0000-0000-0000000000c1',
     dispensaryId: '00000000-0000-0000-0000-0000000000d1',
-    driverId: DRIVER_A,
+    driverId: USER_A,
     deliveryAddressId: '00000000-0000-0000-0000-0000000000e1',
     status: 'en_route_dropoff',
     statusChangedAt: new Date('2026-05-19T11:59:00.000Z'),
@@ -163,7 +174,7 @@ describe('createGeofenceObserver', () => {
     const { logger } = makeLogger();
     const { orders, findById, applyTransition } = buildRepo();
 
-    const observer = createGeofenceObserver({ orders, logger });
+    const observer = createGeofenceObserver({ orders, drivers: DRIVERS, logger });
     await observer(item({ orderId: null, lat: 44.97798, lng: -93.26528 }));
 
     expect(findById).not.toHaveBeenCalled();
@@ -175,7 +186,7 @@ describe('createGeofenceObserver', () => {
     const findById = vi.fn().mockResolvedValue(null);
     const { orders, applyTransition } = buildRepo({ findById });
 
-    const observer = createGeofenceObserver({ orders, logger });
+    const observer = createGeofenceObserver({ orders, drivers: DRIVERS, logger });
     await observer(item({ lat: 44.97798, lng: -93.26528 }));
 
     expect(findById).toHaveBeenCalledWith(ORDER_ID);
@@ -187,7 +198,7 @@ describe('createGeofenceObserver', () => {
     const findById = vi.fn().mockResolvedValue(orderRow({ status: 'picked_up' }));
     const { orders, applyTransition } = buildRepo({ findById });
 
-    const observer = createGeofenceObserver({ orders, logger });
+    const observer = createGeofenceObserver({ orders, drivers: DRIVERS, logger });
     await observer(item({ lat: 44.97798, lng: -93.26528 }));
 
     expect(applyTransition).not.toHaveBeenCalled();
@@ -198,7 +209,7 @@ describe('createGeofenceObserver', () => {
     const findById = vi.fn().mockResolvedValue(orderRow({ status: 'arrived_at_dropoff' }));
     const { orders, applyTransition } = buildRepo({ findById });
 
-    const observer = createGeofenceObserver({ orders, logger });
+    const observer = createGeofenceObserver({ orders, drivers: DRIVERS, logger });
     await observer(item({ lat: 44.97798, lng: -93.26528 }));
 
     expect(applyTransition).not.toHaveBeenCalled();
@@ -206,14 +217,30 @@ describe('createGeofenceObserver', () => {
 
   it('skips when the payload driver no longer matches the order row driver', async () => {
     const { logger, logs } = makeLogger();
-    const findById = vi.fn().mockResolvedValue(orderRow({ driverId: DRIVER_B }));
+    const findById = vi.fn().mockResolvedValue(orderRow({ driverId: USER_B }));
     const { orders, applyTransition } = buildRepo({ findById });
 
-    const observer = createGeofenceObserver({ orders, logger });
+    const observer = createGeofenceObserver({ orders, drivers: DRIVERS, logger });
     await observer(item({ driverId: DRIVER_A, lat: 44.97798, lng: -93.26528 }));
 
     expect(applyTransition).not.toHaveBeenCalled();
     expect(logs.some((l) => l.level === 'warn' && l.message.includes('driver_id'))).toBe(true);
+  });
+
+  it('skips a ping whose drivers row is unknown, and an order with no driver (fail closed)', async () => {
+    const { logger } = makeLogger();
+    const unassigned = vi.fn().mockResolvedValue(orderRow({ driverId: null }));
+    const first = buildRepo({ findById: unassigned });
+    await createGeofenceObserver({ orders: first.orders, drivers: DRIVERS, logger })(
+      item({ lat: 44.97798, lng: -93.26528 }),
+    );
+    expect(first.applyTransition).not.toHaveBeenCalled();
+
+    const second = buildRepo();
+    await createGeofenceObserver({ orders: second.orders, drivers: DRIVERS, logger })(
+      item({ driverId: '00000000-0000-0000-0000-0000000000ff', lat: 44.97798, lng: -93.26528 }),
+    );
+    expect(second.applyTransition).not.toHaveBeenCalled();
   });
 
   it('skips when the snapshot has no usable location (legacy row)', async () => {
@@ -223,7 +250,7 @@ describe('createGeofenceObserver', () => {
       .mockResolvedValue(orderRow({ deliveryAddressSnapshot: { location: null } }));
     const { orders, applyTransition } = buildRepo({ findById });
 
-    const observer = createGeofenceObserver({ orders, logger });
+    const observer = createGeofenceObserver({ orders, drivers: DRIVERS, logger });
     await observer(item({ lat: 44.97798, lng: -93.26528 }));
 
     expect(applyTransition).not.toHaveBeenCalled();
@@ -236,7 +263,7 @@ describe('createGeofenceObserver', () => {
     const { logger } = makeLogger();
     const { orders, applyTransition } = buildRepo();
 
-    const observer = createGeofenceObserver({ orders, logger });
+    const observer = createGeofenceObserver({ orders, drivers: DRIVERS, logger });
     // ~120m east of the dropoff
     await observer(item({ lat: 44.97798, lng: -93.26375 }));
 
@@ -247,7 +274,7 @@ describe('createGeofenceObserver', () => {
     const { logger, logs } = makeLogger();
     const { orders, applyTransition } = buildRepo();
 
-    const observer = createGeofenceObserver({ orders, logger });
+    const observer = createGeofenceObserver({ orders, drivers: DRIVERS, logger });
     await observer(item({ lat: 44.97798, lng: -93.26528, recordedAt: '2026-05-19T12:00:05.000Z' }));
 
     expect(applyTransition).toHaveBeenCalledTimes(1);
@@ -263,11 +290,11 @@ describe('createGeofenceObserver', () => {
     ];
     expect(orderIdArg).toBe(ORDER_ID);
 
-    const decision = resolver({ status: 'en_route_dropoff', driverId: DRIVER_A });
+    const decision = resolver({ status: 'en_route_dropoff', driverId: USER_A });
     expect(decision.toStatus).toBe('arrived_at_dropoff');
     expect(decision.eventType).toBe('DRIVER_ARRIVED');
     expect(decision.actorRole).toBe('driver');
-    expect(decision.actorUserId).toBe(DRIVER_A);
+    expect(decision.actorUserId).toBe(USER_A);
     expect(decision.payload).toMatchObject({
       trigger: 'geofence',
       lat: 44.97798,
@@ -286,7 +313,12 @@ describe('createGeofenceObserver', () => {
     const { orders, applyTransition } = buildRepo();
 
     // Default 50m would skip this point (~120m east); 200m threshold fires.
-    const observer = createGeofenceObserver({ orders, logger, arrivalThresholdMeters: 200 });
+    const observer = createGeofenceObserver({
+      orders,
+      drivers: DRIVERS,
+      logger,
+      arrivalThresholdMeters: 200,
+    });
     await observer(item({ lat: 44.97798, lng: -93.26375 }));
 
     expect(applyTransition).toHaveBeenCalledTimes(1);
@@ -300,7 +332,7 @@ describe('createGeofenceObserver', () => {
       .mockRejectedValueOnce(OrderError.invalidTransition('arrived_at_dropoff', 'DRIVER_ARRIVED'));
     const orders = { findById, applyTransition } as unknown as OrdersRepository;
 
-    const observer = createGeofenceObserver({ orders, logger });
+    const observer = createGeofenceObserver({ orders, drivers: DRIVERS, logger });
     await expect(observer(item({ lat: 44.97798, lng: -93.26528 }))).resolves.toBeUndefined();
 
     expect(applyTransition).toHaveBeenCalledOnce();
@@ -313,7 +345,7 @@ describe('createGeofenceObserver', () => {
     const applyTransition = vi.fn().mockRejectedValueOnce(new Error('connection refused'));
     const orders = { findById, applyTransition } as unknown as OrdersRepository;
 
-    const observer = createGeofenceObserver({ orders, logger });
+    const observer = createGeofenceObserver({ orders, drivers: DRIVERS, logger });
 
     await expect(observer(item({ lat: 44.97798, lng: -93.26528 }))).rejects.toThrow(
       'connection refused',
@@ -331,7 +363,7 @@ describe('createGeofenceObserver', () => {
     const applyTransition = vi.fn().mockResolvedValue(orderRow({ status: 'arrived_at_dropoff' }));
     const orders = { findById, applyTransition } as unknown as OrdersRepository;
 
-    const observer = createGeofenceObserver({ orders, logger });
+    const observer = createGeofenceObserver({ orders, drivers: DRIVERS, logger });
     await observer(item({ lat: 44.97798, lng: -93.26528 }));
     await observer(item({ lat: 44.97798, lng: -93.26528 }));
 

@@ -36,6 +36,7 @@
 import { type Logger } from '@dankdash/config';
 import { type OrdersRepository } from '@dankdash/db';
 import { OrderError, nextOrderState } from '@dankdash/orders';
+import { pingDriverOwnsOrder, type DriverUserLookup } from './driver-identity.js';
 import {
   ARRIVAL_THRESHOLD_METERS,
   extractDropoffPoint,
@@ -45,6 +46,8 @@ import type { LocationIngestItem } from './types.js';
 
 export interface GeofenceObserverDeps {
   readonly orders: OrdersRepository;
+  /** Resolves the ping's `drivers.id` to the `users.id` on the order. */
+  readonly drivers: DriverUserLookup;
   readonly logger: Logger;
   /**
    * Override the 50m threshold — used by tests to assert boundary
@@ -85,7 +88,9 @@ export function createGeofenceObserver(deps: GeofenceObserverDeps): GeofenceObse
     // they're delivering, but dispatch can reassign the order between
     // the ping leaving the device and our committing the position. The
     // DB row is authoritative — if it doesn't agree, skip.
-    if (order.driverId !== driverId) {
+    // The ping carries `drivers.id`; `orders.driver_id` is the driver's
+    // `users.id`. Resolve before comparing (audit M-15).
+    if (!(await pingDriverOwnsOrder(deps.drivers, driverId, order.driverId))) {
       log.warn(
         { orderId, payloadDriverId: driverId, orderDriverId: order.driverId },
         'geofence: ping references order whose driver_id no longer matches — skipping',

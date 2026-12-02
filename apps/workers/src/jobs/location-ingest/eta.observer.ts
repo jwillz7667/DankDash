@@ -45,6 +45,7 @@ import {
   type CustomerEtaUpdatedPayload,
   type PublishRealtimeEventInput,
 } from '@dankdash/realtime-events';
+import { pingDriverOwnsOrder, type DriverUserLookup } from './driver-identity.js';
 import { extractDropoffPoint } from './geofence.service.js';
 import type { LocationIngestItem } from './types.js';
 
@@ -66,6 +67,8 @@ export interface EtaComputer {
 
 export interface EtaObserverDeps {
   readonly orders: OrdersRepository;
+  /** Resolves the ping's `drivers.id` to the `users.id` on the order. */
+  readonly drivers: DriverUserLookup;
   readonly eta: EtaComputer;
   /**
    * Wraps `publishRealtimeEvent(redis, ...)` at the composition root so
@@ -100,7 +103,9 @@ export function createEtaObserver(deps: EtaObserverDeps): EtaObserver {
     // at all; post-arrival, the driver is already there.
     if (order.status !== 'en_route_dropoff') return;
 
-    if (order.driverId !== driverId) {
+    // The ping carries `drivers.id`; `orders.driver_id` is the driver's
+    // `users.id`. Resolve before comparing (audit M-15).
+    if (!(await pingDriverOwnsOrder(deps.drivers, driverId, order.driverId))) {
       log.warn(
         { orderId, payloadDriverId: driverId, orderDriverId: order.driverId },
         'eta: ping references order whose driver_id no longer matches — skipping',
