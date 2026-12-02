@@ -39,6 +39,7 @@ interface ExchangeBody {
   readonly expiresInSeconds: number;
   readonly cartId: string;
   readonly deliveryAddressId: string;
+  readonly driverTipCents: number | null;
 }
 interface ErrorBody {
   readonly error: { readonly code: string; readonly message: string };
@@ -139,6 +140,38 @@ describe('POST /v1/auth/checkout-handoff/exchange', () => {
     });
     expect(cartRead.statusCode, cartRead.body).toBe(200);
     expect(cartRead.json<CartBody>().id).toBe(cart.id);
+  });
+
+  it('carries the app-selected driver tip through to the exchange response', async () => {
+    const customerToken = signTokenFor(app, { userId: SEED_IDS.user.customer1, role: 'customer' });
+    const cart = await buildCart(app, customerToken);
+    const issued = await app.inject({
+      method: 'POST',
+      url: '/v1/auth/checkout-handoff',
+      headers: { ...bearer(customerToken), 'content-type': 'application/json' },
+      payload: { cartId: cart.id, deliveryAddressId: ALICE_ADDRESS_ID, driverTipCents: 600 },
+    });
+    expect(issued.statusCode, issued.body).toBe(201);
+
+    const resp = await exchange(app, issued.json<HandoffBody>().handoffToken);
+    expect(resp.statusCode, resp.body).toBe(200);
+    expect(resp.json<ExchangeBody>().driverTipCents).toBe(600);
+  });
+
+  it('reports a null tip when the app handed off none, and rejects an out-of-range tip', async () => {
+    const customerToken = signTokenFor(app, { userId: SEED_IDS.user.customer1, role: 'customer' });
+    const cart = await buildCart(app, customerToken);
+    const handoff = await issueHandoff(app, customerToken, cart.id);
+    const resp = await exchange(app, handoff.handoffToken);
+    expect(resp.json<ExchangeBody>().driverTipCents).toBeNull();
+
+    const tooLow = await app.inject({
+      method: 'POST',
+      url: '/v1/auth/checkout-handoff',
+      headers: { ...bearer(customerToken), 'content-type': 'application/json' },
+      payload: { cartId: cart.id, deliveryAddressId: ALICE_ADDRESS_ID, driverTipCents: 199 },
+    });
+    expect(tooLow.statusCode).toBe(422);
   });
 
   it('is one-shot — a second exchange of the same token is rejected', async () => {

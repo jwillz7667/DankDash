@@ -163,7 +163,12 @@ export class AuthController {
     @CurrentUser() user: AuthenticatedUser,
     @Body() body: CheckoutHandoffRequestDto,
   ): Promise<CheckoutHandoffResponse> {
-    return this.checkoutHandoff.issue(user.userId, body.cartId, body.deliveryAddressId);
+    return this.checkoutHandoff.issue(
+      user.userId,
+      body.cartId,
+      body.deliveryAddressId,
+      body.driverTipCents,
+    );
   }
 
   /**
@@ -188,6 +193,7 @@ export class AuthController {
       expiresInSeconds: session.expiresInSeconds,
       cartId: claims.cartId,
       deliveryAddressId: claims.deliveryAddressId,
+      driverTipCents: claims.driverTipCents,
     };
   }
 }
