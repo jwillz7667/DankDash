@@ -66,8 +66,10 @@ import type {
   OrderEvent,
   OrderEventsRepository,
   OrderItem,
+  OrderInventoryRestorationsRepository,
   OrderItemsRepository,
   OrdersRepository,
+  OrderStatus,
   User,
   UsersRepository,
 } from '@dankdash/db';
@@ -87,6 +89,18 @@ const FAKE_DB = {
 } as unknown as Database;
 
 const PIN_NOW = new Date('2026-05-15T20:30:00.000Z');
+/** 03:00 America/Chicago (CDT): inside MN's statutory 02:00-08:00 closure. */
+const CLOSED_NOW = new Date('2026-05-16T08:00:00.000Z');
+const DAY_HOURS = { open: '08:00', close: '26:00' };
+const OPEN_EVERY_DAY = {
+  mon: DAY_HOURS,
+  tue: DAY_HOURS,
+  wed: DAY_HOURS,
+  thu: DAY_HOURS,
+  fri: DAY_HOURS,
+  sat: DAY_HOURS,
+  sun: DAY_HOURS,
+};
 
 const SAMPLE_SNAPSHOT = {
   id: ADDRESS_ID,
@@ -213,7 +227,7 @@ function makeDispensary(overrides: Partial<Dispensary> = {}): Dispensary {
         ],
       ],
     },
-    hoursJson: {},
+    hoursJson: OPEN_EVERY_DAY,
     phone: '+16125550100',
     email: 'orders@tc.example',
     logoImageKey: null,
@@ -247,6 +261,8 @@ function makeDriver(overrides: Partial<Driver> = {}): Driver {
     vehiclePlate: null,
     vehicleColor: null,
     insuranceDocKey: null,
+    licenseDocKey: null,
+    registrationDocKey: null,
     insuranceExpiresAt: '2026-12-31',
     backgroundCheckPassedAt: '2026-01-01',
     backgroundCheckProviderRef: null,
@@ -315,12 +331,31 @@ class FakeDispensariesRepo implements Pick<DispensariesRepository, 'findById'> {
 
 class FakeDriversRepo implements Pick<
   DriversRepository,
-  'findByUserId' | 'findByIdForUpdate' | 'setStatus' | 'setCurrentOrder'
+  | 'findByUserId'
+  | 'findByIdForUpdate'
+  | 'setStatus'
+  | 'setCurrentOrder'
+  | 'releaseFromOrder'
+  | 'incrementDeliveryCount'
 > {
   public row: Driver | null = null;
   public lockedIds: string[] = [];
   public setStatusCalls: { id: string; status: DriverStatus }[] = [];
   public setCurrentOrderCalls: { id: string; orderId: string | null }[] = [];
+  public releaseCalls: { id: string; orderId: string; status: DriverStatus }[] = [];
+  public incrementCalls: string[] = [];
+
+  releaseFromOrder(id: string, orderId: string, status: DriverStatus = 'online'): Promise<boolean> {
+    this.releaseCalls.push({ id, orderId, status });
+    if (this.row?.id !== id || this.row.currentOrderId !== orderId) return Promise.resolve(false);
+    this.row = { ...this.row, currentOrderId: null, currentStatus: status };
+    return Promise.resolve(true);
+  }
+
+  incrementDeliveryCount(id: string): Promise<void> {
+    this.incrementCalls.push(id);
+    return Promise.resolve();
+  }
 
   findByUserId(userId: string): Promise<Driver | null> {
     return Promise.resolve(this.row !== null && this.row.userId === userId ? this.row : null);
@@ -345,6 +380,14 @@ class FakeDriversRepo implements Pick<
       this.row = { ...this.row, currentOrderId: orderId };
     }
     return Promise.resolve();
+  }
+}
+
+class FakeInventoryRepo implements Pick<OrderInventoryRestorationsRepository, 'restoreForOrder'> {
+  public calls: { orderId: string; toStatus: OrderStatus }[] = [];
+  restoreForOrder(orderId: string, toStatus: OrderStatus): Promise<boolean> {
+    this.calls.push({ orderId, toStatus });
+    return Promise.resolve(true);
   }
 }
 
@@ -381,6 +424,10 @@ function nextStatusForEvent(event: TransitionRequest['event']): Order['status'] 
       return 'arrived_at_dropoff';
     case 'DRIVER_DELIVERED':
       return 'delivered';
+    case 'DRIVER_RETURNED':
+      return 'returned_to_store';
+    case 'DRIVER_CANCELED':
+      return 'awaiting_driver';
     default:
       throw new Error(`FakeOrderTransitionService: unexpected event ${event}`);
   }
@@ -416,22 +463,31 @@ class FakeOrderTransitionService {
     });
   };
 
-  // cancelDelivery is the only caller — the fake hardcodes the
-  // DRIVER_CANCELED edge (driver_assigned → awaiting_driver) instead
-  // of consulting the machine; the real edge is pinned by the
-  // @dankdash/orders machine tests.
+  // The composer path. Records into both `withinTxCalls` and `calls` so
+  // the event / payload assertions read the same for either path. The
+  // edge is the fake's static table, not the machine; the real edges are
+  // pinned by the @dankdash/orders machine tests.
   transitionWithinTx = (
     req: TransitionRequest,
     _tx: Database,
   ): Promise<DeferredTransitionResult> => {
     this.withinTxCalls.push(req);
+    this.calls.push(req);
     if (this.throwOnWithinTx !== null) return Promise.reject(this.throwOnWithinTx);
+    if (this.throwError !== null) return Promise.reject(this.throwError);
+    const key = `${req.orderId}:${DRIVER_USER_ID}`;
+    const existing = this.orders.rows.get(key);
+    const fromStatus = existing?.status ?? 'driver_assigned';
+    const toStatus = nextStatusForEvent(req.event);
+    if (existing !== undefined) {
+      this.orders.rows.set(key, { ...existing, status: toStatus });
+    }
     return Promise.resolve({
-      result: { orderId: req.orderId, fromStatus: 'driver_assigned', toStatus: 'awaiting_driver' },
+      result: { orderId: req.orderId, fromStatus, toStatus },
       deferredEvent: new OrderTransitionedEvent({
         orderId: req.orderId,
-        fromStatus: 'driver_assigned',
-        toStatus: 'awaiting_driver',
+        fromStatus,
+        toStatus,
         event: req.event,
         actor: req.actor,
         occurredAt: PIN_NOW,
@@ -453,6 +509,7 @@ interface Rig {
   readonly dispensaries: FakeDispensariesRepo;
   readonly drivers: FakeDriversRepo;
   readonly dispatchOffers: FakeDispatchOffersRepo;
+  readonly inventory: FakeInventoryRepo;
   readonly transitions: FakeOrderTransitionService;
 }
 
@@ -464,6 +521,7 @@ function makeRig(): Rig {
   const dispensaries = new FakeDispensariesRepo();
   const drivers = new FakeDriversRepo();
   const dispatchOffers = new FakeDispatchOffersRepo();
+  const inventory = new FakeInventoryRepo();
   const transitions = new FakeOrderTransitionService(orders);
   const scoped: DriverOrdersScopedRepos = {
     orders: orders as unknown as OrdersRepository,
@@ -473,6 +531,7 @@ function makeRig(): Rig {
     dispensaries: dispensaries as unknown as DispensariesRepository,
     drivers: drivers as unknown as DriversRepository,
     dispatchOffers: dispatchOffers as unknown as DispatchOffersRepository,
+    inventory: inventory as unknown as OrderInventoryRestorationsRepository,
   };
   const service = new DriverOrdersService(
     FAKE_DB,
@@ -488,6 +547,7 @@ function makeRig(): Rig {
     dispensaries,
     drivers,
     dispatchOffers,
+    inventory,
     transitions,
   };
 }
@@ -746,10 +806,12 @@ describe('DriverOrdersService.confirmDelivery', () => {
       capturedAt: '2026-05-15T21:02:00.000Z',
     };
 
-    const result = await rig.service.confirmDelivery(DRIVER_USER_ID, ORDER_ID, {
-      location,
-      notes: 'Handed to recipient at door',
-    });
+    const result = await rig.service.confirmDelivery(
+      DRIVER_USER_ID,
+      ORDER_ID,
+      { location, notes: 'Handed to recipient at door' },
+      PIN_NOW,
+    );
 
     expect(rig.transitions.calls).toHaveLength(1);
     const call = rig.transitions.calls[0];
@@ -780,10 +842,12 @@ describe('DriverOrdersService.confirmDelivery', () => {
       { orderId: ORDER_ID },
     );
 
-    const promise = rig.service.confirmDelivery(DRIVER_USER_ID, ORDER_ID, {
-      location: null,
-      notes: null,
-    });
+    const promise = rig.service.confirmDelivery(
+      DRIVER_USER_ID,
+      ORDER_ID,
+      { location: null, notes: null },
+      PIN_NOW,
+    );
 
     await expect(promise).rejects.toBeInstanceOf(ConflictError);
     await expect(promise).rejects.toMatchObject({
@@ -841,8 +905,11 @@ describe('DriverOrdersService.cancelDelivery', () => {
       },
     ]);
 
-    expect(rig.drivers.setCurrentOrderCalls).toEqual([{ id: DRIVER_ID, orderId: null }]);
-    expect(rig.drivers.setStatusCalls).toEqual([{ id: DRIVER_ID, status: 'online' }]);
+    expect(rig.drivers.releaseCalls).toEqual([
+      { id: DRIVER_ID, orderId: ORDER_ID, status: 'online' },
+    ]);
+    expect(rig.drivers.row?.currentOrderId).toBeNull();
+    expect(rig.drivers.row?.currentStatus).toBe('online');
 
     expect(rig.transitions.emitDeferredCalls).toHaveLength(1);
     expect(rig.transitions.emitDeferredCalls[0]?.toStatus).toBe('awaiting_driver');
@@ -880,7 +947,7 @@ describe('DriverOrdersService.cancelDelivery', () => {
     expect(rig.transitions.withinTxCalls).toHaveLength(0);
     expect(rig.dispatchOffers.releaseCalls).toHaveLength(0);
     expect(rig.drivers.setStatusCalls).toHaveLength(0);
-    expect(rig.drivers.setCurrentOrderCalls).toHaveLength(0);
+    expect(rig.drivers.releaseCalls).toHaveLength(0);
   });
 
   it('propagates the 422 machine rejection after pickup and mutates nothing downstream', async () => {
@@ -902,8 +969,208 @@ describe('DriverOrdersService.cancelDelivery', () => {
     });
 
     expect(rig.dispatchOffers.releaseCalls).toHaveLength(0);
-    expect(rig.drivers.setCurrentOrderCalls).toHaveLength(0);
+    expect(rig.drivers.releaseCalls).toHaveLength(0);
     expect(rig.drivers.setStatusCalls).toHaveLength(0);
     expect(rig.transitions.emitDeferredCalls).toHaveLength(0);
+  });
+});
+
+describe('DriverOrdersService driver custody (audit C-1)', () => {
+  let rig: Rig;
+  beforeEach(() => {
+    rig = makeRig();
+  });
+
+  it('depart flips the driver to en_route_dropoff in the same tx and emits after commit', async () => {
+    seedHappyPath(rig, { status: 'picked_up' });
+    rig.drivers.row = makeDriver({ currentStatus: 'en_route_pickup' });
+
+    await rig.service.confirmDeparture(DRIVER_USER_ID, ORDER_ID, { location: null });
+
+    expect(rig.drivers.lockedIds).toEqual([DRIVER_ID]);
+    expect(rig.transitions.withinTxCalls.map((c) => c.event)).toEqual(['DRIVER_EN_ROUTE_DROPOFF']);
+    expect(rig.drivers.setStatusCalls).toEqual([{ id: DRIVER_ID, status: 'en_route_dropoff' }]);
+    expect(rig.drivers.releaseCalls).toHaveLength(0);
+    expect(rig.transitions.emitDeferredCalls.map((e) => e.toStatus)).toEqual(['en_route_dropoff']);
+  });
+
+  it('delivery releases the driver to online and counts the delivery', async () => {
+    seedHappyPath(rig, { status: 'id_scan_passed', deliveryIdScanPassed: true });
+    rig.drivers.row = makeDriver({ currentStatus: 'en_route_dropoff' });
+
+    await rig.service.confirmDelivery(
+      DRIVER_USER_ID,
+      ORDER_ID,
+      { location: null, notes: null },
+      PIN_NOW,
+    );
+
+    expect(rig.drivers.releaseCalls).toEqual([
+      { id: DRIVER_ID, orderId: ORDER_ID, status: 'online' },
+    ]);
+    expect(rig.drivers.row?.currentOrderId).toBeNull();
+    expect(rig.drivers.row?.currentStatus).toBe('online');
+    expect(rig.drivers.incrementCalls).toEqual([DRIVER_ID]);
+    expect(rig.transitions.emitDeferredCalls.map((e) => e.toStatus)).toEqual(['delivered']);
+  });
+
+  it('a refused delivery leaves the driver holding the order (no release)', async () => {
+    seedHappyPath(rig, { status: 'id_scan_passed' });
+    rig.drivers.row = makeDriver({ currentStatus: 'en_route_dropoff' });
+    rig.transitions.throwError = new ConflictError('COMPLIANCE_ID_SCAN_REQUIRED', 'no scan', {});
+
+    await expect(
+      rig.service.confirmDelivery(
+        DRIVER_USER_ID,
+        ORDER_ID,
+        { location: null, notes: null },
+        PIN_NOW,
+      ),
+    ).rejects.toBeInstanceOf(ConflictError);
+
+    expect(rig.drivers.releaseCalls).toHaveLength(0);
+    expect(rig.drivers.row?.currentOrderId).toBe(ORDER_ID);
+    expect(rig.transitions.emitDeferredCalls).toHaveLength(0);
+  });
+
+  it('a driver row that no longer holds the order is not touched, the order still transitions', async () => {
+    seedHappyPath(rig, { status: 'id_scan_passed', deliveryIdScanPassed: true });
+    rig.drivers.row = makeDriver({ currentOrderId: null, currentStatus: 'online' });
+
+    await rig.service.confirmDelivery(
+      DRIVER_USER_ID,
+      ORDER_ID,
+      { location: null, notes: null },
+      PIN_NOW,
+    );
+
+    expect(rig.transitions.withinTxCalls.map((c) => c.event)).toEqual(['DRIVER_DELIVERED']);
+    expect(rig.drivers.releaseCalls).toHaveLength(0);
+    expect(rig.drivers.incrementCalls).toHaveLength(0);
+  });
+});
+
+describe('DriverOrdersService.confirmDelivery sale-hours gate (audit H-4)', () => {
+  let rig: Rig;
+  beforeEach(() => {
+    rig = makeRig();
+  });
+
+  it('refuses delivery outside the effective sale window with COMPLIANCE_HOURS_VIOLATION', async () => {
+    seedHappyPath(rig, { status: 'id_scan_passed', deliveryIdScanPassed: true });
+    rig.drivers.row = makeDriver({ currentStatus: 'en_route_dropoff' });
+
+    const promise = rig.service.confirmDelivery(
+      DRIVER_USER_ID,
+      ORDER_ID,
+      { location: null, notes: null },
+      CLOSED_NOW,
+    );
+
+    await expect(promise).rejects.toMatchObject({
+      code: 'COMPLIANCE_HOURS_VIOLATION',
+      statusCode: 422,
+    });
+    expect(rig.transitions.calls).toHaveLength(0);
+    expect(rig.drivers.releaseCalls).toHaveLength(0);
+  });
+
+  it('honours a dispensary that narrows the statutory window', async () => {
+    const narrow = { open: '10:00', close: '18:00' };
+    rig.orders.seed(makeOrder({ status: 'id_scan_passed', deliveryIdScanPassed: true }));
+    rig.users.seed(makeCustomer());
+    rig.dispensaries.seed(
+      makeDispensary({
+        hoursJson: {
+          mon: narrow,
+          tue: narrow,
+          wed: narrow,
+          thu: narrow,
+          fri: narrow,
+          sat: narrow,
+          sun: narrow,
+        },
+      }),
+    );
+
+    // 19:00 CDT: legal statewide, but after this dispensary's close.
+    await expect(
+      rig.service.confirmDelivery(
+        DRIVER_USER_ID,
+        ORDER_ID,
+        { location: null, notes: null },
+        new Date('2026-05-16T00:00:00.000Z'),
+      ),
+    ).rejects.toMatchObject({ code: 'COMPLIANCE_HOURS_VIOLATION' });
+  });
+
+  it('treats a missing dispensary row as closed', async () => {
+    rig.orders.seed(makeOrder({ status: 'id_scan_passed', deliveryIdScanPassed: true }));
+    rig.users.seed(makeCustomer());
+
+    await expect(
+      rig.service.confirmDelivery(
+        DRIVER_USER_ID,
+        ORDER_ID,
+        { location: null, notes: null },
+        PIN_NOW,
+      ),
+    ).rejects.toMatchObject({ code: 'COMPLIANCE_HOURS_VIOLATION' });
+  });
+});
+
+describe('DriverOrdersService.returnToStore (audit H-12)', () => {
+  let rig: Rig;
+  beforeEach(() => {
+    rig = makeRig();
+  });
+
+  it('fires DRIVER_RETURNED, restocks, releases the driver, emits after commit', async () => {
+    seedHappyPath(rig, { status: 'id_scan_failed' });
+    rig.drivers.row = makeDriver({ currentStatus: 'en_route_dropoff' });
+
+    const result = await rig.service.returnToStore(DRIVER_USER_ID, ORDER_ID, {
+      reason: 'recipient could not show a valid ID',
+    });
+
+    expect(rig.transitions.withinTxCalls).toEqual([
+      {
+        orderId: ORDER_ID,
+        event: 'DRIVER_RETURNED',
+        actor: { userId: DRIVER_USER_ID, role: 'driver' },
+        reason: 'recipient could not show a valid ID',
+        payload: { reason: 'recipient could not show a valid ID', location: null },
+      },
+    ]);
+    expect(rig.inventory.calls).toEqual([{ orderId: ORDER_ID, toStatus: 'returned_to_store' }]);
+    expect(rig.drivers.releaseCalls).toEqual([
+      { id: DRIVER_ID, orderId: ORDER_ID, status: 'online' },
+    ]);
+    expect(rig.transitions.emitDeferredCalls.map((e) => e.toStatus)).toEqual(['returned_to_store']);
+    expect(result.order.status).toBe('returned_to_store');
+  });
+
+  it('a machine rejection restocks nothing and frees nobody', async () => {
+    seedHappyPath(rig, { status: 'en_route_dropoff' });
+    rig.drivers.row = makeDriver({ currentStatus: 'en_route_dropoff' });
+    rig.transitions.throwOnWithinTx = OrderError.invalidTransition(
+      'en_route_dropoff',
+      'DRIVER_RETURNED',
+    );
+
+    await expect(
+      rig.service.returnToStore(DRIVER_USER_ID, ORDER_ID, { reason: 'x' }),
+    ).rejects.toMatchObject({ code: 'ORDER_INVALID_TRANSITION' });
+
+    expect(rig.inventory.calls).toHaveLength(0);
+    expect(rig.drivers.releaseCalls).toHaveLength(0);
+    expect(rig.transitions.emitDeferredCalls).toHaveLength(0);
+  });
+
+  it('404s for an order the driver does not hold', async () => {
+    await expect(
+      rig.service.returnToStore(DRIVER_USER_ID, ORDER_ID, { reason: 'x' }),
+    ).rejects.toBeInstanceOf(NotFoundError);
+    expect(rig.transitions.withinTxCalls).toHaveLength(0);
   });
 });

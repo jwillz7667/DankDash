@@ -94,9 +94,33 @@ Privileged roles = `manager`, `owner`, `admin`, `superadmin` (budtender, custome
 
 - `POST /v1/driver/orders/:id/return` body `{ reason }` fires `DRIVER_RETURNED` from
   `id_scan_failed` (and the other states the machine allows), frees the driver, restocks.
+  - `reason` is required (1–280 chars); an optional `location` fix (same shape as `depart`) may
+    be sent. 201 with the `DriverOrderDetailResponse` (status `returned_to_store`), like the
+    other driver order transitions.
+  - The machine allows it from `id_scan_failed` and `id_scan_passed` (the latter for a handoff
+    the sale window closed on, see below).
 - `POST /v1/vendor/orders/:id/cancel` body `{ reason }` fires `STORE_CANCEL`.
+  - Legal from `accepted`, `prepping`, `ready_for_pickup`, `awaiting_driver`. 200 with the same
+    `{ id, status, statusChangedAt }` shape as the other vendor transitions. Expires live dispatch
+    offers, records `canceledBy` / `cancelReason`, restocks.
 - `POST /v1/driver/orders/:id/id-scan-session` returns `409 ID_SCAN_ATTEMPTS_EXHAUSTED` after 3
   failed attempts per order; the client then offers only "Return to dispensary".
+  - "Failed attempt" = one `age_verifications` row with `passed = false` for the order
+    (Veriff declined / resubmission / expired, or the server-side age/name check refused).
+- Delivery-time sale hours (H-4): `POST /v1/driver/orders/:id/delivery-confirm` returns
+  `422 COMPLIANCE_HOURS_VIOLATION` outside the dispensary's effective sale window. An approved
+  scan outside the window lands in `id_scan_failed` with event payload
+  `reason: 'outside_sale_hours'`. Either way the client offers "Return to dispensary".
+- Door ID checks (C-4): an approved Veriff decision whose document holder is under 21 or whose
+  name does not match the order's customer lands in `id_scan_failed` with event payload
+  `reason: 'handoff_<underage|name_mismatch|person_missing|dob_missing|dob_invalid|document_name_missing|recipient_name_missing>'`.
+- Driver custody: `depart` sets the driver status to `en_route_dropoff`; `delivery-confirm`,
+  `return` and `cancel` release the driver (`current_order_id = null`, status `online`) in the
+  same transaction as the order transition.
+- `POST /v1/admin/drivers/:id/release` (admin/superadmin) body `{ reason }` recovers a driver
+  wedged on a finished order: clears `current_order_id` and sets status `online` (open shift) or
+  `offline`. `409 DRIVER_BUSY_WITH_ORDER` while the held order is still active (product in the
+  car).
 
 ## Order events (owner: order-events)
 

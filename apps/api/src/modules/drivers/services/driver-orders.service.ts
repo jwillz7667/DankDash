@@ -21,7 +21,23 @@
  *      original drop. The dispensary and customer rows are joined live
  *      because their identifiers do not change.
  *
- *   3. Status transitions never bypass OrderTransitionService. The pickup-
+ *   3. Driver custody follows the order (audit 2026-12-02 C-1). Every
+ *      transition that changes what the driver is doing runs in ONE
+ *      transaction with the matching `drivers` row update, locked driver
+ *      → order (the shift / claim / accept discipline):
+ *        - depart            → driver status `en_route_dropoff`
+ *        - delivery-confirm  → driver released (`current_order_id` NULL,
+ *                              status `online`), delivery counted
+ *        - return            → driver released, stock restored
+ *        - cancel            → driver released, offer released
+ *      so a driver is never left holding a terminal order.
+ *
+ *   4. Delivery-time sale hours (H-4). delivery-confirm re-checks the
+ *      dispensary's effective sale window at the moment of handoff;
+ *      outside it the delivery is refused (422 COMPLIANCE_HOURS_VIOLATION)
+ *      and the driver must use the return route.
+ *
+ *   5. Status transitions never bypass OrderTransitionService. The pickup-
  *      and delivery-confirm flows hand the driver-supplied location +
  *      timestamp through as the event payload; the XState machine in
  *      `@dankdash/orders` enforces legal predecessors, and the ID-scan
@@ -43,20 +59,25 @@ import {
   type OrderEvent,
   type OrderEventsRepository,
   type OrderItem,
+  type OrderInventoryRestorationsRepository,
   type OrderItemsRepository,
   type OrdersRepository,
   type User,
   type UsersRepository,
 } from '@dankdash/db';
 import { DriverError, NotFoundError } from '@dankdash/types';
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import {
   OrderResponseSchema,
   type OrderItemResponse,
   type OrderResponse,
 } from '../../checkout/dto/index.js';
 import { type OrderEventResponse } from '../../orders/dto/index.js';
-import { OrderTransitionService } from '../../orders/order-transition.service.js';
+import {
+  OrderTransitionService,
+  type DeferredTransitionResult,
+} from '../../orders/order-transition.service.js';
+import { assertOpenForHandoff } from './handoff-hours.js';
 import type {
   DriverArriveRequest,
   DriverCancelDeliveryRequest,
@@ -69,6 +90,7 @@ import type {
   DriverIdScanState,
   DriverOrderDetailResponse,
   DriverPickupConfirmRequest,
+  DriverReturnToStoreRequest,
 } from '../dto/index.js';
 
 export interface DriverOrdersScopedRepos {
@@ -79,12 +101,15 @@ export interface DriverOrdersScopedRepos {
   readonly dispensaries: DispensariesRepository;
   readonly drivers: DriversRepository;
   readonly dispatchOffers: DispatchOffersRepository;
+  readonly inventory: OrderInventoryRestorationsRepository;
 }
 
 export type DriverOrdersScopedReposFactory = (db: Database) => DriverOrdersScopedRepos;
 
 @Injectable()
 export class DriverOrdersService {
+  private readonly logger = new Logger(DriverOrdersService.name);
+
   constructor(
     private readonly db: Database,
     private readonly reposFor: DriverOrdersScopedReposFactory,
@@ -169,11 +194,22 @@ export class DriverOrdersService {
     if (order === null) {
       throw new NotFoundError('Order', orderId);
     }
-    await this.orderTransitions.transition({
-      orderId,
-      event: 'DRIVER_EN_ROUTE_DROPOFF',
-      actor: { userId: driverUserId, role: 'driver' },
-      payload: { location: body.location },
+    await this.withDriverCustody(driverUserId, orderId, async (tx, driverId) => {
+      const transition = await this.orderTransitions.transitionWithinTx(
+        {
+          orderId,
+          event: 'DRIVER_EN_ROUTE_DROPOFF',
+          actor: { userId: driverUserId, role: 'driver' },
+          payload: { location: body.location },
+        },
+        tx.db,
+      );
+      // The driver's own status follows the order: heading to the
+      // customer now. Only while they still hold this order.
+      if (driverId !== null) {
+        await tx.repos.drivers.setStatus(driverId, 'en_route_dropoff');
+      }
+      return transition;
     });
     const refreshed = await scoped.orders.findByIdForDriver(orderId, driverUserId);
     if (refreshed === null) {
@@ -238,23 +274,119 @@ export class DriverOrdersService {
     driverUserId: string,
     orderId: string,
     body: DriverDeliveryConfirmRequest,
+    now: Date = new Date(),
   ): Promise<DriverOrderDetailResponse> {
     const scoped = this.reposFor(this.db);
     const order = await scoped.orders.findByIdForDriver(orderId, driverUserId);
     if (order === null) {
       throw new NotFoundError('Order', orderId);
     }
-    await this.orderTransitions.transition({
-      orderId,
-      event: 'DRIVER_DELIVERED',
-      actor: { userId: driverUserId, role: 'driver' },
-      payload: { location: body.location, notes: body.notes },
+    // H-4: the sale completes at the door, so the door moment must be
+    // inside the dispensary's effective sale window.
+    const dispensary = await scoped.dispensaries.findById(order.dispensaryId);
+    assertOpenForHandoff(dispensary, orderId, now);
+
+    await this.withDriverCustody(driverUserId, orderId, async (tx, driverId) => {
+      const transition = await this.orderTransitions.transitionWithinTx(
+        {
+          orderId,
+          event: 'DRIVER_DELIVERED',
+          actor: { userId: driverUserId, role: 'driver' },
+          payload: { location: body.location, notes: body.notes },
+        },
+        tx.db,
+      );
+      if (driverId !== null) {
+        await tx.repos.drivers.incrementDeliveryCount(driverId);
+      }
+      return transition;
     });
     const refreshed = await scoped.orders.findByIdForDriver(orderId, driverUserId);
     if (refreshed === null) {
       throw new NotFoundError('Order', orderId);
     }
     return this.hydrate(scoped, refreshed);
+  }
+
+  /**
+   * POST /v1/driver/orders/:id/return (audit H-12). The driver brings the
+   * product back to the dispensary: `DRIVER_RETURNED` → `returned_to_store`
+   * from whatever states the machine allows (`id_scan_failed`, and
+   * `id_scan_passed` when the sale window closed before delivery). In the
+   * same transaction: the driver is released back to `online` and the
+   * order's stock is restored (one-shot per order via the restoration
+   * ledger, so it composes with any other restore path).
+   */
+  async returnToStore(
+    driverUserId: string,
+    orderId: string,
+    body: DriverReturnToStoreRequest,
+  ): Promise<DriverOrderDetailResponse> {
+    const scoped = this.reposFor(this.db);
+    const order = await scoped.orders.findByIdForDriver(orderId, driverUserId);
+    if (order === null) {
+      throw new NotFoundError('Order', orderId);
+    }
+    await this.withDriverCustody(driverUserId, orderId, async (tx) => {
+      const transition = await this.orderTransitions.transitionWithinTx(
+        {
+          orderId,
+          event: 'DRIVER_RETURNED',
+          actor: { userId: driverUserId, role: 'driver' },
+          reason: body.reason,
+          payload: { reason: body.reason, location: body.location ?? null },
+        },
+        tx.db,
+      );
+      await tx.repos.inventory.restoreForOrder(orderId, 'returned_to_store');
+      return transition;
+    });
+    const refreshed = await scoped.orders.findByIdForDriver(orderId, driverUserId);
+    if (refreshed === null) {
+      throw new NotFoundError('Order', orderId);
+    }
+    return this.hydrate(scoped, refreshed);
+  }
+
+  /**
+   * Run a driver-custody transition: one transaction that locks the
+   * driver row FOR UPDATE (driver → order lock order, like claim / accept
+   * / cancel), runs `work` (which performs the order transition through
+   * the chokepoint), and then releases the driver if the order reached a
+   * terminal state. The deferred `OrderTransitionedEvent` is emitted after
+   * commit.
+   *
+   * `work` receives the driver's `drivers.id` only when the driver row is
+   * locked AND still holds `orderId`; otherwise `null` (a legacy row whose
+   * assignment drifted), in which case the order still transitions but no
+   * driver-row write happens.
+   */
+  private async withDriverCustody(
+    driverUserId: string,
+    orderId: string,
+    work: (
+      tx: { readonly db: Database; readonly repos: DriverOrdersScopedRepos },
+      driverId: string | null,
+    ) => Promise<DeferredTransitionResult>,
+  ): Promise<void> {
+    const outcome = await this.db.transaction(async (txDb) => {
+      const repos = this.reposFor(txDb);
+      const driver = await repos.drivers.findByUserId(driverUserId);
+      const locked = driver === null ? null : await repos.drivers.findByIdForUpdate(driver.id);
+      const holdsOrder = locked !== null && locked.currentOrderId === orderId;
+      if (locked !== null && !holdsOrder) {
+        this.logger.warn(
+          { orderId, driverId: locked.id, currentOrderId: locked.currentOrderId },
+          'driver custody transition on an order the driver row does not hold',
+        );
+      }
+      const transition = await work({ db: txDb, repos }, holdsOrder ? locked.id : null);
+      if (holdsOrder && isDriverReleasingStatus(transition.result.toStatus)) {
+        await repos.drivers.releaseFromOrder(locked.id, orderId, 'online');
+      }
+      return transition;
+    });
+    this.orderTransitions.emitDeferred(outcome.deferredEvent);
   }
 
   /**
@@ -335,8 +467,7 @@ export class DriverOrdersService {
         'driver_canceled_after_accept',
       );
 
-      await scoped.drivers.setCurrentOrder(locked.id, null);
-      await scoped.drivers.setStatus(locked.id, 'online');
+      await scoped.drivers.releaseFromOrder(locked.id, orderId, 'online');
 
       return transition;
     });
@@ -370,6 +501,21 @@ export class DriverOrdersService {
       idScan: projectIdScan(order),
     };
   }
+}
+
+/**
+ * Order states that end the driver's custody: once the order reaches one
+ * of these the driver is released back to `online` in the same tx.
+ */
+const DRIVER_RELEASING_STATUSES: ReadonlySet<Order['status']> = new Set<Order['status']>([
+  'delivered',
+  'returned_to_store',
+  'canceled',
+  'awaiting_driver',
+]);
+
+function isDriverReleasingStatus(status: Order['status']): boolean {
+  return DRIVER_RELEASING_STATUSES.has(status);
 }
 
 function projectOrder(order: Order, items: readonly OrderItem[]): OrderResponse {

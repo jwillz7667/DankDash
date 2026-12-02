@@ -151,3 +151,26 @@ export type DriverDeliveryConfirmRequest = z.infer<typeof DriverDeliveryConfirmR
 export class DriverDeliveryConfirmRequestDto extends createZodDto(
   DriverDeliveryConfirmRequestSchema,
 ) {}
+
+/**
+ * POST /v1/driver/orders/:id/return — `DRIVER_RETURNED` into
+ * `returned_to_store`. The driver brings the product back to the
+ * dispensary because the handoff cannot happen: the ID scan failed (or its
+ * attempt cap is exhausted), or the sale window closed before the delivery
+ * was confirmed. Legal FROM-states are whatever the order machine allows
+ * (`id_scan_failed`, `id_scan_passed`). Frees the driver and restocks the
+ * order's listings in the same transaction.
+ *
+ * `reason` is required: a return is a custody event ops and Metrc
+ * reconciliation review, so it must say why.
+ */
+export const DriverReturnToStoreRequestSchema = z
+  .object({
+    reason: z.string().trim().min(1).max(280),
+    location: DriverLocationFixSchema.nullable().optional(),
+  })
+  .strict();
+
+export type DriverReturnToStoreRequest = z.infer<typeof DriverReturnToStoreRequestSchema>;
+
+export class DriverReturnToStoreRequestDto extends createZodDto(DriverReturnToStoreRequestSchema) {}
