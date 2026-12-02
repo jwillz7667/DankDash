@@ -7,7 +7,7 @@
  * side-effects on import, no global singletons, so the integration tests
  * can spin up a fresh server per suite against the test Redis container.
  */
-import { createServer, type Server as HttpServer } from 'node:http';
+import { createServer, type IncomingMessage, type Server as HttpServer } from 'node:http';
 import { ConfigError } from '@dankdash/types';
 import express, { type Application } from 'express';
 import { Redis } from 'ioredis';
@@ -101,6 +101,10 @@ export async function buildServer(options: BuildServerOptions): Promise<Realtime
     pingInterval: options.env.SOCKET_PING_INTERVAL_MS,
     pingTimeout: options.env.SOCKET_PING_TIMEOUT_MS,
     cors: buildCorsConfig(options.env),
+    // `cors` only governs the long-polling transport's HTTP responses; a
+    // browser can open a WebSocket to any origin regardless. The handshake
+    // hook applies the same origin policy to every transport (L-20).
+    allowRequest: buildAllowRequest(options.env),
     serveClient: false, // we do not serve the legacy /socket.io.js client
     adapter: createRedisIoAdapter(adapterClients),
   });
@@ -216,13 +220,17 @@ function resolveMembership(options: BuildServerOptions): MembershipRepository {
 }
 
 /**
- * Socket.io CORS policy (L-20).
+ * Socket.io CORS policy (L-20) for the HTTP long-polling transport.
  *
  *   SOCKET_CORS_ORIGINS set   → exactly those origins.
- *   empty, NODE_ENV=production → `origin: false`: no cross-origin browser
- *                                access at all (fail closed). A production
- *                                pod must list the portal origin explicitly.
+ *   empty, NODE_ENV=production → `origin: false`: no CORS headers, so a
+ *                                cross-origin browser cannot use polling.
  *   empty, any other NODE_ENV → `origin: true` (reflect) for local dev.
+ *
+ * CORS does not cover the WebSocket transport (browsers do not preflight a
+ * WebSocket upgrade), so on its own this is not a fail-closed origin
+ * policy. {@link buildAllowRequest} enforces the same allow-list on every
+ * handshake, whatever the transport.
  */
 export function buildCorsConfig(env: Pick<RealtimeEnv, 'SOCKET_CORS_ORIGINS' | 'NODE_ENV'>): {
   origin: string[] | boolean;
@@ -234,5 +242,41 @@ export function buildCorsConfig(env: Pick<RealtimeEnv, 'SOCKET_CORS_ORIGINS' | '
     origin: env.SOCKET_CORS_ORIGINS.split(',')
       .map((o) => o.trim())
       .filter((o) => o.length > 0),
+  };
+}
+
+/** engine.io `allowRequest` hook signature. */
+export type AllowRequest = (
+  req: Pick<IncomingMessage, 'headers'>,
+  callback: (err: string | null | undefined, success: boolean) => void,
+) => void;
+
+/**
+ * Handshake origin check for every transport (L-20).
+ *
+ *   No `Origin` header           → allowed. Native clients (iOS, server-side
+ *                                  tooling) send none; a browser always
+ *                                  sends one on a cross-origin WebSocket.
+ *   SOCKET_CORS_ORIGINS set      → the origin must be listed.
+ *   empty, NODE_ENV=production   → any browser origin is refused (fail
+ *                                  closed until the portal origin is listed).
+ *   empty, any other NODE_ENV    → allowed (local dev).
+ *
+ * Tokens remain the authentication; this only stops a page on an unlisted
+ * origin from opening sockets with credentials it obtained.
+ */
+export function buildAllowRequest(
+  env: Pick<RealtimeEnv, 'SOCKET_CORS_ORIGINS' | 'NODE_ENV'>,
+): AllowRequest {
+  const { origin: policy } = buildCorsConfig(env);
+  const allowed = Array.isArray(policy) ? new Set(policy) : null;
+  return (req, callback) => {
+    const header = req.headers.origin;
+    if (header === undefined || header.length === 0) {
+      callback(null, true);
+      return;
+    }
+    const ok = allowed === null ? policy === true : allowed.has(header);
+    callback(ok ? null : 'origin not allowed', ok);
   };
 }

@@ -54,7 +54,10 @@ Privileged roles = `manager`, `owner`, `admin`, `superadmin` (budtender, custome
   (auth-platform: the ticket also carries `aexp`, the `exp` of the access token used to request
   it. Realtime disconnects every socket at its token's expiry, `aexp` for tickets, so clients must
   reconnect with a fresh ticket or token. Realtime also disconnects sockets of revoked sessions
-  and removed staff.)
+  (logout, refresh reuse, password reset, MFA change, account deletion) and removed staff.
+  Realtime refuses a handshake whose `Origin` header is not in `SOCKET_CORS_ORIGINS`, on every
+  transport including WebSocket; with the list empty in production every browser origin is
+  refused. Handshakes without an `Origin` header (native clients) are allowed.)
 - (auth-platform) 429 `RATE_LIMIT_EXCEEDED` with `details.policy` `auth-login-account` or
   `auth-mfa-account` after 5 failed passwords / codes per account in 15 minutes. MFA routes
   re-authenticating with a wrong `currentPassword` answer 403 `CURRENT_PASSWORD_INVALID`.
@@ -78,11 +81,19 @@ Privileged roles = `manager`, `owner`, `admin`, `superadmin` (budtender, custome
   the old 201 staff-member body and the 404 for unknown emails. Self-invite stays 422 and a
   non-owner inviting `owner` stays 403. Pending invitees appear in `GET /v1/vendor/staff` with
   `firstName`/`lastName`/`lastLoginAt` null and `mfaEnabled` false until they accept.
+  (auth-platform: the service does the same membership read for unknown, deleted or banned
+  emails as for real accounts. A residual timing difference remains: for a real account the
+  INSERT/UPDATE of the invite row still runs. Tracked as residual L-6 risk next to the roster
+  oracle; closing it fully needs the write moved off the request path.)
 - Vendor 403 codes: `STAFF_INVITE_PENDING` (membership not accepted), `DISPENSARY_UNAVAILABLE`
   (dispensary paused, terminated or deleted), `STAFF_ROLE_FORBIDDEN` (staff role not allowed on
   the route), `MFA_ENROLLMENT_REQUIRED` (manager/owner staff role without an `otp` token).
 - Only an owner may change or remove another owner's membership; the last **accepted** owner
   can never be demoted or removed (409 `STAFF_LAST_OWNER`).
+  (auth-platform: `PATCH /v1/vendor/staff/:id` raising an accepted member to a higher vendor tier
+  also raises their global role, in the same transaction, so the login `mfaEnrollmentRequired`
+  flag and the realtime privileged-role gate follow it. The owner-only rule is re-checked under
+  the row lock: a change that races a promotion of the target to owner answers 403.)
 - Portal login is allowed for any user with at least one staff membership (accepted or pending).
   Users with only pending invites land on an "Accept invitation" screen.
 - Vendor authorization uses the per-dispensary `staffRole` from `VendorContext` and requires
@@ -96,6 +107,9 @@ Privileged roles = `manager`, `owner`, `admin`, `superadmin` (budtender, custome
 
 - `POST /v1/auth/checkout-handoff` body adds optional `driverTipCents` (integer, same bounds as
   checkout tip). Echoed in the handoff claims.
+- (auth-platform) The handoff token carries the issuing session's `amr`; the exchanged checkout
+  access token is minted with it, so an MFA admin session keeps passing the MFA gate on
+  checkout-web. A token without the claim is treated as `['pwd']`.
 - `POST /v1/auth/checkout-handoff/exchange` response adds `driverTipCents: number | null`.
   checkout-web pre-selects it.
 - A handoff `?handoff=` parameter always replaces any existing `dd_checkout` session cookie.

@@ -52,6 +52,13 @@ export interface ConnectOptions {
   readonly extraAuth?: Record<string, unknown>;
   /** Default 3s — connection should succeed or `connect_error` quickly. */
   readonly timeoutMs?: number;
+  /** Extra handshake headers (e.g. `origin`), sent by the Node client. */
+  readonly extraHeaders?: Record<string, string>;
+}
+
+export interface HarnessOptions {
+  /** Env overrides applied on top of the harness defaults. */
+  readonly env?: Record<string, string>;
 }
 
 export interface TestHarness {
@@ -137,7 +144,7 @@ export class InMemoryMembershipRepository implements MembershipRepository {
   }
 }
 
-export async function createTestHarness(): Promise<TestHarness> {
+export async function createTestHarness(options: HarnessOptions = {}): Promise<TestHarness> {
   const redisUrl = process.env['REDIS_TEST_URL'];
   if (redisUrl === undefined) {
     throw new ConfigError('CONFIG_MISSING', 'REDIS_TEST_URL not set — globalSetup did not run');
@@ -170,6 +177,7 @@ export async function createTestHarness(): Promise<TestHarness> {
       DRIVER_LOCATION_BURST: '2',
       DRIVER_LOCATION_RATE_PER_SECOND: '1',
       LOG_LEVEL: process.env['REALTIME_TEST_LOG'] ?? 'fatal',
+      ...options.env,
     },
   });
 
@@ -224,6 +232,7 @@ export async function createTestHarness(): Promise<TestHarness> {
         transports: ['websocket'],
         forceNew: true,
         reconnection: false,
+        ...(opts.extraHeaders !== undefined ? { extraHeaders: opts.extraHeaders } : {}),
         auth: {
           ...(opts.token !== undefined ? { token: opts.token } : {}),
           ...opts.extraAuth,

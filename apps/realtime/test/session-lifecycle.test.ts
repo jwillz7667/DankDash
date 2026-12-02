@@ -230,3 +230,32 @@ describe('realtime session lifecycle', () => {
     expect(socket.connected).toBe(true);
   });
 });
+
+describe('realtime handshake origin policy (L-20)', () => {
+  let harness: TestHarness;
+
+  beforeEach(async () => {
+    harness = await createTestHarness({ env: { SOCKET_CORS_ORIGINS: 'https://portal.test' } });
+  });
+
+  afterEach(async () => {
+    await harness.close();
+  });
+
+  it('refuses an unlisted Origin on the WebSocket transport, allows listed or absent', async () => {
+    const token = (): string => harness.signToken({ sub: uuidv7(), role: 'customer' });
+    await expect(
+      harness.connect('/customer', {
+        token: token(),
+        extraHeaders: { origin: 'https://evil.test' },
+      }),
+    ).rejects.toBeInstanceOf(Error);
+    const listed = await harness.connect('/customer', {
+      token: token(),
+      extraHeaders: { origin: 'https://portal.test' },
+    });
+    expect(listed.connected).toBe(true);
+    const native = await harness.connect('/customer', { token: token() });
+    expect(native.connected).toBe(true);
+  });
+});

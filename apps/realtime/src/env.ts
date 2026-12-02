@@ -73,7 +73,10 @@ export const RealtimeEnvSchema = z
     // CORS allow-list — comma-separated exact origins (the vendor portal).
     // Empty in production means NO cross-origin browser access (fail
     // closed); empty outside production reflects any origin for local dev.
-    // Native iOS clients are unaffected either way (CORS is browser-only).
+    // Native iOS clients send no Origin header and are unaffected. The same
+    // list is enforced on every handshake (WebSocket included) by
+    // buildAllowRequest in server.ts, since CORS alone does not cover
+    // WebSocket upgrades.
     SOCKET_CORS_ORIGINS: z.string().default(''),
   })
   .passthrough();
