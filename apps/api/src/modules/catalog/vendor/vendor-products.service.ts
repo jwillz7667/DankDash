@@ -15,9 +15,16 @@
  *     here: reads/updates/deletes return null and surface as 404, never
  *     distinguishing "missing" from "not yours". A vendor can therefore never
  *     mutate the shared global catalog.
- *   - IMAGES. Every imageKey must sit under the dispensary's own R2 prefix
- *     (isProductImageKeyOwnedBy), mirroring listing-image validation — a forged
+ *   - IMAGES. Every NEW imageKey must be a strict-shape key minted under the
+ *     dispensary's own prefix and an uploaded object within the size ceiling
+ *     (UploadedImageKeysService), mirroring listing-image validation; a forged
  *     key for another store's objects is a 422.
+ *   - GOVERNANCE. A fork (copy of a shared catalog product) keeps the source's
+ *     potency and product type; admin corrections and takedowns cascade to it,
+ *     so a vendor can neither diverge those columns nor re-activate a fork
+ *     whose source was taken down (audit L-11).
+ *   - CACHE. Every write drops the cached menus of the dispensaries listing the
+ *     product, so the public menu never serves the pre-edit row (audit L-12).
  *   - COMPLIANCE. The create/patch Zod schemas carry the same beverage refines
  *     as the admin catalog (≤10 mg THC/serving, ≤2 servings/container). For
  *     partial patches the refine only sees the fields present, so
@@ -34,11 +41,13 @@ import {
 } from '@dankdash/db';
 import { NotFoundError, ValidationError } from '@dankdash/types';
 import { Injectable } from '@nestjs/common';
+import { CatalogCacheService } from '../../catalog-cache/catalog-cache.service.js';
+import { UploadedImageKeysService } from '../../storage/uploaded-image-keys.service.js';
 import { BEVERAGE_LIMITS } from '../admin/dto/index.js';
 import {
+  PRODUCT_IMAGE_FAMILIES,
+  assertGovernedColumnsUnchanged,
   assertProductCategoryExists,
-  assertProductImageKeysAllowed,
-  assertProductImageKeysOwned,
   toNewProductColumns,
 } from './vendor-product-write.js';
 import type {
@@ -53,6 +62,8 @@ export class VendorProductsService {
   constructor(
     private readonly products: ProductsRepository,
     private readonly categories: ProductCategoriesRepository,
+    private readonly images: UploadedImageKeysService,
+    private readonly cache: CatalogCacheService,
   ) {}
 
   async list(ctx: VendorContext): Promise<readonly VendorProductResponse[]> {
@@ -90,8 +101,14 @@ export class VendorProductsService {
   ): Promise<VendorProductResponse> {
     await assertProductCategoryExists(this.categories, body.categoryId);
     if (body.imageKeys !== undefined) {
-      assertProductImageKeysOwned(ctx.dispensaryId, body.imageKeys);
+      await this.images.assertBindable({
+        dispensaryId: ctx.dispensaryId,
+        field: 'imageKeys',
+        keys: body.imageKeys,
+        families: PRODUCT_IMAGE_FAMILIES,
+      });
     }
+    // A new product has no listings yet, so no cached menu can contain it.
     const row = await this.products.create(toNewProductColumns(ctx.dispensaryId, body));
     return projectProduct(row, false);
   }
@@ -135,10 +152,19 @@ export class VendorProductsService {
       await assertProductCategoryExists(this.categories, body.categoryId);
     }
     assertBeverageInvariants(existing, body);
+    if (existing.sourceProductId !== null) {
+      await this.assertForkGovernance(existing, existing.sourceProductId, body);
+    }
     if (body.imageKeys !== undefined) {
       // Baseline = the persisted row, so a product forked earlier can retain the
-      // inherited catalog photos while any new key stays under this prefix.
-      assertProductImageKeysAllowed(ctx.dispensaryId, body.imageKeys, existing.imageKeys);
+      // inherited catalog photos while any new key must be this store's upload.
+      await this.images.assertBindable({
+        dispensaryId: ctx.dispensaryId,
+        field: 'imageKeys',
+        keys: body.imageKeys,
+        families: PRODUCT_IMAGE_FAMILIES,
+        baseline: existing.imageKeys,
+      });
     }
     const updated = await this.products.updateForDispensary(
       existing.id,
@@ -146,6 +172,7 @@ export class VendorProductsService {
       buildProductPatch(body),
     );
     if (updated === null) throw new NotFoundError('Product', existing.id);
+    await this.invalidateMenusListing(existing.id);
     return projectProduct(updated, false);
   }
 
@@ -161,10 +188,17 @@ export class VendorProductsService {
     // result — a fork can never smuggle an out-of-spec beverage past the
     // statutory limits (also a hard DB CHECK on the products row).
     assertBeverageInvariants(source, body);
+    assertGovernedColumnsUnchanged(source, body);
     if (body.imageKeys !== undefined) {
       // Baseline = the shared source's photos, so the vendor keeps the catalog
-      // imagery it inherits while any newly-uploaded key stays under its prefix.
-      assertProductImageKeysAllowed(ctx.dispensaryId, body.imageKeys, source.imageKeys);
+      // imagery it inherits while any newly-uploaded key must be its own upload.
+      await this.images.assertBindable({
+        dispensaryId: ctx.dispensaryId,
+        field: 'imageKeys',
+        keys: body.imageKeys,
+        families: PRODUCT_IMAGE_FAMILIES,
+        baseline: source.imageKeys,
+      });
     }
     const result = await this.products.forkSharedProductForDispensary({
       sourceProductId: source.id,
@@ -175,12 +209,42 @@ export class VendorProductsService {
     // the reachability read and the row lock; surface as 404 like any product
     // the caller no longer reaches.
     if (result === null) throw new NotFoundError('Product', source.id);
+    // Only the caller's listings were repointed; other stores still list the
+    // shared original, whose row is unchanged.
+    await this.cache.invalidateMenus([ctx.dispensaryId]);
     return projectProduct(result.product, false);
   }
 
   async remove(ctx: VendorContext, id: string): Promise<void> {
     const deleted = await this.products.softDeleteForDispensary(id, ctx.dispensaryId);
     if (!deleted) throw new NotFoundError('Product', id);
+    await this.invalidateMenusListing(id);
+  }
+
+  /**
+   * Fork governance on a later patch of an owned fork: the governed columns
+   * stay equal to the persisted row (which mirrors the source), and the fork
+   * may only be switched back on while its source is live. A source that was
+   * taken down or tombstoned keeps its forks down.
+   */
+  private async assertForkGovernance(
+    fork: Product,
+    sourceProductId: string,
+    body: PatchVendorProductRequest,
+  ): Promise<void> {
+    assertGovernedColumnsUnchanged(fork, body);
+    if (body.isActive !== true || fork.isActive) return;
+    const source = await this.products.findById(sourceProductId);
+    if (source?.deletedAt !== null || !source.isActive) {
+      throw new ValidationError(
+        'This product was withdrawn from the shared catalog and cannot be re-activated',
+        { productId: fork.id, sourceProductId },
+      );
+    }
+  }
+
+  private async invalidateMenusListing(productId: string): Promise<void> {
+    await this.cache.invalidateMenus(await this.products.listDispensaryIdsListing([productId]));
   }
 }
 

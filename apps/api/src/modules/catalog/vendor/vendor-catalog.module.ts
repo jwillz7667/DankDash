@@ -13,16 +13,14 @@
  *   - AuthModule provides RolesGuard; StorageModule provides R2Storage for the
  *     presigned product-image uploads.
  */
-import {
-  ProductCategoriesRepository,
-  ProductsRepository,
-  type Database,
-} from '@dankdash/db';
+import { ProductCategoriesRepository, ProductsRepository, type Database } from '@dankdash/db';
 import { Module, type FactoryProvider } from '@nestjs/common';
 import { DRIZZLE_DB } from '../../../infrastructure/drizzle.module.js';
 import { AuthModule } from '../../auth/auth.module.js';
+import { CatalogCacheService } from '../../catalog-cache/catalog-cache.service.js';
 import { ListingsModule } from '../../listings/listings.module.js';
 import { StorageModule } from '../../storage/storage.module.js';
+import { UploadedImageKeysService } from '../../storage/uploaded-image-keys.service.js';
 import { VendorProductUploadsController } from './vendor-product-uploads.controller.js';
 import { VendorProductUploadsService } from './vendor-product-uploads.service.js';
 import { VendorProductsController } from './vendor-products.controller.js';
@@ -45,11 +43,18 @@ const categoriesRepoProvider: FactoryProvider<ProductCategoriesRepository> = {
 
 const vendorProductsServiceProvider: FactoryProvider<VendorProductsService> = {
   provide: VendorProductsService,
-  inject: [ProductsRepository, ProductCategoriesRepository],
+  inject: [
+    ProductsRepository,
+    ProductCategoriesRepository,
+    UploadedImageKeysService,
+    CatalogCacheService,
+  ],
   useFactory: (
     products: ProductsRepository,
     categories: ProductCategoriesRepository,
-  ): VendorProductsService => new VendorProductsService(products, categories),
+    images: UploadedImageKeysService,
+    cache: CatalogCacheService,
+  ): VendorProductsService => new VendorProductsService(products, categories, images, cache),
 };
 
 @Module({

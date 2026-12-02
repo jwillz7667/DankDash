@@ -5,8 +5,8 @@
  * `VendorProductsService.create` (the standalone product surface) and
  * `VendorListingsService.createWithProduct` (the combined "add a menu item"
  * surface that creates a product and its listing in one transaction). These
- * pure helpers are the single source for the column mapping, the
- * category-existence pre-flight, and the image-key ownership guard so the two
+ * helpers are the single source for the column mapping, the category-existence
+ * pre-flight, the product image families and the fork governance guard so the
  * paths cannot drift apart.
  *
  * Compliance note: the beverage statutory caps are NOT re-checked here — the
@@ -14,10 +14,14 @@
  * and is reused verbatim by every vendor create DTO, so admission validation
  * stays single-sourced at the boundary.
  */
-import { type NewProduct, type ProductCategoriesRepository } from '@dankdash/db';
+import { type NewProduct, type Product, type ProductCategoriesRepository } from '@dankdash/db';
 import { ValidationError } from '@dankdash/types';
-import { isProductImageKeyOwnedBy } from './vendor-product-image-keys.js';
-import type { CreateVendorProductRequest } from './dto/vendor-product.dto.js';
+import { Decimal } from 'decimal.js';
+import type {
+  CreateVendorProductRequest,
+  PatchVendorProductRequest,
+} from './dto/vendor-product.dto.js';
+import type { ImageKeyFamily } from '../../storage/dispensary-image-keys.js';
 
 /**
  * Maps a validated create request onto the `products` insert columns. Fields
@@ -52,44 +56,48 @@ export function toNewProductColumns(
 }
 
 /**
- * Rejects any imageKey that does not sit under this dispensary's own R2 prefix,
- * so a vendor cannot bind its product to another tenant's (or the admin
- * catalog's) uploaded objects. The presign endpoint only ever mints keys under
- * this prefix, so a legitimate round-trip always passes.
+ * Image families a vendor product may reference. A product may reuse the
+ * dispensary's own listing or brand photos, so all three are allowed; every
+ * NEW key must still be a strict-shape key under the caller's own dispensary
+ * and pass the upload HEAD check (see UploadedImageKeysService).
  */
-export function assertProductImageKeysOwned(dispensaryId: string, keys: readonly string[]): void {
-  const foreign = keys.filter((key) => !isProductImageKeyOwnedBy(dispensaryId, key));
-  if (foreign.length > 0) {
-    throw new ValidationError('imageKeys must reference objects uploaded under this dispensary', {
-      dispensaryId,
-      foreign,
-    });
-  }
-}
+export const PRODUCT_IMAGE_FAMILIES: readonly ImageKeyFamily[] = ['products', 'listings', 'brand'];
 
 /**
- * Like {@link assertProductImageKeysOwned} but also admits any key already on a
- * baseline row. The baseline is the persisted product on an owned patch, or the
- * shared source product on a copy-on-write fork. A vendor editing a forked (or
- * about-to-be-forked) product keeps the inherited catalog photos — which live
- * under the admin/seed or another store's R2 namespace — while any NEW key must
- * still sit under its own prefix. Inherited keys are trustworthy: they can only
- * originate from a shared catalog product, never from vendor-supplied input.
+ * Reject a vendor edit that diverges a copy-on-write fork from its shared
+ * source on a governed column (audit L-11). `baseline` is the shared source on
+ * a fork-and-patch, or the persisted fork on a later patch (whose governed
+ * columns mirror the source, because admin corrections cascade). Numeric
+ * columns compare as decimals, so `"10"` and `"10.000"` are the same value.
  */
-export function assertProductImageKeysAllowed(
-  dispensaryId: string,
-  keys: readonly string[],
-  baselineKeys: readonly string[],
+export function assertGovernedColumnsUnchanged(
+  baseline: Product,
+  patch: PatchVendorProductRequest,
 ): void {
-  const inherited = new Set(baselineKeys);
-  const foreign = keys.filter(
-    (key) => !isProductImageKeyOwnedBy(dispensaryId, key) && !inherited.has(key),
-  );
-  if (foreign.length > 0) {
-    throw new ValidationError('imageKeys must reference objects uploaded under this dispensary', {
-      dispensaryId,
-      foreign,
-    });
+  const changed: string[] = [];
+  if (patch.productType !== undefined && patch.productType !== baseline.productType) {
+    changed.push('productType');
+  }
+  if (patch.servingCount !== undefined && patch.servingCount !== baseline.servingCount) {
+    changed.push('servingCount');
+  }
+  const decimals = [
+    ['thcMgPerUnit', patch.thcMgPerUnit, baseline.thcMgPerUnit],
+    ['cbdMgPerUnit', patch.cbdMgPerUnit, baseline.cbdMgPerUnit],
+    ['weightGramsPerUnit', patch.weightGramsPerUnit, baseline.weightGramsPerUnit],
+    ['thcMgPerServing', patch.thcMgPerServing, baseline.thcMgPerServing],
+  ] as const;
+  for (const [column, next, current] of decimals) {
+    if (next === undefined) continue;
+    const same =
+      next === null || current === null ? next === current : new Decimal(next).eq(current);
+    if (!same) changed.push(column);
+  }
+  if (changed.length > 0) {
+    throw new ValidationError(
+      'Potency and product type of a shared catalog product are governed by the catalog and cannot be changed',
+      { productId: baseline.id, governedColumns: changed },
+    );
   }
 }
 

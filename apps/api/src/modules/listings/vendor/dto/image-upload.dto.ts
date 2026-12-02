@@ -1,14 +1,15 @@
 /**
  * Vendor listing image-upload DTOs.
  *
- *   POST /v1/vendor/listings/image-uploads — mint a presigned R2 POST so the
+ *   POST /v1/vendor/listings/image-uploads — mint a presigned R2 PUT so the
  *   portal can upload a product photo directly to object storage, then PATCH
  *   the listing's `imageKeys` with the returned `objectKey`.
  *
  * Direct-to-R2 (rather than proxying bytes through the API) keeps large image
  * payloads off the Node event loop and the API's request-size limits, and the
- * presigned policy locks both the content type and a size ceiling so the
- * browser cannot upload anything other than the image it declared.
+ * presigned URL signs the content type (and the exact length when declared)
+ * so the browser cannot upload anything other than the image it declared;
+ * the size ceiling is re-verified server-side when the key is bound.
  *
  * The accepted content types are deliberately a closed enum — the policy pins
  * `Content-Type`, and the service maps each to a fixed extension so the stored
@@ -17,12 +18,22 @@
  */
 import { createZodDto } from 'nestjs-zod';
 import { z } from 'zod';
+import { MAX_IMAGE_BYTES } from '../../../storage/dispensary-image-keys.js';
+import { UPLOADABLE_IMAGE_CONTENT_TYPES } from '../../../storage/uploaded-image-keys.service.js';
 
-export const UPLOADABLE_IMAGE_CONTENT_TYPES = ['image/jpeg', 'image/png', 'image/webp'] as const;
+export { UPLOADABLE_IMAGE_CONTENT_TYPES };
 
+/**
+ * `contentLength` is the exact byte size the client will PUT. Optional for
+ * backward compatibility with clients that predate it; when present it is
+ * signed into the presigned URL so R2 refuses any other body size. Either way
+ * the bind step HEADs the object and rejects (and deletes) anything over
+ * {@link MAX_IMAGE_BYTES}.
+ */
 export const ImageUploadRequestSchema = z
   .object({
     contentType: z.enum(UPLOADABLE_IMAGE_CONTENT_TYPES),
+    contentLength: z.number().int().positive().max(MAX_IMAGE_BYTES).optional(),
   })
   .strict();
 

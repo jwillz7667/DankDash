@@ -105,3 +105,28 @@ Privileged roles = `manager`, `owner`, `admin`, `superadmin` (budtender, custome
   post-commit and marks the row dispatched; a drain loop emits anything left undispatched.
   Listeners must therefore be idempotent per `(orderId, toStatus, eventId)`.
 - `OrderTransitionedEvent` gains `eventId` (the `order_events` row id).
+
+## Vendor images and catalog governance (owner: catalog-governance; consumer: portal)
+
+Added by catalog-governance (L-10, L-11, L-12, L-14, L-16). All changes are additive or tighten
+validation; no existing request shape changes.
+
+- `POST /v1/vendor/{listings,products,settings}/image-uploads` body adds optional
+  `contentLength` (integer bytes, 1..5 MiB). When sent it is signed into the presigned PUT, so
+  the browser must PUT exactly that many bytes (`file.size`). The portal should send it.
+  Response unchanged; `headers` still carries only `Content-Type` (browsers set
+  `Content-Length` themselves).
+- Image keys are `dispensaries/<dispensaryId>/<brand|listings|products>/<uuidv7>.<jpg|png|webp>`.
+  On PATCH/POST, every key not already on the row must match that shape for the caller's own
+  dispensary (listings: `listings` family only; products and brand: any family) and must be an
+  uploaded object of at most 5 MiB with the matching content type, else 422 (an oversized or
+  mistyped object is deleted). Keys already persisted on the row are accepted unchanged.
+- Vendor product forks: a fork keeps its source's `productType`, `thcMgPerUnit`,
+  `cbdMgPerUnit`, `weightGramsPerUnit`, `servingCount`, `thcMgPerServing`; a vendor patch that
+  changes them is 422 (equal decimal values are accepted). A fork whose source was taken down
+  cannot be re-activated (422). Admin corrections and takedowns on the source cascade to forks.
+- `GET /v1/admin/products?ownership=all|shared|vendor&dispensaryId=&includeDeleted=&limit=&offset=`
+  → 200 `{ products: [ProductResponse without labResults + createdByDispensaryId,
+sourceProductId, isActive, deletedAt], page: { limit, offset, total } }`.
+- Deleting a listing releases its SKU. `PATCH /v1/vendor/listings/:id { isActive: true }` on a
+  deleted listing whose SKU was reused returns `409 LISTING_SKU_TAKEN`.
