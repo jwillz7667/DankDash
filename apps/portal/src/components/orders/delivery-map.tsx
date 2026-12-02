@@ -34,7 +34,6 @@ export interface DeliveryMapProps {
   readonly delivery: VendorOrderDeliveryGeo | undefined;
   readonly realtime: {
     readonly url: string;
-    readonly token: string;
     readonly dispensaryId?: string;
   };
 }
@@ -46,7 +45,6 @@ export function DeliveryMap({ orderId, status, delivery, realtime }: DeliveryMap
   // delivered/pre-assignment order never opens a socket.
   const { status: connection, location } = useDriverLocation({
     url: realtime.url,
-    token: realtime.token,
     ...(realtime.dispensaryId !== undefined ? { dispensaryId: realtime.dispensaryId } : {}),
     orderId,
     enabled: isLive,

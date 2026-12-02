@@ -266,6 +266,26 @@ describe('MenuItemEditor — edit (vendor-owned)', () => {
 });
 
 describe('MenuItemEditor — edit (product load failure → read-only fallback)', () => {
+  it('logs the hydrate failure instead of swallowing it (L-8)', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const listing = makeListing();
+    const getProduct = vi.fn(async () => Promise.reject(new Error('load failed')));
+    render(
+      <MenuItemEditor
+        mode={{ kind: 'edit', listing }}
+        categories={CATEGORIES}
+        actions={makeActions({ getProduct })}
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+    await screen.findByText(/Catalog product/i);
+    const lines = warn.mock.calls.map((call) => String(call[0]));
+    expect(lines.some((line) => line.includes('product hydrate failed'))).toBe(true);
+    warn.mockRestore();
+  });
+
   it('renders the product read-only and patches only the listing', async () => {
     const listing = makeListing();
     const getProduct = vi.fn(async () => Promise.reject(new Error('load failed')));

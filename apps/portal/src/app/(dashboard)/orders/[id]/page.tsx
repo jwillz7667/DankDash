@@ -92,7 +92,6 @@ export default async function OrderDetailPage({
         delivery={order.delivery}
         realtime={{
           url: NEXT_PUBLIC_REALTIME_URL,
-          token: ctx.accessToken,
           dispensaryId: ctx.dispensary.id,
         }}
       />

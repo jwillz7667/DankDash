@@ -85,3 +85,48 @@ describe('routeRequest — no session', () => {
     expect('clearSession' in decision && decision.clearSession).toBeFalsy();
   });
 });
+
+describe('routeRequest — MFA enrollment allowlist (C-5)', () => {
+  it('lets an MFA-pending session call the enrollment route handlers', () => {
+    expect(routeRequest({ path: '/api/portal/mfa/setup', session: { mfaRequired: true } })).toEqual(
+      { kind: 'next' },
+    );
+    expect(
+      routeRequest({ path: '/api/portal/mfa/confirm', session: { mfaRequired: true } }),
+    ).toEqual({ kind: 'next' });
+  });
+
+  it('does not let an MFA-pending session reach other portal APIs', () => {
+    expect(
+      routeRequest({ path: '/api/portal/realtime/ticket', session: { mfaRequired: true } }),
+    ).toEqual({ kind: 'redirect', to: '/two-factor' });
+  });
+});
+
+describe('routeRequest — invite-only sessions (C-6)', () => {
+  const session = { inviteAcceptanceRequired: true };
+
+  it('confines the session to /invitations', () => {
+    expect(routeRequest({ path: '/dashboard', session })).toEqual({
+      kind: 'redirect',
+      to: '/invitations',
+    });
+    expect(routeRequest({ path: '/invitations', session })).toEqual({ kind: 'next' });
+  });
+
+  it('routes /login to /invitations', () => {
+    expect(routeRequest({ path: '/login', session })).toEqual({
+      kind: 'redirect',
+      to: '/invitations',
+    });
+  });
+
+  it('puts MFA enrollment ahead of invite acceptance', () => {
+    expect(
+      routeRequest({
+        path: '/invitations',
+        session: { inviteAcceptanceRequired: true, mfaRequired: true },
+      }),
+    ).toEqual({ kind: 'redirect', to: '/two-factor' });
+  });
+});

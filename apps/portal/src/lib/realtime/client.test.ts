@@ -1,5 +1,6 @@
 import type { Socket } from 'socket.io-client';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { RealtimeTicketError } from './ticket.js';
 import {
   RealtimeClient,
   type DriverLocation,
@@ -9,15 +10,29 @@ import {
 
 type AnyListener = (...args: unknown[]) => void;
 
+interface HandshakeAuth {
+  readonly token: string;
+  readonly dispensaryId?: string;
+}
+
 interface ConnectOptions {
-  readonly auth: { readonly token: string; readonly dispensaryId?: string };
+  readonly auth: (cb: (data: HandshakeAuth) => void) => void;
+}
+
+function resolveAuth(options: ConnectOptions | undefined): Promise<HandshakeAuth> {
+  return new Promise((resolve) => {
+    options?.auth(resolve);
+  });
 }
 
 interface FakeSocket {
   readonly listeners: Map<string, Set<AnyListener>>;
+  active: boolean;
+  connectCalls: number;
+  connect(): FakeSocket;
   emit(event: string, payload: unknown): void;
   emitConnect(): void;
-  emitDisconnect(): void;
+  emitDisconnect(reason?: string): void;
   emitConnectError(): void;
   on(event: string, listener: AnyListener): FakeSocket;
   off(event: string, listener: AnyListener): FakeSocket;
@@ -30,6 +45,12 @@ function createFakeSocket(): FakeSocket {
 
   const fakeSocket: FakeSocket = {
     listeners,
+    active: true,
+    connectCalls: 0,
+    connect() {
+      fakeSocket.connectCalls += 1;
+      return fakeSocket;
+    },
     emit(event, payload) {
       listeners.get(event)?.forEach((l) => {
         l(payload);
@@ -40,9 +61,9 @@ function createFakeSocket(): FakeSocket {
         l();
       });
     },
-    emitDisconnect() {
+    emitDisconnect(reason = 'transport close') {
       listeners.get('disconnect')?.forEach((l) => {
-        l();
+        l(reason);
       });
     },
     emitConnectError() {
@@ -92,12 +113,16 @@ function buildFactory(socket: FakeSocket): {
 }
 
 describe('RealtimeClient', () => {
-  it('connects to the /vendor namespace with the bearer token in auth', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('connects to the /vendor namespace with a freshly fetched ticket in auth', async () => {
     const fake = createFakeSocket();
     const { factory, calls } = buildFactory(fake);
     const client = new RealtimeClient({
       url: 'wss://rt.test',
-      token: 'jwt-1',
+      getToken: async () => 'jwt-1',
       dispensaryId: 'd-1',
       socketFactory: factory as unknown as RealtimeClient['factory'],
     });
@@ -106,8 +131,76 @@ describe('RealtimeClient', () => {
 
     expect(calls).toHaveLength(1);
     expect(calls[0]?.url).toBe('wss://rt.test/vendor');
-    expect(calls[0]?.options.auth.token).toBe('jwt-1');
-    expect(calls[0]?.options.auth.dispensaryId).toBe('d-1');
+    const auth = await resolveAuth(calls[0]?.options);
+    expect(auth).toEqual({ token: 'jwt-1', dispensaryId: 'd-1' });
+  });
+
+  it('fetches a new ticket for every handshake attempt (H-18 / M-3)', async () => {
+    const fake = createFakeSocket();
+    const { factory, calls } = buildFactory(fake);
+    let n = 0;
+    const getToken = vi.fn(async () => {
+      n += 1;
+      return `ticket-${String(n)}`;
+    });
+    const client = new RealtimeClient({
+      url: 'wss://rt.test',
+      getToken,
+      socketFactory: factory as unknown as RealtimeClient['factory'],
+    });
+    client.connect();
+    expect((await resolveAuth(calls[0]?.options)).token).toBe('ticket-1');
+    // Socket.io invokes the auth function again on reconnect.
+    expect((await resolveAuth(calls[0]?.options)).token).toBe('ticket-2');
+    expect(getToken).toHaveBeenCalledTimes(2);
+  });
+
+  it('reconnects itself after a server-initiated disconnect', () => {
+    vi.useFakeTimers();
+    const fake = createFakeSocket();
+    const { factory } = buildFactory(fake);
+    const client = new RealtimeClient({
+      url: 'wss://rt.test',
+      getToken: async () => 'jwt-1',
+      socketFactory: factory as unknown as RealtimeClient['factory'],
+    });
+    client.connect();
+    fake.emitConnect();
+    fake.emitDisconnect('io server disconnect');
+    expect(client.getStatus()).toBe('disconnected');
+    vi.advanceTimersByTime(500);
+    expect(fake.connectCalls).toBe(1);
+    expect(client.getStatus()).toBe('connecting');
+  });
+
+  it('retries a rejected handshake with backoff but stops once the session is gone', async () => {
+    vi.useFakeTimers();
+    const fake = createFakeSocket();
+    const { factory, calls } = buildFactory(fake);
+    const getToken = vi
+      .fn<() => Promise<string>>()
+      .mockRejectedValueOnce(new RealtimeTicketError(502))
+      .mockRejectedValueOnce(new RealtimeTicketError(401));
+    const client = new RealtimeClient({
+      url: 'wss://rt.test',
+      getToken,
+      socketFactory: factory as unknown as RealtimeClient['factory'],
+    });
+    client.connect();
+
+    // Transient ticket failure: empty token, server rejects, we retry.
+    expect((await resolveAuth(calls[0]?.options)).token).toBe('');
+    fake.active = false;
+    fake.emitConnectError();
+    vi.advanceTimersByTime(500);
+    expect(fake.connectCalls).toBe(1);
+
+    // 401 from the ticket route: no further reconnects.
+    expect((await resolveAuth(calls[0]?.options)).token).toBe('');
+    fake.emitConnectError();
+    vi.advanceTimersByTime(60_000);
+    expect(fake.connectCalls).toBe(1);
+    expect(client.getStatus()).toBe('error');
   });
 
   it('is idempotent — calling connect twice opens at most one socket', () => {
@@ -115,7 +208,7 @@ describe('RealtimeClient', () => {
     const { factory, calls } = buildFactory(fake);
     const client = new RealtimeClient({
       url: 'wss://rt.test',
-      token: 'jwt-1',
+      getToken: async () => 'jwt-1',
       socketFactory: factory as unknown as RealtimeClient['factory'],
     });
     client.connect();
@@ -128,7 +221,7 @@ describe('RealtimeClient', () => {
     const { factory } = buildFactory(fake);
     const client = new RealtimeClient({
       url: 'wss://rt.test',
-      token: 'jwt-1',
+      getToken: async () => 'jwt-1',
       socketFactory: factory as unknown as RealtimeClient['factory'],
     });
 
@@ -158,7 +251,7 @@ describe('RealtimeClient', () => {
     const { factory } = buildFactory(fake);
     const client = new RealtimeClient({
       url: 'wss://rt.test',
-      token: 'jwt-1',
+      getToken: async () => 'jwt-1',
       socketFactory: factory as unknown as RealtimeClient['factory'],
     });
 
@@ -175,7 +268,7 @@ describe('RealtimeClient', () => {
     const { factory } = buildFactory(fake);
     const client = new RealtimeClient({
       url: 'wss://rt.test',
-      token: 'jwt-1',
+      getToken: async () => 'jwt-1',
       socketFactory: factory as unknown as RealtimeClient['factory'],
     });
 
@@ -216,7 +309,7 @@ describe('RealtimeClient', () => {
     const { factory } = buildFactory(fake);
     const client = new RealtimeClient({
       url: 'wss://rt.test',
-      token: 'jwt-1',
+      getToken: async () => 'jwt-1',
       socketFactory: factory as unknown as RealtimeClient['factory'],
     });
     client.connect();
@@ -246,7 +339,7 @@ describe('RealtimeClient', () => {
     const { factory } = buildFactory(fake);
     const client = new RealtimeClient({
       url: 'wss://rt.test',
-      token: 'jwt-1',
+      getToken: async () => 'jwt-1',
       socketFactory: factory as unknown as RealtimeClient['factory'],
     });
     client.connect();
@@ -275,7 +368,7 @@ describe('RealtimeClient', () => {
     const { factory } = buildFactory(fake);
     const client = new RealtimeClient({
       url: 'wss://rt.test',
-      token: 'jwt-1',
+      getToken: async () => 'jwt-1',
       socketFactory: factory as unknown as RealtimeClient['factory'],
     });
     expect(() => client.on('order:created', vi.fn())).toThrow(/before connect/u);
@@ -286,7 +379,7 @@ describe('RealtimeClient', () => {
     const { factory } = buildFactory(fake);
     const client = new RealtimeClient({
       url: 'wss://rt.test',
-      token: 'jwt-1',
+      getToken: async () => 'jwt-1',
       socketFactory: factory as unknown as RealtimeClient['factory'],
     });
 
@@ -300,15 +393,15 @@ describe('RealtimeClient', () => {
     expect(observed[observed.length - 1]).toBe('idle');
   });
 
-  it('omits dispensaryId from the handshake auth when not provided', () => {
+  it('omits dispensaryId from the handshake auth when not provided', async () => {
     const fake = createFakeSocket();
     const { factory, calls } = buildFactory(fake);
     const client = new RealtimeClient({
       url: 'wss://rt.test',
-      token: 'jwt-1',
+      getToken: async () => 'jwt-1',
       socketFactory: factory as unknown as RealtimeClient['factory'],
     });
     client.connect();
-    expect(calls[0]?.options.auth.dispensaryId).toBeUndefined();
+    expect((await resolveAuth(calls[0]?.options)).dispensaryId).toBeUndefined();
   });
 });
