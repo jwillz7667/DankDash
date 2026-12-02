@@ -135,6 +135,7 @@ function makeProduct(overrides: Partial<Product> = {}): Product {
     imageKeys: ['products/sunny-side/sour-tangie/01.jpg'],
     searchVector: null,
     createdByDispensaryId: null,
+    sourceProductId: null,
     effectsTags: ['uplifting'],
     flavorTags: ['citrus'],
     isActive: true,

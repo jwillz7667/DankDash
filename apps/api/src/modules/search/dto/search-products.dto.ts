@@ -15,9 +15,9 @@
  *                    expose 'cbd' and 'balanced' for tincture/edible browse.
  *   dispensary_id  — narrows results to products the named store actively
  *                    carries (active + in-stock listings). The dispensary
- *                    must be active and non-deleted; the service layer
- *                    enforces that and 404s otherwise — keeping a soft-
- *                    deleted store from being a passive product index.
+ *                    must be active and non-deleted; the repository filter
+ *                    requires it, so a paused or deleted store yields an
+ *                    empty page and is never a passive product index.
  *   limit          — page size, 1..50. Default 24 so the iOS grid renders
  *                    a clean 3x8.
  *   offset         — page offset, ≥0. We use offset rather than a cursor

@@ -14,8 +14,8 @@
  *   list                          — one page of the reverse-chron feed, each
  *                                    save hydrated into a card summary through
  *                                    the owning repository (never a cross-domain
- *                                    join). Saves whose target has since gone
- *                                    inactive are dropped from the page.
+ *                                    join). Saves whose target is no longer
+ *                                    publicly visible are dropped from the page.
  *
  * `now` is threaded so the dispensary open/closed projection is deterministic
  * under test; the controller passes `new Date()` at the boundary.
@@ -54,8 +54,9 @@ export class FavoritesService {
   }
 
   async addProduct(userId: string, productId: string): Promise<void> {
-    const row = await this.products.findById(productId);
-    if (row?.deletedAt !== null || !row.isActive) {
+    // Same visibility rule as global browse and product detail (audit L-12).
+    const row = await this.products.findPubliclyVisibleById(productId);
+    if (row === null) {
       throw new NotFoundError('Product', productId);
     }
     await this.favorites.addProduct(userId, productId);
@@ -82,7 +83,7 @@ export class FavoritesService {
 
     const [dispensaries, products] = await Promise.all([
       this.dispensaries.findManyByIds(dispensaryIds),
-      this.products.findManyByIds(productIds),
+      this.products.findManyPubliclyVisibleByIds(productIds),
     ]);
 
     const dispensaryById = new Map<string, Dispensary>(
@@ -90,9 +91,8 @@ export class FavoritesService {
         .filter((row) => row.deletedAt === null && row.status === 'active')
         .map((row) => [row.id, row]),
     );
-    const productById = new Map<string, Product>(
-      products.filter((row) => row.deletedAt === null && row.isActive).map((row) => [row.id, row]),
-    );
+    // The repository already applied the public visibility rule.
+    const productById = new Map<string, Product>(products.map((row) => [row.id, row]));
 
     const favorites: FavoriteItem[] = [];
     for (const row of page.rows) {

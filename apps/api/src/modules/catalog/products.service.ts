@@ -2,10 +2,12 @@
  * Product orchestration.
  *
  *   getById(id) — projects a single product + its lab results into the
- *                 public ProductResponse shape. Soft-deleted or inactive
- *                 products surface as 404 (we never expose tombstones to
- *                 customers; admins go through dedicated read paths in
- *                 Phase 4.3).
+ *                 public ProductResponse shape. A product is readable only
+ *                 when the global browse could show it (audit L-12):
+ *                 active, not tombstoned, and either shared catalog or a
+ *                 vendor-owned product with a buyable listing at an active
+ *                 store. Anything else is a 404, so a vendor's private or
+ *                 unlisted product cannot be read by id.
  *
  * Lab results are fetched in parallel with the product row. The repository
  * already orders them newest-first by `tested_at` so the iOS client can
@@ -43,11 +45,11 @@ export class ProductsService {
 
   async getById(id: string): Promise<ProductResponse> {
     const [product, labResults] = await Promise.all([
-      this.products.findById(id),
+      this.products.findPubliclyVisibleById(id),
       this.labResults.listForProduct(id),
     ]);
 
-    if (product?.deletedAt !== null || !product.isActive) {
+    if (product === null) {
       throw new NotFoundError('Product', id);
     }
 
@@ -61,12 +63,9 @@ export class ProductsService {
    * cross-dispensary listing set. A live-but-uncarried product returns an
    * empty page, distinct from a 404 for a product that doesn't exist.
    */
-  async getListings(
-    id: string,
-    query: ProductListingsQuery,
-  ): Promise<ProductListingsResponse> {
-    const product = await this.products.findById(id);
-    if (product?.deletedAt !== null || !product.isActive) {
+  async getListings(id: string, query: ProductListingsQuery): Promise<ProductListingsResponse> {
+    const product = await this.products.findPubliclyVisibleById(id);
+    if (product === null) {
       throw new NotFoundError('Product', id);
     }
 

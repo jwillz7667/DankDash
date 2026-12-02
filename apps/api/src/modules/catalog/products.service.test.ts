@@ -47,6 +47,7 @@ function makeProduct(overrides: Partial<Product> = {}): Product {
     imageKeys: ['products/sunny-side/sour-tangie/01.jpg'],
     searchVector: null,
     createdByDispensaryId: null,
+    sourceProductId: null,
     effectsTags: ['uplifting', 'creative'],
     flavorTags: ['citrus', 'pine'],
     isActive: true,
@@ -105,15 +106,28 @@ interface FakeListingPage {
   readonly total: number;
 }
 
-class FakeProductsRepo implements Pick<ProductsRepository, 'findById'> {
+class FakeProductsRepo implements Pick<ProductsRepository, 'findPubliclyVisibleById'> {
   public readonly rows = new Map<string, Product>();
 
   seed(product: Product): void {
     this.rows.set(product.id, product);
   }
 
-  findById(id: string): Promise<Product | null> {
-    return Promise.resolve(this.rows.get(id) ?? null);
+  /** Vendor-owned products that have a buyable listing somewhere. */
+  public readonly buyable = new Set<string>();
+
+  /** Mirrors the repository's public visibility rule (global browse). */
+  private isPubliclyVisible(row: Product): boolean {
+    return (
+      row.isActive &&
+      row.deletedAt === null &&
+      (row.createdByDispensaryId === null || this.buyable.has(row.id))
+    );
+  }
+
+  findPubliclyVisibleById(id: string): Promise<Product | null> {
+    const row = this.rows.get(id);
+    return Promise.resolve(row !== undefined && this.isPubliclyVisible(row) ? row : null);
   }
 }
 
@@ -266,6 +280,20 @@ describe('ProductsService.getById', () => {
     const rig = makeRig();
     rig.products.seed(makeProduct({ id: 'p1', isActive: false }));
     await expect(rig.service.getById('p1')).rejects.toBeInstanceOf(NotFoundError);
+  });
+
+  it('404s a vendor-owned product with no buyable listing (audit L-12)', async () => {
+    const rig = makeRig();
+    rig.products.seed(
+      makeProduct({ id: 'p1', createdByDispensaryId: '01935f3d-0000-7000-8000-0000000000d1' }),
+    );
+    await expect(rig.service.getById('p1')).rejects.toBeInstanceOf(NotFoundError);
+    await expect(rig.service.getListings('p1', { limit: 10, offset: 0 })).rejects.toBeInstanceOf(
+      NotFoundError,
+    );
+
+    rig.products.buyable.add('p1');
+    await expect(rig.service.getById('p1')).resolves.toMatchObject({ id: 'p1' });
   });
 });
 
