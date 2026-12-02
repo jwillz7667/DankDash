@@ -131,6 +131,13 @@ public struct OrderTrackingFeature: Sendable {
     /// Report-sheet failure message, shown inline in the sheet.
     public var disputeError: String?
 
+    /// "Cancel order?" confirmation is showing.
+    public var isConfirmingCancel: Bool = false
+    /// `POST /v1/orders/:id/cancel` in flight.
+    public var isCancelling: Bool = false
+    /// Cancel failure (e.g. the dispensary accepted in the meantime).
+    public var cancelError: String?
+
     public init(
       orderId: UUID,
       order: Order? = nil,
@@ -198,6 +205,12 @@ public struct OrderTrackingFeature: Sendable {
       order?.status == .delivered && dispute == nil
     }
 
+    /// The customer can cancel until the dispensary accepts: the order
+    /// machine only takes `CUSTOMER_CANCEL` from `placed`.
+    public var canCancel: Bool {
+      order?.status == .placed && !isCancelling
+    }
+
     /// The report sheet can submit once there's a non-empty description and
     /// no request already in flight.
     public var canSubmitDispute: Bool {
@@ -249,6 +262,11 @@ public struct OrderTrackingFeature: Sendable {
     case disputeSubmitted(Result<OrderDispute, EquatableError>)
     case disputeLoaded(OrderDispute?)
 
+    case cancelOrderTapped
+    case cancelConfirmationDismissed
+    case cancelOrderConfirmed
+    case cancelOrderResponse(Result<OrderStatus, EquatableError>)
+
     case delegate(Delegate)
 
     @CasePathable
@@ -276,6 +294,7 @@ public struct OrderTrackingFeature: Sendable {
     case driverRefetch
     case disputeSubmit
     case disputeFetch
+    case cancelOrder
   }
 
   public var body: some ReducerOf<Self> {
@@ -518,6 +537,48 @@ public struct OrderTrackingFeature: Sendable {
 
       case .disputeLoaded(let dispute):
         state.dispute = dispute
+        return .none
+
+      case .cancelOrderTapped:
+        guard state.canCancel else { return .none }
+        state.cancelError = nil
+        state.isConfirmingCancel = true
+        return .none
+
+      case .cancelConfirmationDismissed:
+        state.isConfirmingCancel = false
+        return .none
+
+      case .cancelOrderConfirmed:
+        state.isConfirmingCancel = false
+        guard state.canCancel else { return .none }
+        state.isCancelling = true
+        state.cancelError = nil
+        let orderId = state.orderId
+        return .run { [ordersAPIClient] send in
+          do {
+            let status = try await ordersAPIClient.cancelOrder(orderId)
+            await send(.cancelOrderResponse(.success(status)))
+          } catch {
+            await send(.cancelOrderResponse(.failure(EquatableError(error))))
+          }
+        }.cancellable(id: CancelID.cancelOrder, cancelInFlight: true)
+
+      case .cancelOrderResponse(.success(let status)):
+        state.isCancelling = false
+        // Reflect the server's transition now; the realtime stream or the
+        // next detail fetch confirms it.
+        if let order = state.order {
+          state.order = order.withStatus(status, at: now)
+        }
+        return .none
+
+      case .cancelOrderResponse(.failure(let err)):
+        // Typically 422: the dispensary accepted while the customer was
+        // deciding. Surface the server's reason; the status refresh comes
+        // from realtime / polling as usual.
+        state.isCancelling = false
+        state.cancelError = err.message
         return .none
 
       case .delegate:
