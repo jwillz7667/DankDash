@@ -77,6 +77,22 @@ describe('createUndiciDispatcher', () => {
     await server.close();
   });
 
+  it('aborts an in-flight request when the caller signal fires', async () => {
+    server.setHandler(() => {
+      // Never respond: the abort must end the request.
+    });
+    const dispatcher = createUndiciDispatcher();
+    const controller = new AbortController();
+    const pending = dispatcher({
+      method: 'GET',
+      url: `${server.origin}/hang`,
+      headers: {},
+      signal: controller.signal,
+    });
+    setTimeout(() => controller.abort(), 20);
+    await expect(pending).rejects.toThrow();
+  });
+
   it('issues a GET, returns 2xx + body, and lower-cases response headers', async () => {
     server.setHandler((_req, res) => {
       res.writeHead(200, { 'Content-Type': 'application/json', 'X-Trace-Id': 'abc' });

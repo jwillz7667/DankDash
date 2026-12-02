@@ -52,6 +52,7 @@ export const ReceiptResponseSchema = z
   .object({
     Id: z.number().int().nonnegative(),
     ReceiptNumber: z.string().min(1),
+    ExternalReceiptNumber: z.string().nullable().optional(),
     SalesDateTime: isoDateTime,
     SalesCustomerType: salesCustomerTypeSchema,
     TotalPackages: z.number().int().nonnegative(),
@@ -61,6 +62,27 @@ export const ReceiptResponseSchema = z
   })
   .passthrough();
 
-export const ReceiptListResponseSchema = z.array(ReceiptResponseSchema);
+/**
+ * Metrc v2 list responses are a paging envelope
+ * (`{ Data, Total, TotalRecords, PageSize, RecordsOnPage, CurrentPage,
+ * TotalPages }`, see the per-state `/Documentation/PrintableList`, e.g.
+ * https://api-oh.metrc.com/Documentation/PrintableList). A bare array is
+ * still accepted: it is what an unpaged call returns. Both normalize to
+ * `{ data, totalPages }`; `totalPages` is undefined when the upstream did
+ * not say, and the client then stops on a short page.
+ */
+const pagedReceiptListSchema = z
+  .object({
+    Data: z.array(ReceiptResponseSchema),
+    TotalPages: z.number().int().nonnegative().optional(),
+  })
+  .passthrough()
+  .transform((env) => ({ data: env.Data, totalPages: env.TotalPages }));
+
+const bareReceiptListSchema = z
+  .array(ReceiptResponseSchema)
+  .transform((data) => ({ data, totalPages: undefined as number | undefined }));
+
+export const ReceiptListResponseSchema = z.union([pagedReceiptListSchema, bareReceiptListSchema]);
 
 export type ReceiptResponse = z.infer<typeof ReceiptResponseSchema>;

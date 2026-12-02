@@ -61,12 +61,22 @@ export interface CreateReceiptInput {
   readonly licenseNumber: string;
   /** Per-facility Metrc user API key, decrypted at call site. */
   readonly userKey: string;
+  /**
+   * Our own identifier for the sale, sent as Metrc's
+   * `ExternalReceiptNumber` and echoed back on reads. DankDash sends the
+   * order id so a receipt can be matched to exactly one order.
+   */
+  readonly externalReceiptNumber?: string;
+  /** Cancels the request. An abort after send is an `unknown_outcome` failure. */
+  readonly signal?: AbortSignal;
 }
 
 export interface MetrcReceipt {
   /** Upstream-assigned receipt ID; surfaced via `/receipts/active` lookups. */
   readonly id: number;
   readonly receiptNumber: string;
+  /** Echo of `CreateReceiptInput.externalReceiptNumber`; null for receipts created elsewhere. */
+  readonly externalReceiptNumber: string | null;
   readonly salesDateTime: Date;
   readonly salesCustomerType: MetrcSalesCustomerType;
   readonly totalPackages: number;
@@ -91,6 +101,13 @@ export interface ListActiveReceiptsInput {
   readonly lastModifiedEnd: Date;
   readonly licenseNumber: string;
   readonly userKey: string;
+  readonly signal?: AbortSignal;
+}
+
+export type MetrcReceiptListState = 'active' | 'inactive';
+
+export interface ListReceiptsInput extends ListActiveReceiptsInput {
+  readonly state: MetrcReceiptListState;
 }
 
 export interface GetReceiptInput {
