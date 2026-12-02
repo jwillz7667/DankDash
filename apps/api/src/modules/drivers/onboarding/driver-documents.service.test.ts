@@ -1,0 +1,168 @@
+import { describe, expect, it } from 'vitest';
+import { DRIVER_DOCUMENT_MAX_BYTES, DriverDocumentsService } from './driver-documents.service.js';
+import type { ApplicationDocumentKind } from './dto/index.js';
+import type {
+  ObjectHead,
+  PresignUploadOptions,
+  PresignedUpload,
+  R2Storage,
+} from '@dankdash/storage';
+
+const USER_ID = '01935f3d-0000-7000-8000-0000000000a1';
+const PREFIX = `drivers/${USER_ID}/documents`;
+const NOW = new Date('2026-06-01T12:00:00.000Z');
+
+class FakeStorage {
+  public presignCalls: PresignUploadOptions[] = [];
+  public objects = new Map<string, ObjectHead>();
+
+  presignUpload = (opts: PresignUploadOptions): Promise<PresignedUpload> => {
+    this.presignCalls.push(opts);
+    return Promise.resolve({
+      url: `https://r2.example/private/${opts.key}?X-Amz-Signature=x`,
+      method: 'PUT',
+      headers: { 'Content-Type': opts.contentType },
+      expiresAt: new Date(NOW.getTime() + 300_000),
+    });
+  };
+
+  headObject = (key: string): Promise<ObjectHead | null> =>
+    Promise.resolve(this.objects.get(key) ?? null);
+}
+
+function rig(): { service: DriverDocumentsService; storage: FakeStorage } {
+  const storage = new FakeStorage();
+  return { service: new DriverDocumentsService(storage as unknown as R2Storage), storage };
+}
+
+function doc(
+  kind: ApplicationDocumentKind,
+  storageKey: string,
+  mimeType = 'image/jpeg',
+): { kind: ApplicationDocumentKind; storageKey: string; mimeType: string } {
+  return { kind, storageKey, mimeType };
+}
+
+describe('DriverDocumentsService.presignUpload', () => {
+  it('mints a key under the caller prefix + kind and signs the exact length into a private PUT', async () => {
+    const { service, storage } = rig();
+
+    const out = await service.presignUpload(
+      USER_ID,
+      { kind: 'insurance', contentType: 'application/pdf', contentLength: 4096 },
+      NOW,
+    );
+
+    expect(out.key).toMatch(
+      new RegExp(
+        `^${PREFIX}/insurance/[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}\\.pdf$`,
+      ),
+    );
+    expect(out.uploadUrl).toContain(out.key);
+    expect(out.expiresAt).toBe('2026-06-01T12:05:00.000Z');
+    expect(storage.presignCalls).toEqual([
+      {
+        key: out.key,
+        contentType: 'application/pdf',
+        contentLengthMax: DRIVER_DOCUMENT_MAX_BYTES,
+        contentLength: 4096,
+        expiresInSec: 300,
+      },
+    ]);
+  });
+
+  it('fails closed with 503 when no private bucket is configured', async () => {
+    const service = new DriverDocumentsService(null);
+    await expect(
+      service.presignUpload(USER_ID, {
+        kind: 'license',
+        contentType: 'image/png',
+        contentLength: 1,
+      }),
+    ).rejects.toMatchObject({ code: 'FEATURE_DISABLED', statusCode: 503 });
+    await expect(service.verifyApplicationDocuments(USER_ID, [])).rejects.toMatchObject({
+      code: 'FEATURE_DISABLED',
+    });
+  });
+});
+
+describe('DriverDocumentsService.verifyApplicationDocuments', () => {
+  const license = `${PREFIX}/license/a.jpg`;
+  const insurance = `${PREFIX}/insurance/b.pdf`;
+
+  it('maps verified keys onto their columns', async () => {
+    const { service, storage } = rig();
+    storage.objects.set(license, { contentLength: 10, contentType: 'image/jpeg' });
+    storage.objects.set(insurance, { contentLength: 20, contentType: 'application/pdf' });
+
+    await expect(
+      service.verifyApplicationDocuments(USER_ID, [
+        doc('drivers_license', license),
+        doc('vehicle_insurance', insurance, 'application/pdf'),
+      ]),
+    ).resolves.toEqual({ licenseDocKey: license, insuranceDocKey: insurance });
+  });
+
+  it.each<{
+    name: string;
+    docs: ReturnType<typeof doc>[];
+    head?: ObjectHead;
+    reason: string;
+  }>([
+    {
+      name: 'another user prefix',
+      docs: [doc('drivers_license', license.replace(USER_ID, 'someone-else'))],
+      reason: 'foreign_key',
+    },
+    {
+      name: 'a key filed under a different kind',
+      docs: [doc('vehicle_insurance', license)],
+      reason: 'foreign_key',
+    },
+    {
+      name: 'path traversal',
+      docs: [doc('drivers_license', `${PREFIX}/license/../../x/y.jpg`)],
+      reason: 'foreign_key',
+    },
+    { name: 'a missing object', docs: [doc('drivers_license', license)], reason: 'not_uploaded' },
+    {
+      name: 'an oversize object',
+      docs: [doc('drivers_license', license)],
+      head: { contentLength: DRIVER_DOCUMENT_MAX_BYTES + 1, contentType: 'image/jpeg' },
+      reason: 'size',
+    },
+    {
+      name: 'an unknown size',
+      docs: [doc('drivers_license', license)],
+      head: { contentLength: null, contentType: 'image/jpeg' },
+      reason: 'size',
+    },
+    {
+      name: 'a disallowed stored type',
+      docs: [doc('drivers_license', license, 'text/html')],
+      head: { contentLength: 5, contentType: 'text/html' },
+      reason: 'content_type',
+    },
+    {
+      name: 'a stored type that differs from the declared one',
+      docs: [doc('drivers_license', license, 'image/png')],
+      head: { contentLength: 5, contentType: 'image/jpeg' },
+      reason: 'content_type',
+    },
+    {
+      name: 'a duplicate kind',
+      docs: [doc('drivers_license', license), doc('drivers_license', license)],
+      head: { contentLength: 5, contentType: 'image/jpeg' },
+      reason: 'duplicate_kind',
+    },
+  ])('rejects $name with DRIVER_DOCUMENT_INVALID ($reason)', async ({ docs, head, reason }) => {
+    const { service, storage } = rig();
+    if (head !== undefined) storage.objects.set(license, head);
+
+    await expect(service.verifyApplicationDocuments(USER_ID, docs)).rejects.toMatchObject({
+      code: 'DRIVER_DOCUMENT_INVALID',
+      statusCode: 422,
+      details: { reason },
+    });
+  });
+});

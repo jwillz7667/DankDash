@@ -39,11 +39,11 @@
  * A hard 409 here would dead-end the iOS flow (the client retries the
  * stored draft on relaunch); idempotency keeps the flow recoverable.
  *
- * Document blobs are NOT persisted here — see the DTO header. The
- * manifest is validated at the boundary; the bytes go nowhere until the
- * presigned-upload surface exists. The pending row therefore carries a
- * null `insuranceDocKey` until that surface lands and an admin (or a
- * future upload callback) populates it.
+ * Documents (audit H-21): the scans upload first to the PRIVATE bucket via
+ * `presignDocumentUpload`; the application then names them by key, and
+ * every key is verified (own prefix + kind, exists, size, type) before it
+ * is persisted on `license_doc_key` / `insurance_doc_key` /
+ * `registration_doc_key`. A resubmission re-verifies and replaces the keys.
  */
 import {
   DriversRepository,
@@ -56,8 +56,14 @@ import { DOCUMENT_HASH_CONTEXT } from '@dankdash/db';
 import { DriverError, NotFoundError, RepositoryError } from '@dankdash/types';
 import { Injectable } from '@nestjs/common';
 import { projectDriver } from '../driver.projection.js';
+import { type DriverDocumentsService } from './driver-documents.service.js';
 import type { DriverResponse } from '../dto/index.js';
-import type { DriverApplicationRequest, DriverApplicationResponse } from './dto/index.js';
+import type {
+  DocumentUploadRequest,
+  DocumentUploadResponse,
+  DriverApplicationRequest,
+  DriverApplicationResponse,
+} from './dto/index.js';
 
 export interface DriverOnboardingScopedRepos {
   readonly drivers: DriversRepository;
@@ -73,7 +79,33 @@ export class DriverOnboardingService {
     private readonly db: Database,
     private readonly scopedReposFor: DriverOnboardingScopedReposFactory,
     private readonly hasher: DocumentHasher,
+    private readonly documents: DriverDocumentsService,
   ) {}
+
+  /**
+   * POST /v1/driver/applications/document-uploads. Same population as
+   * `apply`: a customer account, or a user who already has an application
+   * (a resubmission replacing a scan).
+   */
+  async presignDocumentUpload(
+    userId: string,
+    body: DocumentUploadRequest,
+  ): Promise<DocumentUploadResponse> {
+    const user = await this.users.findById(userId);
+    if (user?.deletedAt !== null) {
+      throw new RepositoryError('DriverOnboardingService: authenticated user not found', {
+        userId,
+      });
+    }
+    if (user.role !== 'customer' && (await this.drivers.findByUserId(userId)) === null) {
+      throw new DriverError(
+        'DRIVER_APPLICATION_FORBIDDEN',
+        'only customer accounts can apply to drive',
+        { userId, role: user.role },
+      );
+    }
+    return this.documents.presignUpload(userId, body);
+  }
 
   async me(userId: string): Promise<DriverResponse> {
     const driver = await this.drivers.findByUserId(userId);
@@ -105,15 +137,17 @@ export class DriverOnboardingService {
         return { applicationId: existing.id, status: 'approved', queuePosition: null };
       }
       // Pending row already exists — treat the new submission as an
-      // update to the vehicle details and keep the application in queue.
-      // Vehicle columns are the only patchable fields the client owns;
-      // license number and identity are immutable post-create.
+      // update to the vehicle details + document keys and keep the
+      // application in queue. License number and identity are immutable
+      // post-create.
+      const documentKeys = await this.documents.verifyApplicationDocuments(userId, body.documents);
       const updated = await this.drivers.update(existing.id, {
         vehicleMake: body.vehicleMake,
         vehicleModel: body.vehicleModel,
         vehicleYear: body.vehicleYear,
         vehiclePlate: body.vehiclePlate,
         vehicleColor: body.vehicleColor,
+        ...documentKeys,
       });
       return {
         applicationId: updated?.id ?? existing.id,
@@ -133,6 +167,10 @@ export class DriverOnboardingService {
       );
     }
 
+    // Verified before anything is written: a bad key rejects the whole
+    // application (422 DRIVER_DOCUMENT_INVALID).
+    const documentKeys = await this.documents.verifyApplicationDocuments(userId, body.documents);
+
     const licenseNumberHash = this.hasher.hash(
       body.licenseNumber,
       DOCUMENT_HASH_CONTEXT.DRIVER_LICENSE_NUMBER,
@@ -146,7 +184,11 @@ export class DriverOnboardingService {
       vehicleYear: body.vehicleYear,
       vehiclePlate: body.vehiclePlate,
       vehicleColor: body.vehicleColor,
-      insuranceDocKey: null,
+      insuranceDocKey: documentKeys.insuranceDocKey ?? null,
+      licenseDocKey: documentKeys.licenseDocKey ?? null,
+      registrationDocKey: documentKeys.registrationDocKey ?? null,
+      // The expiry is read off the insurance card by ops at review; the
+      // shift / accept / claim gates refuse a driver until it is set.
       insuranceExpiresAt: null,
       // Pending until an admin clears the background check. Self-apply
       // can never set this — activation is an operator-only action.

@@ -1,10 +1,16 @@
 export {
   ApplicationDocumentKindSchema,
+  DocumentUploadKindSchema,
+  DocumentUploadRequestDto,
+  DocumentUploadRequestSchema,
   DriverApplicationRequestDto,
   DriverApplicationRequestSchema,
   DriverApplicationResponseDto,
   DriverApplicationResponseSchema,
   type ApplicationDocumentKind,
+  type DocumentUploadKind,
+  type DocumentUploadRequest,
+  type DocumentUploadResponse,
   type DriverApplicationRequest,
   type DriverApplicationResponse,
 } from './driver-application.dto.js';

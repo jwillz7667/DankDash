@@ -22,11 +22,13 @@
  */
 import { NotFoundError, RepositoryError } from '@dankdash/types';
 import { describe, expect, it } from 'vitest';
+import { DriverDocumentsService } from './driver-documents.service.js';
 import {
   DriverOnboardingService,
   type DriverOnboardingScopedRepos,
 } from './driver-onboarding.service.js';
 import type { DriverApplicationRequest } from './dto/index.js';
+import type { ObjectHead, R2Storage } from '@dankdash/storage';
 import type {
   Database,
   DocumentHasher,
@@ -98,6 +100,22 @@ function makeDriver(overrides: Partial<Driver> = {}): Driver {
   };
 }
 
+const DOC_PREFIX = `drivers/${USER_ID}/documents`;
+const KEY_LICENSE = `${DOC_PREFIX}/license/0193aaaa-0000-7000-8000-000000000001.jpg`;
+const KEY_INSURANCE = `${DOC_PREFIX}/insurance/0193aaaa-0000-7000-8000-000000000002.pdf`;
+const KEY_REGISTRATION = `${DOC_PREFIX}/registration/0193aaaa-0000-7000-8000-000000000003.pdf`;
+
+/** Private-bucket fake: every listed key exists with the given metadata. */
+class FakePrivateStorage {
+  public objects = new Map<string, ObjectHead>([
+    [KEY_LICENSE, { contentLength: 1024, contentType: 'image/jpeg' }],
+    [KEY_INSURANCE, { contentLength: 2048, contentType: 'application/pdf' }],
+    [KEY_REGISTRATION, { contentLength: 3072, contentType: 'application/pdf' }],
+  ]);
+  headObject = (key: string): Promise<ObjectHead | null> =>
+    Promise.resolve(this.objects.get(key) ?? null);
+}
+
 function makeApplyBody(
   overrides: Partial<DriverApplicationRequest> = {},
 ): DriverApplicationRequest {
@@ -109,16 +127,16 @@ function makeApplyBody(
     vehicleColor: 'white',
     licenseNumber: 'DL-12345',
     documents: [
-      { kind: 'drivers_license', storageKey: 'dl.jpg', mimeType: 'image/jpeg', sizeBytes: 1024 },
+      { kind: 'drivers_license', storageKey: KEY_LICENSE, mimeType: 'image/jpeg', sizeBytes: 1024 },
       {
         kind: 'vehicle_insurance',
-        storageKey: 'ins.pdf',
+        storageKey: KEY_INSURANCE,
         mimeType: 'application/pdf',
         sizeBytes: 2048,
       },
       {
         kind: 'vehicle_registration',
-        storageKey: 'reg.pdf',
+        storageKey: KEY_REGISTRATION,
         mimeType: 'application/pdf',
         sizeBytes: 3072,
       },
@@ -254,12 +272,14 @@ function makeRig(): Rig {
     drivers: drivers as unknown as DriversRepository,
     users: users as unknown as UsersRepository,
   });
+  const storage = new FakePrivateStorage();
   const service = new DriverOnboardingService(
     drivers as unknown as DriversRepository,
     users as unknown as UsersRepository,
     fakeDb as unknown as Database,
     scopedReposFor,
     hasher,
+    new DriverDocumentsService(storage as unknown as R2Storage),
   );
   return { service, drivers, users, hasher, txCalled: (): boolean => txCalled };
 }
@@ -310,7 +330,9 @@ describe('DriverOnboardingService.apply — fresh principal', () => {
     const input = rig.drivers.createCalls[0];
     expect(input?.userId).toBe(USER_ID);
     expect(input?.backgroundCheckPassedAt).toBeNull();
-    expect(input?.insuranceDocKey).toBeNull();
+    expect(input?.insuranceDocKey).toBe(KEY_INSURANCE);
+    expect(input?.licenseDocKey).toBe(KEY_LICENSE);
+    expect(input?.registrationDocKey).toBe(KEY_REGISTRATION);
     expect(input?.vehicleMake).toBe('Toyota');
     expect(rig.users.updateCalls).toEqual([]);
     expect(res).toEqual({ applicationId: DRIVER_ID, status: 'pending', queuePosition: null });
@@ -365,6 +387,9 @@ describe('DriverOnboardingService.apply — idempotency', () => {
       vehicleYear: 2023,
       vehiclePlate: 'ABC-1234',
       vehicleColor: 'red',
+      licenseDocKey: KEY_LICENSE,
+      insuranceDocKey: KEY_INSURANCE,
+      registrationDocKey: KEY_REGISTRATION,
     });
     expect(res).toEqual({ applicationId: DRIVER_ID, status: 'pending', queuePosition: null });
   });
@@ -426,4 +451,55 @@ describe('DriverOnboardingService.apply — role restriction (audit L-3)', () =>
       expect(rig.users.updateCalls).toEqual([]);
     },
   );
+});
+
+describe('DriverOnboardingService.apply — document verification (audit H-21)', () => {
+  it('rejects a key outside the caller prefix before writing anything', async () => {
+    const rig = makeRig();
+    rig.users.seed(makeUser());
+    const foreign = KEY_LICENSE.replace(USER_ID, '01935f3d-0000-7000-8000-0000000000ff');
+
+    await expect(
+      rig.service.apply(
+        USER_ID,
+        makeApplyBody({
+          documents: [
+            { kind: 'drivers_license', storageKey: foreign, mimeType: 'image/jpeg', sizeBytes: 1 },
+          ],
+        }),
+      ),
+    ).rejects.toMatchObject({ code: 'DRIVER_DOCUMENT_INVALID', statusCode: 422 });
+    expect(rig.drivers.createCalls).toEqual([]);
+  });
+
+  it('rejects a local filename that was never uploaded (the old client behaviour)', async () => {
+    const rig = makeRig();
+    rig.users.seed(makeUser());
+
+    await expect(
+      rig.service.apply(
+        USER_ID,
+        makeApplyBody({
+          documents: [
+            { kind: 'drivers_license', storageKey: 'dl.jpg', mimeType: 'image/jpeg', sizeBytes: 1 },
+          ],
+        }),
+      ),
+    ).rejects.toMatchObject({ code: 'DRIVER_DOCUMENT_INVALID' });
+  });
+});
+
+describe('DriverOnboardingService.presignDocumentUpload', () => {
+  it('refuses a non-customer without an application', async () => {
+    const rig = makeRig();
+    rig.users.seed(makeUser({ role: 'owner' }));
+
+    await expect(
+      rig.service.presignDocumentUpload(USER_ID, {
+        kind: 'license',
+        contentType: 'image/jpeg',
+        contentLength: 10,
+      }),
+    ).rejects.toMatchObject({ code: 'DRIVER_APPLICATION_FORBIDDEN' });
+  });
 });

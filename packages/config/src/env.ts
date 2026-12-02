@@ -58,6 +58,11 @@ export const EnvSchema = z
     R2_SECRET_ACCESS_KEY: z.string().min(1),
     R2_BUCKET_NAME: z.string().min(1),
     R2_PUBLIC_BASE_URL: z.string().url().optional(),
+    // Private bucket for Restricted objects (driver license / insurance /
+    // registration scans, audit H-21). Never served publicly; reachable only
+    // through short-lived presigned URLs. Optional so environments without
+    // driver onboarding boot; the upload surface fails closed (503) without it.
+    R2_PRIVATE_BUCKET_NAME: z.string().min(1).optional(),
 
     AEROPAY_CLIENT_ID: z.string().min(1),
     AEROPAY_CLIENT_SECRET: z.string().min(1),
