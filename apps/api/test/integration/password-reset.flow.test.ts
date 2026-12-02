@@ -3,8 +3,9 @@
  * real Postgres through the Fastify adapter.
  *
  * The unit tests prove the service's branching; this proves the wiring the
- * unit tests can't see: the code minted in `requestReset` actually lands in a
- * `notifications` row (the only place the plaintext is ever rendered), the
+ * unit tests can't see: the code minted in `requestReset` reaches the email
+ * provider while the persisted `notifications` row carries only a redacted
+ * rendering (audit M-25: DB read access must not yield a usable code), the
  * controller's status codes, the DB-tier single-use + expiry semantics, and —
  * the security-critical end of the flow — that a completed reset lets the new
  * password authenticate, locks out the old one, and revokes pre-existing
@@ -15,6 +16,12 @@
  * stays hermetic (no Redis container in globalSetup). Everything else — users,
  * tokens, sessions, the argon2 hasher — is the real wiring.
  */
+import {
+  type NotificationProvider,
+  type ProviderSendResult,
+  type Recipient,
+  type RenderedNotification,
+} from '@dankdash/notifications';
 import { type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { buildTestApp } from '../helpers/build-app.js';
@@ -25,6 +32,8 @@ const NOTIFICATION_DEDUPE = Symbol.for('NOTIFICATIONS_DEDUPE');
 const DISPLAY_CODE = /[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}/u;
 const NEW_PASSWORD = 'reset-flow-pass-9921';
 
+const EMAIL_PROVIDER = Symbol.for('NOTIFICATIONS_EMAIL_PROVIDER');
+
 /** Documented in-memory swap for RedisNotificationDedupeStore. */
 class MemoryDedupeStore implements NotificationDedupeStore {
   private readonly keys = new Set<string>();
@@ -32,6 +41,26 @@ class MemoryDedupeStore implements NotificationDedupeStore {
     if (this.keys.has(key)) return Promise.resolve(false);
     this.keys.add(key);
     return Promise.resolve(true);
+  }
+  commit(key: string): Promise<void> {
+    this.keys.add(key);
+    return Promise.resolve();
+  }
+  release(key: string): Promise<void> {
+    this.keys.delete(key);
+    return Promise.resolve();
+  }
+}
+
+/** Email provider that records what would have been sent. */
+class CapturingEmailProvider implements NotificationProvider {
+  public readonly channel = 'email' as const;
+  readonly sent: Array<{ readonly to: string; readonly text: string }> = [];
+  send(recipient: Recipient, rendered: RenderedNotification): Promise<ProviderSendResult> {
+    if (recipient.channel === 'email' && rendered.channel === 'email') {
+      this.sent.push({ to: recipient.emailAddress, text: rendered.text });
+    }
+    return Promise.resolve({ ok: true, providerRef: `captured-${String(this.sent.length)}` });
   }
 }
 
@@ -47,10 +76,14 @@ interface ErrorBody {
 describe('/v1/auth password reset — forgot → reset → login', () => {
   let app: NestFastifyApplication;
   let emailSeq = 0;
+  const emailProvider = new CapturingEmailProvider();
 
   beforeAll(async () => {
     app = await buildTestApp({
-      overrides: [{ token: NOTIFICATION_DEDUPE, value: new MemoryDedupeStore() }],
+      overrides: [
+        { token: NOTIFICATION_DEDUPE, value: new MemoryDedupeStore() },
+        { token: EMAIL_PROVIDER, value: emailProvider },
+      ],
     });
   }, 120_000);
 
@@ -93,7 +126,7 @@ describe('/v1/auth password reset — forgot → reset → login', () => {
   // AFTER the 202, so poll for it rather than reading once.
   async function readResetCode(userId: string): Promise<string> {
     const deadline = Date.now() + 5_000;
-    let text = '';
+    let persisted = '';
     for (;;) {
       const rows = await getPool().sql.unsafe<{ payload: { text?: string } }[]>(
         `SELECT payload FROM notifications
@@ -103,7 +136,7 @@ describe('/v1/auth password reset — forgot → reset → login', () => {
         [userId],
       );
       if (rows.length === 1) {
-        text = rows[0]?.payload.text ?? '';
+        persisted = rows[0]?.payload.text ?? '';
         break;
       }
       if (Date.now() >= deadline) {
@@ -111,8 +144,12 @@ describe('/v1/auth password reset — forgot → reset → login', () => {
       }
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
-    const match = DISPLAY_CODE.exec(text);
-    expect(match, `reset email did not contain a code: ${text}`).not.toBeNull();
+    // The stored rendering is redacted; the code only exists in what was sent.
+    expect(DISPLAY_CODE.exec(persisted)).toBeNull();
+    expect(persisted).toContain('[redacted]');
+    const sent = emailProvider.sent.at(-1)?.text ?? '';
+    const match = DISPLAY_CODE.exec(sent);
+    expect(match, `reset email did not contain a code: ${sent}`).not.toBeNull();
     return match![0];
   }
 

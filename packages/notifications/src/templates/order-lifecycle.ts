@@ -3,12 +3,14 @@ import {
   formatOrderShort,
   formatScheduledWindow,
   formatUsdCents,
+  sanitizeSmsField,
+  SMS_NAME_MAX,
 } from './format.js';
 import type { RenderedNotification } from '../types.js';
 import type { Template } from './template.js';
 
 export const orderAcceptedTemplate: Template<'order.accepted'> = (payload) => {
-  const short = formatOrderShort(payload.orderId);
+  const short = formatOrderShort(payload.shortCode);
   // A scheduled order confirms its delivery window; otherwise fall back to the
   // ASAP "estimated ready" suffix (present only when an ETA was supplied).
   const suffix =
@@ -38,7 +40,7 @@ export const orderAcceptedTemplate: Template<'order.accepted'> = (payload) => {
 };
 
 export const orderPreppingTemplate: Template<'order.prepping'> = (payload) => {
-  const short = formatOrderShort(payload.orderId);
+  const short = formatOrderShort(payload.shortCode);
   const body = `${payload.dispensaryName} is preparing your order ${short}.`;
   return [
     {
@@ -59,7 +61,7 @@ export const orderPreppingTemplate: Template<'order.prepping'> = (payload) => {
 };
 
 export const orderReadyTemplate: Template<'order.ready'> = (payload) => {
-  const short = formatOrderShort(payload.orderId);
+  const short = formatOrderShort(payload.shortCode);
   const body = `Your order ${short} from ${payload.dispensaryName} is ready and waiting for a driver.`;
   return [
     {
@@ -80,7 +82,7 @@ export const orderReadyTemplate: Template<'order.ready'> = (payload) => {
 };
 
 export const orderDriverAssignedTemplate: Template<'order.driver_assigned'> = (payload) => {
-  const short = formatOrderShort(payload.orderId);
+  const short = formatOrderShort(payload.shortCode);
   const body = `${payload.driverFirstName} is on the way to pick up your order ${short}.`;
   return [
     {
@@ -105,7 +107,7 @@ export const orderDriverAssignedTemplate: Template<'order.driver_assigned'> = (p
 };
 
 export const orderPickedUpTemplate: Template<'order.picked_up'> = (payload) => {
-  const short = formatOrderShort(payload.orderId);
+  const short = formatOrderShort(payload.shortCode);
   const body = `${payload.driverFirstName} picked up your order ${short} and is heading your way.`;
   return [
     {
@@ -122,13 +124,13 @@ export const orderPickedUpTemplate: Template<'order.picked_up'> = (payload) => {
     },
     {
       channel: 'sms',
-      body: `DankDash: ${payload.driverFirstName} picked up order ${short} and is heading your way. Reply STOP to opt out.`,
+      body: `DankDash: ${sanitizeSmsField(payload.driverFirstName, SMS_NAME_MAX)} picked up order ${short} and is heading your way. Reply STOP to opt out.`,
     },
   ];
 };
 
 export const orderArrivingTemplate: Template<'order.arriving'> = (payload) => {
-  const short = formatOrderShort(payload.orderId);
+  const short = formatOrderShort(payload.shortCode);
   const eta = formatMinutes(payload.etaMinutes);
   const body = `${payload.driverFirstName} is ${eta} away with your order ${short}.`;
   return [
@@ -149,13 +151,13 @@ export const orderArrivingTemplate: Template<'order.arriving'> = (payload) => {
     },
     {
       channel: 'sms',
-      body: `DankDash: ${payload.driverFirstName} is ${eta} away with order ${short}. Reply STOP to opt out.`,
+      body: `DankDash: ${sanitizeSmsField(payload.driverFirstName, SMS_NAME_MAX)} is ${eta} away with order ${short}. Reply STOP to opt out.`,
     },
   ];
 };
 
 export const orderArrivedTemplate: Template<'order.arrived'> = (payload) => {
-  const short = formatOrderShort(payload.orderId);
+  const short = formatOrderShort(payload.shortCode);
   const body = `${payload.driverFirstName} has arrived with your order ${short}. Have your ID ready.`;
   return [
     {
@@ -168,13 +170,13 @@ export const orderArrivedTemplate: Template<'order.arrived'> = (payload) => {
     },
     {
       channel: 'sms',
-      body: `DankDash: ${payload.driverFirstName} has arrived with order ${short}. Please have your ID ready. Reply STOP to opt out.`,
+      body: `DankDash: ${sanitizeSmsField(payload.driverFirstName, SMS_NAME_MAX)} has arrived with order ${short}. Please have your ID ready. Reply STOP to opt out.`,
     },
   ];
 };
 
 export const orderCompletedTemplate: Template<'order.completed'> = (payload) => {
-  const short = formatOrderShort(payload.orderId);
+  const short = formatOrderShort(payload.shortCode);
   const total = formatUsdCents(payload.totalCents);
   const body = `Order ${short} for ${total} delivered. Thanks for ordering with DankDash!`;
   const emailBody = `Thanks for your order!\n\nYour order ${short} totaling ${total} was delivered successfully.\n\nYour receipt is attached to your account; tap the Orders tab in the app for full details.\n\n— The DankDash team`;
@@ -202,7 +204,7 @@ export const orderCompletedTemplate: Template<'order.completed'> = (payload) => 
 };
 
 export const orderCanceledTemplate: Template<'order.canceled'> = (payload) => {
-  const short = formatOrderShort(payload.orderId);
+  const short = formatOrderShort(payload.shortCode);
   const body = `Your order ${short} was canceled. ${payload.reason}`;
   return [
     {
@@ -223,7 +225,7 @@ export const orderCanceledTemplate: Template<'order.canceled'> = (payload) => {
 };
 
 export const orderRejectedTemplate: Template<'order.rejected'> = (payload) => {
-  const short = formatOrderShort(payload.orderId);
+  const short = formatOrderShort(payload.shortCode);
   const body = `${payload.dispensaryName} couldn't accept your order ${short}. ${payload.reason}`;
   const emailText = `Unfortunately, ${payload.dispensaryName} was unable to accept your order ${short}.\n\nReason: ${payload.reason}\n\nIf you were charged, a full refund is on its way and will appear on your original payment method within 3–5 business days. Open the DankDash app to browse other dispensaries near you.\n\n— The DankDash team`;
   return [
@@ -250,7 +252,7 @@ export const orderRejectedTemplate: Template<'order.rejected'> = (payload) => {
 };
 
 export const paymentFailedTemplate: Template<'payment.failed'> = (payload) => {
-  const short = formatOrderShort(payload.orderId);
+  const short = formatOrderShort(payload.shortCode);
   const amount = formatUsdCents(payload.amountCents);
   const body = `Payment failed for order ${short} (${amount}). Open the app to retry.`;
   const emailText = `Payment of ${amount} for order ${short} could not be charged.\n\nReason: ${payload.reason}\n\nOpen the DankDash app to update your payment method and try again — your order is held until the charge succeeds.`;
@@ -272,7 +274,7 @@ export const paymentFailedTemplate: Template<'payment.failed'> = (payload) => {
 };
 
 export const refundIssuedTemplate: Template<'refund.issued'> = (payload) => {
-  const short = formatOrderShort(payload.orderId);
+  const short = formatOrderShort(payload.shortCode);
   const amount = formatUsdCents(payload.amountCents);
   const body = `A ${amount} refund for order ${short} was issued and will appear on your statement in 3–5 business days.`;
   const emailText = `We've issued a ${amount} refund for order ${short}.\n\nReason: ${payload.reason}\n\nIt should appear on your original payment method within 3–5 business days.`;

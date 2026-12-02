@@ -27,12 +27,32 @@ export {
   type TwilioMessagesApi,
 } from './providers/index.js';
 export {
+  SMS_NAME_MAX,
   TEMPLATES,
+  formatOrderShort,
   renderTemplate,
+  sanitizeSmsField,
   type Template,
   type TemplatePayloads,
   type TemplateRegistry,
 } from './templates/index.js';
+export {
+  NotificationDispatcher,
+  serializeRendered,
+  type DispatchChannelResult,
+  type DispatchInput,
+  type DispatchOutcome,
+  type DispatcherLogger,
+  type DispatcherNotificationStore,
+  type DispatcherPreferenceStore,
+  type DispatcherPushTokenStore,
+  type DispatcherUserStore,
+  type NotificationDedupeStore,
+  type NotificationDispatcherConfig,
+  type NotificationDispatcherDeps,
+  type PushAppVariant,
+} from './dispatcher.js';
+export { REDACTED, SENSITIVE_PAYLOAD_FIELDS, redactTemplatePayload } from './redaction.js';
 export {
   NOTIFICATION_CATEGORY_BY_TEMPLATE,
   SUPPRESSIBLE_CATEGORIES,

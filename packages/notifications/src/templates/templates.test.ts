@@ -18,6 +18,8 @@ import { renderTemplate, TEMPLATES } from './registry.js';
 import type { NotificationTemplateKey } from '../types.js';
 
 const ORDER_ID = '01935f3d-0000-7000-8000-0000000000aa';
+// `orders.short_code`; chosen so the rendered `#01935F3D` reference stays readable.
+const SHORT_CODE = '01935F3D';
 const DISPENSARY_ID = '01935f3d-0000-7000-8000-000000000010';
 const OFFER_ID = '01935f3d-0000-7000-8000-000000000020';
 const PAYOUT_ID = '01935f3d-0000-7000-8000-000000000030';
@@ -31,45 +33,78 @@ describe('TEMPLATES registry', () => {
   it('produces at least one rendered channel for every key', () => {
     const samples: Readonly<Record<NotificationTemplateKey, () => unknown>> = {
       'order.accepted': () =>
-        renderTemplate('order.accepted', { orderId: ORDER_ID, dispensaryName: 'Green Roots' }),
+        renderTemplate('order.accepted', {
+          orderId: ORDER_ID,
+          shortCode: SHORT_CODE,
+          dispensaryName: 'Green Roots',
+        }),
       'order.prepping': () =>
-        renderTemplate('order.prepping', { orderId: ORDER_ID, dispensaryName: 'Green Roots' }),
+        renderTemplate('order.prepping', {
+          orderId: ORDER_ID,
+          shortCode: SHORT_CODE,
+          dispensaryName: 'Green Roots',
+        }),
       'order.ready': () =>
-        renderTemplate('order.ready', { orderId: ORDER_ID, dispensaryName: 'Green Roots' }),
+        renderTemplate('order.ready', {
+          orderId: ORDER_ID,
+          shortCode: SHORT_CODE,
+          dispensaryName: 'Green Roots',
+        }),
       'order.driver_assigned': () =>
-        renderTemplate('order.driver_assigned', { orderId: ORDER_ID, driverFirstName: 'Alex' }),
+        renderTemplate('order.driver_assigned', {
+          orderId: ORDER_ID,
+          shortCode: SHORT_CODE,
+          driverFirstName: 'Alex',
+        }),
       'order.picked_up': () =>
-        renderTemplate('order.picked_up', { orderId: ORDER_ID, driverFirstName: 'Alex' }),
+        renderTemplate('order.picked_up', {
+          orderId: ORDER_ID,
+          shortCode: SHORT_CODE,
+          driverFirstName: 'Alex',
+        }),
       'order.arriving': () =>
         renderTemplate('order.arriving', {
           orderId: ORDER_ID,
+          shortCode: SHORT_CODE,
           driverFirstName: 'Alex',
           etaMinutes: 5,
         }),
       'order.arrived': () =>
-        renderTemplate('order.arrived', { orderId: ORDER_ID, driverFirstName: 'Alex' }),
+        renderTemplate('order.arrived', {
+          orderId: ORDER_ID,
+          shortCode: SHORT_CODE,
+          driverFirstName: 'Alex',
+        }),
       'order.completed': () =>
-        renderTemplate('order.completed', { orderId: ORDER_ID, totalCents: 6_499 }),
+        renderTemplate('order.completed', {
+          orderId: ORDER_ID,
+          shortCode: SHORT_CODE,
+          totalCents: 6_499,
+        }),
       'order.canceled': () =>
         renderTemplate('order.canceled', {
           orderId: ORDER_ID,
+          shortCode: SHORT_CODE,
           reason: 'The dispensary is closed.',
         }),
       'order.rejected': () =>
         renderTemplate('order.rejected', {
           orderId: ORDER_ID,
+          shortCode: SHORT_CODE,
           dispensaryName: 'Green Roots',
           reason: 'An item is out of stock.',
         }),
       'payment.failed': () =>
         renderTemplate('payment.failed', {
           orderId: ORDER_ID,
+          shortCode: SHORT_CODE,
           amountCents: 6_499,
           reason: 'card declined',
         }),
       'refund.issued': () =>
         renderTemplate('refund.issued', {
           orderId: ORDER_ID,
+          shortCode: SHORT_CODE,
           amountCents: 1_999,
           reason: 'item out of stock',
         }),
@@ -83,14 +118,23 @@ describe('TEMPLATES registry', () => {
         renderTemplate('dispatch.offer', {
           offerId: OFFER_ID,
           orderId: ORDER_ID,
+          shortCode: SHORT_CODE,
           dispensaryName: 'Green Roots',
           distanceMiles: 3.1,
           expiresInSeconds: 30,
         }),
       'dispatch.offer_expired': () =>
-        renderTemplate('dispatch.offer_expired', { offerId: OFFER_ID, orderId: ORDER_ID }),
+        renderTemplate('dispatch.offer_expired', {
+          offerId: OFFER_ID,
+          orderId: ORDER_ID,
+          shortCode: SHORT_CODE,
+        }),
       'dispatch.canceled': () =>
-        renderTemplate('dispatch.canceled', { orderId: ORDER_ID, reason: 'customer canceled' }),
+        renderTemplate('dispatch.canceled', {
+          orderId: ORDER_ID,
+          shortCode: SHORT_CODE,
+          reason: 'customer canceled',
+        }),
       'vendor.new_order': () =>
         renderTemplate('vendor.new_order', {
           orderId: ORDER_ID,
@@ -110,6 +154,12 @@ describe('TEMPLATES registry', () => {
           discrepancyCount: 3,
           kinds: ['quantity_mismatch', 'unrecorded_sale'],
         }),
+      'vendor.metrc.report_failed': () =>
+        renderTemplate('vendor.metrc.report_failed', {
+          dispensaryName: 'Green Roots',
+          shortCode: SHORT_CODE,
+          reason: '[422] Metrc returned status 422',
+        }),
       'dispute.opened': () =>
         renderTemplate('dispute.opened', {
           orderId: ORDER_ID,
@@ -120,6 +170,7 @@ describe('TEMPLATES registry', () => {
       'dispute.resolved': () =>
         renderTemplate('dispute.resolved', {
           orderId: ORDER_ID,
+          shortCode: SHORT_CODE,
           resolution: 'refund',
           refundAmountCents: 1_999,
         }),
@@ -140,6 +191,7 @@ describe('order lifecycle templates', () => {
   it('order.accepted renders push + in_app and omits the ETA when not provided', () => {
     const rendered = renderTemplate('order.accepted', {
       orderId: ORDER_ID,
+      shortCode: SHORT_CODE,
       dispensaryName: 'Green Roots',
     });
     expect(rendered.map((r) => r.channel)).toEqual(['push', 'in_app']);
@@ -154,6 +206,7 @@ describe('order lifecycle templates', () => {
   it('order.accepted includes the ETA suffix when etaMinutes is provided', () => {
     const rendered = renderTemplate('order.accepted', {
       orderId: ORDER_ID,
+      shortCode: SHORT_CODE,
       dispensaryName: 'Green Roots',
       etaMinutes: 12,
     });
@@ -166,6 +219,7 @@ describe('order lifecycle templates', () => {
     // 2026-07-02T20:00:00Z = 3:00 PM CDT (America/Chicago).
     const rendered = renderTemplate('order.accepted', {
       orderId: ORDER_ID,
+      shortCode: SHORT_CODE,
       dispensaryName: 'Green Roots',
       scheduledForIso: '2026-07-02T20:00:00.000Z',
     });
@@ -178,6 +232,7 @@ describe('order lifecycle templates', () => {
   it('order.accepted prefers the scheduled window over an ETA when both are present', () => {
     const rendered = renderTemplate('order.accepted', {
       orderId: ORDER_ID,
+      shortCode: SHORT_CODE,
       dispensaryName: 'Green Roots',
       etaMinutes: 12,
       scheduledForIso: '2026-07-02T20:00:00.000Z',
@@ -191,6 +246,7 @@ describe('order lifecycle templates', () => {
   it('order.prepping renders push + in_app with the dispensary name', () => {
     const rendered = renderTemplate('order.prepping', {
       orderId: ORDER_ID,
+      shortCode: SHORT_CODE,
       dispensaryName: 'Green Roots',
     });
     expect(rendered.map((r) => r.channel)).toEqual(['push', 'in_app']);
@@ -202,6 +258,7 @@ describe('order lifecycle templates', () => {
   it('order.ready renders push + in_app waiting-for-driver copy', () => {
     const rendered = renderTemplate('order.ready', {
       orderId: ORDER_ID,
+      shortCode: SHORT_CODE,
       dispensaryName: 'Green Roots',
     });
     expect(rendered.map((r) => r.channel)).toEqual(['push', 'in_app']);
@@ -213,6 +270,7 @@ describe('order lifecycle templates', () => {
   it('order.driver_assigned renders push + in_app with the driver first name', () => {
     const rendered = renderTemplate('order.driver_assigned', {
       orderId: ORDER_ID,
+      shortCode: SHORT_CODE,
       driverFirstName: 'Alex',
     });
     expect(rendered.map((r) => r.channel)).toEqual(['push', 'in_app']);
@@ -227,6 +285,7 @@ describe('order lifecycle templates', () => {
   it('order.picked_up renders push + sms (no in_app) with the driver first name', () => {
     const rendered = renderTemplate('order.picked_up', {
       orderId: ORDER_ID,
+      shortCode: SHORT_CODE,
       driverFirstName: 'Alex',
     });
     expect(rendered.map((r) => r.channel)).toEqual(['push', 'sms']);
@@ -239,6 +298,7 @@ describe('order lifecycle templates', () => {
   it('order.arriving renders push + sms with the ETA in minutes', () => {
     const rendered = renderTemplate('order.arriving', {
       orderId: ORDER_ID,
+      shortCode: SHORT_CODE,
       driverFirstName: 'Alex',
       etaMinutes: 5,
     });
@@ -254,6 +314,7 @@ describe('order lifecycle templates', () => {
   it('order.arrived renders push + sms with "Have your ID ready"', () => {
     const rendered = renderTemplate('order.arrived', {
       orderId: ORDER_ID,
+      shortCode: SHORT_CODE,
       driverFirstName: 'Alex',
     });
     const push = rendered[0];
@@ -267,6 +328,7 @@ describe('order lifecycle templates', () => {
   it('order.completed renders push + in_app + email with the order total', () => {
     const rendered = renderTemplate('order.completed', {
       orderId: ORDER_ID,
+      shortCode: SHORT_CODE,
       totalCents: 6_499,
     });
     expect(rendered.map((r) => r.channel)).toEqual(['push', 'in_app', 'email']);
@@ -279,6 +341,7 @@ describe('order lifecycle templates', () => {
   it('order.canceled renders push + in_app with the cancellation reason', () => {
     const rendered = renderTemplate('order.canceled', {
       orderId: ORDER_ID,
+      shortCode: SHORT_CODE,
       reason: 'The dispensary is closed.',
     });
     expect(rendered.map((r) => r.channel)).toEqual(['push', 'in_app']);
@@ -292,6 +355,7 @@ describe('order lifecycle templates', () => {
   it('order.rejected renders push + in_app + email with the dispensary name and reason', () => {
     const rendered = renderTemplate('order.rejected', {
       orderId: ORDER_ID,
+      shortCode: SHORT_CODE,
       dispensaryName: 'Green Roots',
       reason: 'An item is out of stock.',
     });
@@ -309,6 +373,7 @@ describe('order lifecycle templates', () => {
   it('payment.failed renders push + email with the amount and reason', () => {
     const rendered = renderTemplate('payment.failed', {
       orderId: ORDER_ID,
+      shortCode: SHORT_CODE,
       amountCents: 6_499,
       reason: 'Card declined.',
     });
@@ -322,6 +387,7 @@ describe('order lifecycle templates', () => {
   it('refund.issued renders push + email with the refund amount and reason', () => {
     const rendered = renderTemplate('refund.issued', {
       orderId: ORDER_ID,
+      shortCode: SHORT_CODE,
       amountCents: 1_999,
       reason: 'Item out of stock.',
     });
@@ -353,6 +419,7 @@ describe('dispatch templates', () => {
     const rendered = renderTemplate('dispatch.offer', {
       offerId: OFFER_ID,
       orderId: ORDER_ID,
+      shortCode: SHORT_CODE,
       dispensaryName: 'Green Roots',
       distanceMiles: 3.1,
       expiresInSeconds: 30,
@@ -370,6 +437,7 @@ describe('dispatch templates', () => {
     const rendered = renderTemplate('dispatch.offer_expired', {
       offerId: OFFER_ID,
       orderId: ORDER_ID,
+      shortCode: SHORT_CODE,
     });
     const push = rendered[0];
     if (push?.channel !== 'push') throw new TypeError('expected push');
@@ -380,6 +448,7 @@ describe('dispatch templates', () => {
   it('dispatch.canceled renders push with the cancellation reason', () => {
     const rendered = renderTemplate('dispatch.canceled', {
       orderId: ORDER_ID,
+      shortCode: SHORT_CODE,
       reason: 'customer canceled',
     });
     const push = rendered[0];
@@ -468,6 +537,7 @@ describe('dispute templates', () => {
   it('dispute.resolved (refund) renders push + in_app and states the refund amount', () => {
     const rendered = renderTemplate('dispute.resolved', {
       orderId: ORDER_ID,
+      shortCode: SHORT_CODE,
       resolution: 'refund',
       refundAmountCents: 1_999,
     });
@@ -481,6 +551,7 @@ describe('dispute templates', () => {
   it('dispute.resolved (no_action) omits any refund language', () => {
     const rendered = renderTemplate('dispute.resolved', {
       orderId: ORDER_ID,
+      shortCode: SHORT_CODE,
       resolution: 'no_action',
     });
     const push = rendered[0];
@@ -538,6 +609,7 @@ describe('inline snapshots — wording stability', () => {
     expect(
       renderTemplate('order.accepted', {
         orderId: ORDER_ID,
+        shortCode: SHORT_CODE,
         dispensaryName: 'Green Roots',
         etaMinutes: 12,
       }),
@@ -568,8 +640,13 @@ describe('inline snapshots — wording stability', () => {
   });
 
   it('order.completed renders to a stable shape', () => {
-    expect(renderTemplate('order.completed', { orderId: ORDER_ID, totalCents: 6_499 }))
-      .toMatchInlineSnapshot(`
+    expect(
+      renderTemplate('order.completed', {
+        orderId: ORDER_ID,
+        shortCode: SHORT_CODE,
+        totalCents: 6_499,
+      }),
+    ).toMatchInlineSnapshot(`
       [
         {
           "body": "Order #01935F3D for $64.99 delivered. Thanks for ordering with DankDash!",
@@ -611,6 +688,7 @@ describe('inline snapshots — wording stability', () => {
       renderTemplate('dispatch.offer', {
         offerId: OFFER_ID,
         orderId: ORDER_ID,
+        shortCode: SHORT_CODE,
         dispensaryName: 'Green Roots',
         distanceMiles: 3.1,
         expiresInSeconds: 30,
@@ -631,5 +709,35 @@ describe('inline snapshots — wording stability', () => {
         },
       ]
     `);
+  });
+});
+
+describe('vendor.metrc.report_failed', () => {
+  it('emails the order reference and the last error', () => {
+    const [email] = renderTemplate('vendor.metrc.report_failed', {
+      dispensaryName: 'Green Roots',
+      shortCode: SHORT_CODE,
+      reason: '[422] bad tag',
+    });
+    if (email?.channel !== 'email') throw new TypeError('expected email');
+    expect(email.subject).toContain('#01935F3D');
+    expect(email.text).toContain('[422] bad tag');
+    expect(email.text).toContain('Green Roots');
+  });
+});
+
+describe('SMS free-text sanitization (audit L-18)', () => {
+  it('strips links and odd characters from the driver name in every SMS', () => {
+    const name = 'Bob visit evil.example/win http://x.y <b>now</b>';
+    for (const key of ['order.picked_up', 'order.arrived'] as const) {
+      const sms = renderTemplate(key, {
+        orderId: ORDER_ID,
+        shortCode: SHORT_CODE,
+        driverFirstName: name,
+      }).find((n) => n.channel === 'sms');
+      if (sms?.channel !== 'sms') throw new TypeError('expected sms');
+      expect(sms.body).not.toMatch(/example|http|<|>/);
+      expect(sms.body).toMatch(/^DankDash: Bob visit/);
+    }
   });
 });

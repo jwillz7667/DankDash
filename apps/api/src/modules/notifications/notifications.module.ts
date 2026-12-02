@@ -155,7 +155,9 @@ const pushProviderFactory: FactoryProvider<NotificationProvider> = {
       keyId: config.getOrThrow<string>('APNS_KEY_ID'),
       teamId: config.getOrThrow<string>('APNS_TEAM_ID'),
       privateKey: Buffer.from(config.getOrThrow<string>('APNS_PRIVATE_KEY_BASE64'), 'base64'),
-      production: config.getOrThrow<string>('NODE_ENV') === 'production',
+      // Explicit flag, not NODE_ENV (audit L-18): TestFlight and App Store
+      // builds hold production APNs tokens even against staging.
+      production: config.getOrThrow<boolean>('APNS_PRODUCTION'),
     };
     return new ApnsProvider(apnsConfig);
   },
@@ -285,9 +287,11 @@ const authListenerProvider: FactoryProvider<AuthNotificationsListener> = {
 
 const refundListenerProvider: FactoryProvider<RefundNotificationsListener> = {
   provide: RefundNotificationsListener,
-  inject: [NotificationDispatcher],
-  useFactory: (dispatcher: NotificationDispatcher): RefundNotificationsListener =>
-    new RefundNotificationsListener({ dispatcher }),
+  inject: [NotificationDispatcher, OrdersRepository],
+  useFactory: (
+    dispatcher: NotificationDispatcher,
+    orders: OrdersRepository,
+  ): RefundNotificationsListener => new RefundNotificationsListener({ dispatcher, orders }),
 };
 
 const vendorOrderListenerProvider: FactoryProvider<VendorOrderNotificationsListener> = {
@@ -303,13 +307,19 @@ const vendorOrderListenerProvider: FactoryProvider<VendorOrderNotificationsListe
 
 const disputeListenerProvider: FactoryProvider<DisputeNotificationsListener> = {
   provide: DisputeNotificationsListener,
-  inject: [NotificationDispatcher, DispensariesRepository, DispensaryStaffRepository],
+  inject: [
+    NotificationDispatcher,
+    DispensariesRepository,
+    DispensaryStaffRepository,
+    OrdersRepository,
+  ],
   useFactory: (
     dispatcher: NotificationDispatcher,
     dispensaries: DispensariesRepository,
     staff: DispensaryStaffRepository,
+    orders: OrdersRepository,
   ): DisputeNotificationsListener =>
-    new DisputeNotificationsListener({ dispatcher, dispensaries, staff }),
+    new DisputeNotificationsListener({ dispatcher, dispensaries, staff, orders }),
 };
 
 const providers: Provider[] = [

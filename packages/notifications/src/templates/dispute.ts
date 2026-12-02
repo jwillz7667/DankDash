@@ -32,7 +32,7 @@ export const disputeOpenedTemplate: Template<'dispute.opened'> = (payload) => {
  * notification for statement timing; no-action resolutions are informational.
  */
 export const disputeResolvedTemplate: Template<'dispute.resolved'> = (payload) => {
-  const short = formatOrderShort(payload.orderId);
+  const short = formatOrderShort(payload.shortCode);
   const body =
     payload.resolution === 'refund'
       ? `We resolved your reported issue with order ${short}${

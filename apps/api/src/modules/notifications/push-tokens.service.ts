@@ -38,7 +38,10 @@ export class PushTokensService {
     userId: string,
     input: RegisterPushTokenRequest,
   ): Promise<RegisterPushTokenResponse> {
-    const row = await this.repo.upsert({
+    // One active row per APNs token (audit M-20, contracts doc "Push
+    // tokens"): registering deactivates any other user's row that still
+    // holds this device's token.
+    const { row } = await this.repo.registerExclusive({
       userId,
       deviceId: input.deviceId,
       apnsToken: input.apnsToken,

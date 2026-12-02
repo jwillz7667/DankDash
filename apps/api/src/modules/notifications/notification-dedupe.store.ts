@@ -1,32 +1,22 @@
 /**
- * Redis-backed dedup store for the notification dispatcher.
+ * Redis-backed dedupe store for the notification dispatcher.
  *
- * Wraps `SET key value EX ttl NX` so an already-dispatched (userId,
- * templateKey, eventId) tuple cannot fan out twice. The dispatcher
- * acquires the key BEFORE rendering + sending; failure to acquire is
- * the signal that some other process — or this same process replaying
- * a duplicate event — already sent the bundle.
+ * Lifecycle of a key (audit M-25):
+ *   1. `acquire` — `SET key 1 EX <in-flight ttl> NX`. Reserves the
+ *      (userId, templateKey, idempotencyKey) tuple for the few minutes a
+ *      dispatch takes, so a concurrent duplicate is skipped.
+ *   2. `commit` — `SET key 1 EX <24h>` once at least one channel delivered.
+ *      Replays inside the spec §5.2 idempotency window are skipped.
+ *   3. `release` — `DEL key` when every channel failed, so a retry of the
+ *      same event can deliver instead of being suppressed for a day.
  *
- * TTL is 24h per spec §5.2 (the "idempotency window" for retries from
- * the order machine + webhook bus). After 24h the key expires and a
- * fresh send is allowed; in practice that only matters for the
- * payment.failed → retry-the-charge path, where we DO want a second
- * notification if the user lets the original lapse for a day.
- *
- * The interface is abstracted so test composition can swap in an
- * in-memory implementation without touching Redis. Production wiring
- * (`notifications.module.ts`) supplies the Redis variant.
+ * The interface lives in `@dankdash/notifications`; tests swap in an
+ * in-memory implementation.
  */
+import type { NotificationDedupeStore } from '@dankdash/notifications';
 import type { Redis } from 'ioredis';
 
-export interface NotificationDedupeStore {
-  /**
-   * Atomic SETNX with TTL. Returns true iff this call acquired the key
-   * (i.e., it was not already set). False indicates a previous dispatch
-   * already happened — the caller must skip sending.
-   */
-  acquire(key: string, ttlSeconds: number): Promise<boolean>;
-}
+export type { NotificationDedupeStore } from '@dankdash/notifications';
 
 export class RedisNotificationDedupeStore implements NotificationDedupeStore {
   constructor(
@@ -36,12 +26,17 @@ export class RedisNotificationDedupeStore implements NotificationDedupeStore {
 
   async acquire(key: string, ttlSeconds: number): Promise<boolean> {
     // ioredis returns 'OK' on success, null when NX rejected the write.
-    // The four-arg form `SET key value EX ttl NX` is the atomic op we
-    // need — anything that splits SET + EXPIRE risks orphaned keys on a
-    // mid-flight crash. EX seconds (not PX ms) keeps the key visible in
-    // any Redis dashboard with second precision, which is the granularity
-    // ops actually inspects.
+    // The single `SET key value EX ttl NX` is atomic; splitting SET and
+    // EXPIRE would risk orphaned keys on a mid-flight crash.
     const result = await this.redis.set(`${this.keyPrefix}${key}`, '1', 'EX', ttlSeconds, 'NX');
     return result === 'OK';
+  }
+
+  async commit(key: string, ttlSeconds: number): Promise<void> {
+    await this.redis.set(`${this.keyPrefix}${key}`, '1', 'EX', ttlSeconds);
+  }
+
+  async release(key: string): Promise<void> {
+    await this.redis.del(`${this.keyPrefix}${key}`);
   }
 }

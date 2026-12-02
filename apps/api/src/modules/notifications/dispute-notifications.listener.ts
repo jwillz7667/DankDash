@@ -15,6 +15,7 @@ import {
   type DispensariesRepository,
   type DispensaryStaffRepository,
   type DisputeCategory,
+  type OrdersRepository,
 } from '@dankdash/db';
 import { Injectable, Logger } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
@@ -38,6 +39,8 @@ export interface DisputeNotificationsListenerDeps {
   readonly dispatcher: NotificationDispatcher;
   readonly dispensaries: DispensariesRepository;
   readonly staff: DispensaryStaffRepository;
+  /** Resolves `orders.short_code` for the customer-facing order reference. */
+  readonly orders: OrdersRepository;
 }
 
 @Injectable()
@@ -93,11 +96,17 @@ export class DisputeNotificationsListener {
   @OnEvent(DISPUTE_RESOLVED_EVENT, { suppressErrors: true })
   async onDisputeResolved(event: DisputeResolvedEvent): Promise<void> {
     try {
+      const order = await this.deps.orders.findById(event.orderId);
+      if (order === null) {
+        this.logger.warn(`dispute-resolved notification: order ${event.orderId} not found`);
+        return;
+      }
       await this.deps.dispatcher.dispatch({
         userId: event.userId,
         templateKey: 'dispute.resolved',
         payload: {
           orderId: event.orderId,
+          shortCode: order.shortCode,
           resolution: event.resolution,
           ...(event.refundAmountCents !== null
             ? { refundAmountCents: event.refundAmountCents }

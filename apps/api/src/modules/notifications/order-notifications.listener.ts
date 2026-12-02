@@ -89,7 +89,10 @@ export class OrderNotificationsListener {
       return;
     }
     const dispensaryName = dispensary.dba ?? dispensary.legalName;
-    const idempotencyKey = `${order.id}:${event.toStatus}`;
+    // The transition's identity is part of the key (audit M-25): a second
+    // `driver_assigned` after a reassignment is a new event and must
+    // notify, while a replay of the same event must not.
+    const idempotencyKey = `${order.id}:${event.toStatus}:${transitionIdentity(event)}`;
 
     switch (event.toStatus) {
       case 'accepted': {
@@ -100,6 +103,7 @@ export class OrderNotificationsListener {
           // push; ASAP orders omit the field and read as before.
           payload: {
             orderId: order.id,
+            shortCode: order.shortCode,
             dispensaryName,
             ...(order.scheduledFor === null
               ? {}
@@ -114,7 +118,7 @@ export class OrderNotificationsListener {
         await this.deps.dispatcher.dispatch({
           userId: order.userId,
           templateKey: 'order.prepping',
-          payload: { orderId: order.id, dispensaryName },
+          payload: { orderId: order.id, shortCode: order.shortCode, dispensaryName },
           appVariant: 'consumer',
           idempotencyKey,
         });
@@ -124,7 +128,7 @@ export class OrderNotificationsListener {
         await this.deps.dispatcher.dispatch({
           userId: order.userId,
           templateKey: 'order.ready',
-          payload: { orderId: order.id, dispensaryName },
+          payload: { orderId: order.id, shortCode: order.shortCode, dispensaryName },
           appVariant: 'consumer',
           idempotencyKey,
         });
@@ -136,7 +140,7 @@ export class OrderNotificationsListener {
         await this.deps.dispatcher.dispatch({
           userId: order.userId,
           templateKey: 'order.driver_assigned',
-          payload: { orderId: order.id, driverFirstName },
+          payload: { orderId: order.id, shortCode: order.shortCode, driverFirstName },
           appVariant: 'consumer',
           idempotencyKey,
         });
@@ -148,7 +152,7 @@ export class OrderNotificationsListener {
         await this.deps.dispatcher.dispatch({
           userId: order.userId,
           templateKey: 'order.picked_up',
-          payload: { orderId: order.id, driverFirstName },
+          payload: { orderId: order.id, shortCode: order.shortCode, driverFirstName },
           appVariant: 'consumer',
           idempotencyKey,
         });
@@ -160,7 +164,7 @@ export class OrderNotificationsListener {
         await this.deps.dispatcher.dispatch({
           userId: order.userId,
           templateKey: 'order.arrived',
-          payload: { orderId: order.id, driverFirstName },
+          payload: { orderId: order.id, shortCode: order.shortCode, driverFirstName },
           appVariant: 'consumer',
           idempotencyKey,
         });
@@ -170,7 +174,7 @@ export class OrderNotificationsListener {
         await this.deps.dispatcher.dispatch({
           userId: order.userId,
           templateKey: 'order.completed',
-          payload: { orderId: order.id, totalCents: order.totalCents },
+          payload: { orderId: order.id, shortCode: order.shortCode, totalCents: order.totalCents },
           appVariant: 'consumer',
           idempotencyKey,
         });
@@ -182,6 +186,7 @@ export class OrderNotificationsListener {
           templateKey: 'payment.failed',
           payload: {
             orderId: order.id,
+            shortCode: order.shortCode,
             amountCents: order.totalCents,
             reason: 'Your payment method was declined.',
           },
@@ -196,6 +201,7 @@ export class OrderNotificationsListener {
           templateKey: 'order.canceled',
           payload: {
             orderId: order.id,
+            shortCode: order.shortCode,
             reason: order.cancelReason ?? 'Your order was canceled.',
           },
           appVariant: 'consumer',
@@ -209,6 +215,7 @@ export class OrderNotificationsListener {
           templateKey: 'order.rejected',
           payload: {
             orderId: order.id,
+            shortCode: order.shortCode,
             dispensaryName,
             reason: event.reason ?? 'The dispensary was unable to accept your order.',
           },
@@ -233,4 +240,17 @@ export class OrderNotificationsListener {
     if (driverUser === null) return null;
     return driverUser.firstName;
   }
+}
+
+/**
+ * Stable identity of one transition. Prefers the `order_events` row id the
+ * order-events outbox attaches as `eventId`; falls back to the transition
+ * timestamp, which is equally stable across a replay of the same event and
+ * distinct for a later transition into the same status.
+ */
+export function transitionIdentity(event: OrderTransitionedEvent): string {
+  if ('eventId' in event && typeof event.eventId === 'string' && event.eventId.length > 0) {
+    return event.eventId;
+  }
+  return event.occurredAt.toISOString();
 }

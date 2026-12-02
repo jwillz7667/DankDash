@@ -26,6 +26,7 @@ import {
 } from './order-lifecycle.js';
 import {
   vendorMetrcReconciliationDiscrepancyTemplate,
+  vendorMetrcReportFailedTemplate,
   vendorNewOrderTemplate,
   vendorPayoutCompletedTemplate,
 } from './vendor.js';
@@ -60,6 +61,7 @@ export const TEMPLATES: TemplateRegistry = {
   'vendor.new_order': vendorNewOrderTemplate,
   'vendor.payout.completed': vendorPayoutCompletedTemplate,
   'vendor.metrc.reconciliation_discrepancy': vendorMetrcReconciliationDiscrepancyTemplate,
+  'vendor.metrc.report_failed': vendorMetrcReportFailedTemplate,
   'dispute.opened': disputeOpenedTemplate,
   'dispute.resolved': disputeResolvedTemplate,
   'auth.welcome': authWelcomeTemplate,

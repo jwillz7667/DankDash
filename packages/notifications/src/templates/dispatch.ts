@@ -27,7 +27,7 @@ export const dispatchOfferTemplate: Template<'dispatch.offer'> = (payload) => {
 };
 
 export const dispatchOfferExpiredTemplate: Template<'dispatch.offer_expired'> = (payload) => {
-  const short = formatOrderShort(payload.orderId);
+  const short = formatOrderShort(payload.shortCode);
   // Silent push — the driver app re-fetches the queue, no banner.
   return [
     {
@@ -46,7 +46,7 @@ export const dispatchOfferExpiredTemplate: Template<'dispatch.offer_expired'> = 
 };
 
 export const dispatchCanceledTemplate: Template<'dispatch.canceled'> = (payload) => {
-  const short = formatOrderShort(payload.orderId);
+  const short = formatOrderShort(payload.shortCode);
   const body = `Order ${short} was canceled. Reason: ${payload.reason}`;
   return [
     {

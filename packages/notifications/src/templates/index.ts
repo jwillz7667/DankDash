@@ -1,6 +1,13 @@
 export { TEMPLATES, renderTemplate } from './registry.js';
 export type { Template, TemplatePayloads, TemplateRegistry } from './template.js';
-export { formatMilesShort, formatMinutes, formatOrderShort, formatUsdCents } from './format.js';
+export {
+  SMS_NAME_MAX,
+  formatMilesShort,
+  formatMinutes,
+  formatOrderShort,
+  formatUsdCents,
+  sanitizeSmsField,
+} from './format.js';
 export {
   authIdVerificationRequiredTemplate,
   authPasswordResetTemplate,
@@ -25,5 +32,6 @@ export {
 } from './order-lifecycle.js';
 export {
   vendorMetrcReconciliationDiscrepancyTemplate,
+  vendorMetrcReportFailedTemplate,
   vendorPayoutCompletedTemplate,
 } from './vendor.js';

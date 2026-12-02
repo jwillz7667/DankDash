@@ -31,7 +31,11 @@ export interface ApnsProviderConfig {
    * `Buffer.from(env.APNS_PRIVATE_KEY_BASE64, 'base64')`).
    */
   readonly privateKey: Buffer | string;
-  /** When false, targets sandbox APNs. Set true for App Store builds. */
+  /**
+   * When false, targets sandbox APNs. Must come from an explicit setting
+   * (`APNS_PRODUCTION`), not from NODE_ENV: TestFlight and App Store builds
+   * use production tokens even when the backend is staging (audit L-18).
+   */
   readonly production: boolean;
   /**
    * Optional provider override — primarily for tests that need to inject
@@ -93,53 +97,65 @@ export class ApnsProvider implements NotificationProvider {
 
     const result = await this.provider.send(notification, [...recipient.apnsTokens]);
 
-    if (result.failed.length === 0 && result.sent.length > 0) {
-      const first = result.sent[0];
-      // `Responses<R,F>` types `sent` as `R[]`; the success path always
-      // populates at least one entry alongside `failed.length === 0`, so
-      // the first read is well-defined. The fallback to bundleId keeps
-      // the provider_ref column from going null when an older mock
-      // shape omits the device echo.
+    // Per-device handling (audit L-18): one user can have several devices.
+    // Every dead token in the batch is retired, and the send counts as
+    // delivered when any device accepted it.
+    const deadTokens: string[] = [];
+    let firstDead: { readonly device: string; readonly reason: string } | undefined;
+    let firstRetryableReason: string | undefined;
+    let firstFatalReason: string | undefined;
+    for (const failure of result.failed) {
+      const reason = failure.response?.reason;
+      if (reason !== undefined && APNS_DEAD_TOKEN_REASONS.has(reason)) {
+        deadTokens.push(failure.device);
+        firstDead ??= { device: failure.device, reason };
+        continue;
+      }
+      const described = reason ?? failure.error?.message ?? 'unknown apns failure';
+      if (reason === undefined) {
+        firstRetryableReason ??= described;
+      } else {
+        firstFatalReason ??= described;
+      }
+    }
+
+    const first = result.sent[0];
+    if (first !== undefined) {
+      // Older SDK response shapes omit the device echo; fall back to the
+      // topic so provider_ref never goes null.
+      const device = (first as { readonly device?: unknown }).device;
       return {
         ok: true,
-        providerRef: first?.device ?? recipient.bundleId,
+        providerRef: typeof device === 'string' ? device : recipient.bundleId,
+        ...(deadTokens.length > 0 ? { retireApnsTokens: deadTokens } : {}),
       };
     }
 
-    const failure = result.failed[0];
-    if (failure === undefined) {
-      // Defensive: every send to N tokens should populate sent+failed to
-      // length N. If neither bucket has entries, treat as a transient
-      // upstream issue so the row gets retried.
-      return {
-        ok: false,
-        error: 'apns returned no result',
-        retryable: true,
-      };
+    if (result.failed.length === 0) {
+      // Every send to N tokens should populate sent+failed to length N. If
+      // neither bucket has entries, treat as a transient upstream issue.
+      return { ok: false, error: 'apns returned no result', retryable: true };
     }
 
-    const reason = failure.response?.reason ?? failure.error?.message ?? 'unknown apns failure';
-    const isDeadToken =
-      failure.response?.reason !== undefined &&
-      APNS_DEAD_TOKEN_REASONS.has(failure.response.reason);
-
-    if (isDeadToken) {
+    const otherReason = firstFatalReason ?? firstRetryableReason;
+    if (otherReason === undefined && firstDead !== undefined) {
       return {
         ok: false,
-        error: `apns rejected token: ${reason}`,
+        error: `apns rejected token: ${firstDead.reason}`,
         retryable: false,
-        retireApnsToken: failure.device,
+        retireApnsToken: firstDead.device,
+        retireApnsTokens: deadTokens,
       };
     }
 
     return {
       ok: false,
-      error: `apns failure: ${reason}`,
-      // APNs 5XX or transient TLS errors are retryable; 400-class
-      // payload errors come back as a 'BadCollapseId' or
-      // 'PayloadTooLarge' reason — those would loop forever, so mark
-      // anything with a non-empty reason as non-retryable.
-      retryable: failure.response?.reason === undefined,
+      error: `apns failure: ${otherReason ?? 'unknown apns failure'}`,
+      // APNs 5XX or transient TLS errors carry no reason and are
+      // retryable; a reason (BadCollapseId, PayloadTooLarge, ...) would
+      // fail the same way again.
+      retryable: firstFatalReason === undefined,
+      ...(deadTokens.length > 0 ? { retireApnsTokens: deadTokens } : {}),
     };
   }
 

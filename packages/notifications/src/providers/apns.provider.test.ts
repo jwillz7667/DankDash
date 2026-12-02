@@ -199,9 +199,51 @@ describe('ApnsProvider.send — dead-token retirement', () => {
         error: `apns rejected token: ${reason}`,
         retryable: false,
         retireApnsToken: 'device-token-aaaa',
+        retireApnsTokens: ['device-token-aaaa'],
       });
     },
   );
+});
+
+describe('ApnsProvider.send — per-device results (audit L-18)', () => {
+  it('counts a push delivered to one device as sent and retires the other dead devices', async () => {
+    const stub = buildStub([
+      {
+        sent: [{ device: 'device-ok' }],
+        failed: [
+          { device: 'device-dead-1', status: 410, response: { reason: 'Unregistered' } },
+          { device: 'device-dead-2', status: 400, response: { reason: 'BadDeviceToken' } },
+        ],
+      },
+    ]);
+    const provider = buildProvider(stub.handle);
+    const result = await provider.send(pushRecipient(), renderedPush());
+    expect(result).toEqual({
+      ok: true,
+      providerRef: 'device-ok',
+      retireApnsTokens: ['device-dead-1', 'device-dead-2'],
+    });
+  });
+
+  it('reports a transient failure while still retiring dead devices in the same batch', async () => {
+    const stub = buildStub([
+      {
+        sent: [],
+        failed: [
+          { device: 'device-dead', status: 410, response: { reason: 'Unregistered' } },
+          { device: 'device-flaky', error: new Error('socket hang up') },
+        ],
+      },
+    ]);
+    const provider = buildProvider(stub.handle);
+    const result = await provider.send(pushRecipient(), renderedPush());
+    expect(result).toEqual({
+      ok: false,
+      error: 'apns failure: socket hang up',
+      retryable: true,
+      retireApnsTokens: ['device-dead'],
+    });
+  });
 });
 
 describe('ApnsProvider.send — non-dead failures', () => {

@@ -11,6 +11,8 @@ export interface TemplatePayloads {
   // Consumer order lifecycle.
   'order.accepted': {
     readonly orderId: string;
+    /** `orders.short_code`, the customer-facing order reference. */
+    readonly shortCode: string;
     readonly dispensaryName: string;
     readonly etaMinutes?: number;
     /**
@@ -22,49 +24,71 @@ export interface TemplatePayloads {
   };
   'order.prepping': {
     readonly orderId: string;
+    /** `orders.short_code`, the customer-facing order reference. */
+    readonly shortCode: string;
     readonly dispensaryName: string;
   };
   'order.ready': {
     readonly orderId: string;
+    /** `orders.short_code`, the customer-facing order reference. */
+    readonly shortCode: string;
     readonly dispensaryName: string;
   };
   'order.driver_assigned': {
     readonly orderId: string;
+    /** `orders.short_code`, the customer-facing order reference. */
+    readonly shortCode: string;
     readonly driverFirstName: string;
   };
   'order.picked_up': {
     readonly orderId: string;
+    /** `orders.short_code`, the customer-facing order reference. */
+    readonly shortCode: string;
     readonly driverFirstName: string;
   };
   'order.arriving': {
     readonly orderId: string;
+    /** `orders.short_code`, the customer-facing order reference. */
+    readonly shortCode: string;
     readonly driverFirstName: string;
     readonly etaMinutes: number;
   };
   'order.arrived': {
     readonly orderId: string;
+    /** `orders.short_code`, the customer-facing order reference. */
+    readonly shortCode: string;
     readonly driverFirstName: string;
   };
   'order.completed': {
     readonly orderId: string;
+    /** `orders.short_code`, the customer-facing order reference. */
+    readonly shortCode: string;
     readonly totalCents: number;
   };
   'order.canceled': {
     readonly orderId: string;
+    /** `orders.short_code`, the customer-facing order reference. */
+    readonly shortCode: string;
     readonly reason: string;
   };
   'order.rejected': {
     readonly orderId: string;
+    /** `orders.short_code`, the customer-facing order reference. */
+    readonly shortCode: string;
     readonly dispensaryName: string;
     readonly reason: string;
   };
   'payment.failed': {
     readonly orderId: string;
+    /** `orders.short_code`, the customer-facing order reference. */
+    readonly shortCode: string;
     readonly amountCents: number;
     readonly reason: string;
   };
   'refund.issued': {
     readonly orderId: string;
+    /** `orders.short_code`, the customer-facing order reference. */
+    readonly shortCode: string;
     readonly amountCents: number;
     readonly reason: string;
   };
@@ -77,6 +101,8 @@ export interface TemplatePayloads {
   'dispatch.offer': {
     readonly offerId: string;
     readonly orderId: string;
+    /** `orders.short_code`, the customer-facing order reference. */
+    readonly shortCode: string;
     readonly dispensaryName: string;
     readonly distanceMiles: number;
     readonly expiresInSeconds: number;
@@ -84,9 +110,13 @@ export interface TemplatePayloads {
   'dispatch.offer_expired': {
     readonly offerId: string;
     readonly orderId: string;
+    /** `orders.short_code`, the customer-facing order reference. */
+    readonly shortCode: string;
   };
   'dispatch.canceled': {
     readonly orderId: string;
+    /** `orders.short_code`, the customer-facing order reference. */
+    readonly shortCode: string;
     readonly reason: string;
   };
   // Vendor portal.
@@ -106,6 +136,13 @@ export interface TemplatePayloads {
     readonly discrepancyCount: number;
     readonly kinds: ReadonlyArray<string>;
   };
+  /** A sale's Metrc receipt failed terminally after the retry ladder (audit H-9). */
+  'vendor.metrc.report_failed': {
+    readonly dispensaryName: string;
+    /** `orders.short_code`. */
+    readonly shortCode: string;
+    readonly reason: string;
+  };
   // Order dispute / support loop.
   'dispute.opened': {
     readonly orderId: string;
@@ -116,6 +153,8 @@ export interface TemplatePayloads {
   };
   'dispute.resolved': {
     readonly orderId: string;
+    /** `orders.short_code`, the customer-facing order reference. */
+    readonly shortCode: string;
     readonly resolution: 'refund' | 'no_action';
     /** Present only on the refund resolution. */
     readonly refundAmountCents?: number;

@@ -22,7 +22,7 @@ import {
   type DispatchInput,
   type DispatchOutcome,
 } from './notification-dispatcher.service.js';
-import { OrderNotificationsListener } from './order-notifications.listener.js';
+import { OrderNotificationsListener, transitionIdentity } from './order-notifications.listener.js';
 import type {
   Dispensary,
   DispensariesRepository,
@@ -294,9 +294,9 @@ describe('OrderNotificationsListener', () => {
       {
         userId: USER_ID,
         templateKey: 'order.accepted',
-        payload: { orderId: ORDER_ID, dispensaryName: 'Green Roots' },
+        payload: { orderId: ORDER_ID, shortCode: 'AB123', dispensaryName: 'Green Roots' },
         appVariant: 'consumer',
-        idempotencyKey: `${ORDER_ID}:accepted`,
+        idempotencyKey: `${ORDER_ID}:accepted:${CREATED_AT.toISOString()}`,
       },
     ]);
   });
@@ -308,6 +308,7 @@ describe('OrderNotificationsListener', () => {
 
     expect(h.dispatcher.calls[0]?.payload).toEqual({
       orderId: ORDER_ID,
+      shortCode: 'AB123',
       dispensaryName: 'Green Roots LLC',
     });
   });
@@ -335,9 +336,9 @@ describe('OrderNotificationsListener', () => {
       {
         userId: USER_ID,
         templateKey: 'order.driver_assigned',
-        payload: { orderId: ORDER_ID, driverFirstName: 'Alex' },
+        payload: { orderId: ORDER_ID, shortCode: 'AB123', driverFirstName: 'Alex' },
         appVariant: 'consumer',
-        idempotencyKey: `${ORDER_ID}:driver_assigned`,
+        idempotencyKey: `${ORDER_ID}:driver_assigned:${CREATED_AT.toISOString()}`,
       },
     ]);
   });
@@ -359,9 +360,9 @@ describe('OrderNotificationsListener', () => {
       {
         userId: USER_ID,
         templateKey: 'order.picked_up',
-        payload: { orderId: ORDER_ID, driverFirstName: 'Alex' },
+        payload: { orderId: ORDER_ID, shortCode: 'AB123', driverFirstName: 'Alex' },
         appVariant: 'consumer',
-        idempotencyKey: `${ORDER_ID}:picked_up`,
+        idempotencyKey: `${ORDER_ID}:picked_up:${CREATED_AT.toISOString()}`,
       },
     ]);
   });
@@ -376,6 +377,7 @@ describe('OrderNotificationsListener', () => {
     expect(h.dispatcher.calls[0]?.templateKey).toBe('order.arrived');
     expect(h.dispatcher.calls[0]?.payload).toEqual({
       orderId: ORDER_ID,
+      shortCode: 'AB123',
       driverFirstName: 'Jordan',
     });
   });
@@ -411,7 +413,11 @@ describe('OrderNotificationsListener', () => {
     await h.listener.onOrderTransitioned(buildEvent('delivered'));
 
     expect(h.dispatcher.calls[0]?.templateKey).toBe('order.completed');
-    expect(h.dispatcher.calls[0]?.payload).toEqual({ orderId: ORDER_ID, totalCents: 7_499 });
+    expect(h.dispatcher.calls[0]?.payload).toEqual({
+      orderId: ORDER_ID,
+      shortCode: 'AB123',
+      totalCents: 7_499,
+    });
   });
 
   it('routes payment_failed → payment.failed with amountCents and a reason', async () => {
@@ -420,6 +426,7 @@ describe('OrderNotificationsListener', () => {
     expect(h.dispatcher.calls[0]?.templateKey).toBe('payment.failed');
     expect(h.dispatcher.calls[0]?.payload).toMatchObject({
       orderId: ORDER_ID,
+      shortCode: 'AB123',
       amountCents: 6_250,
     });
     expect((h.dispatcher.calls[0]?.payload as { reason: string }).reason).toMatch(/declined/i);
@@ -440,9 +447,9 @@ describe('OrderNotificationsListener', () => {
       {
         userId: USER_ID,
         templateKey: 'order.canceled',
-        payload: { orderId: ORDER_ID, reason: 'Store ran out of stock.' },
+        payload: { orderId: ORDER_ID, shortCode: 'AB123', reason: 'Store ran out of stock.' },
         appVariant: 'consumer',
-        idempotencyKey: `${ORDER_ID}:canceled`,
+        idempotencyKey: `${ORDER_ID}:canceled:${CREATED_AT.toISOString()}`,
       },
     ]);
   });
@@ -452,6 +459,7 @@ describe('OrderNotificationsListener', () => {
 
     expect(h.dispatcher.calls[0]?.payload).toEqual({
       orderId: ORDER_ID,
+      shortCode: 'AB123',
       reason: 'Your order was canceled.',
     });
   });
@@ -467,11 +475,12 @@ describe('OrderNotificationsListener', () => {
         templateKey: 'order.rejected',
         payload: {
           orderId: ORDER_ID,
+          shortCode: 'AB123',
           dispensaryName: 'Green Roots',
           reason: 'Out of the requested strain.',
         },
         appVariant: 'consumer',
-        idempotencyKey: `${ORDER_ID}:rejected`,
+        idempotencyKey: `${ORDER_ID}:rejected:${CREATED_AT.toISOString()}`,
       },
     ]);
   });
@@ -517,5 +526,30 @@ describe('OrderNotificationsListener', () => {
     expect(ORDER_TRANSITIONED_EVENT).toBe('order.transitioned');
     // Ensure the spy-style assertion above runs to keep the import live.
     expect(vi.isMockFunction(OrderTransitionedEvent)).toBe(false);
+  });
+
+  it('keys the dedupe on the transition identity so a reassignment notifies again (audit M-25)', async () => {
+    const first = buildEvent('driver_assigned');
+    const second = new OrderTransitionedEvent({
+      orderId: first.orderId,
+      fromStatus: first.fromStatus,
+      toStatus: first.toStatus,
+      event: first.event,
+      actor: first.actor,
+      occurredAt: new Date(first.occurredAt.getTime() + 60_000),
+    });
+    expect(transitionIdentity(first)).not.toBe(transitionIdentity(second));
+    const withEventId = Object.assign(
+      new OrderTransitionedEvent({
+        orderId: first.orderId,
+        fromStatus: first.fromStatus,
+        toStatus: first.toStatus,
+        event: first.event,
+        actor: first.actor,
+        occurredAt: first.occurredAt,
+      }),
+      { eventId: 'evt-123' },
+    );
+    expect(transitionIdentity(withEventId)).toBe('evt-123');
   });
 });
