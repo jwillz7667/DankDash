@@ -51,20 +51,46 @@ Privileged roles = `manager`, `owner`, `admin`, `superadmin` (budtender, custome
   signing key, `aud: 'dankdash.socket'`, TTL 60 s, same `sub`/`role`/`sid`/`amr` claims. The
   realtime service accepts it in `handshake.auth.token` alongside normal access tokens. Portal
   uses tickets; iOS may keep sending access tokens.
+  (auth-platform: the ticket also carries `aexp`, the `exp` of the access token used to request
+  it. Realtime disconnects every socket at its token's expiry, `aexp` for tickets, so clients must
+  reconnect with a fresh ticket or token. Realtime also disconnects sockets of revoked sessions
+  and removed staff.)
+- (auth-platform) 429 `RATE_LIMIT_EXCEEDED` with `details.policy` `auth-login-account` or
+  `auth-mfa-account` after 5 failed passwords / codes per account in 15 minutes. MFA routes
+  re-authenticating with a wrong `currentPassword` answer 403 `CURRENT_PASSWORD_INVALID`.
+  `POST /v1/auth/mfa/confirm` with no or an expired pending setup answers 409
+  `MFA_ENROLLMENT_NOT_STARTED`.
 
 ## Staff provisioning (owner: auth-platform; portal UI: portal-web)
 
 - `GET /v1/me/dispensaries` returns memberships **including pending invites**, each with
-  `{ dispensaryId, dispensaryName, staffRole, acceptedAt: string | null }`.
+  `{ dispensaryId, dispensaryName, staffRole, acceptedAt: string | null }`. (auth-platform: the
+  legacy keys `id`, `displayName`, `joinedAt` are still sent alongside for the current portal.
+  Dispensaries in `onboarding` are listed; `paused` / `terminated` / deleted ones are not.)
 - `POST /v1/me/dispensaries/:dispensaryId/accept-invite` → 200
   `{ dispensaryId, staffRole, acceptedAt }`. Sets `acceptedAt`; if the caller's global role is
   `customer`, promotes it to the accepted staff role. Never demotes, never touches admin roles.
+  (auth-platform: promotion also applies from a lower vendor tier, e.g. `budtender` accepting a
+  `manager` invite becomes `manager`, so the MFA requirement follows the highest staff role.
+  `driver`, `admin`, `superadmin` are never changed. 404 when there is no pending invite.)
+- `POST /v1/vendor/staff` (invite) → **202** `{ status: 'invited', email, role }` for every
+  well-formed request, whether or not the email has an account (no existence oracle). Replaces
+  the old 201 staff-member body and the 404 for unknown emails. Self-invite stays 422 and a
+  non-owner inviting `owner` stays 403. Pending invitees appear in `GET /v1/vendor/staff` with
+  `firstName`/`lastName`/`lastLoginAt` null and `mfaEnabled` false until they accept.
+- Vendor 403 codes: `STAFF_INVITE_PENDING` (membership not accepted), `DISPENSARY_UNAVAILABLE`
+  (dispensary paused, terminated or deleted), `STAFF_ROLE_FORBIDDEN` (staff role not allowed on
+  the route), `MFA_ENROLLMENT_REQUIRED` (manager/owner staff role without an `otp` token).
+- Only an owner may change or remove another owner's membership; the last **accepted** owner
+  can never be demoted or removed (409 `STAFF_LAST_OWNER`).
 - Portal login is allowed for any user with at least one staff membership (accepted or pending).
   Users with only pending invites land on an "Accept invitation" screen.
 - Vendor authorization uses the per-dispensary `staffRole` from `VendorContext` and requires
   `acceptedAt !== null`. The global role only gates portal entry.
 - `POST /v1/admin/dispensaries` accepts optional `ownerEmail`; `POST
 /v1/admin/dispensaries/:id/owner` body `{ email }` attaches an accepted owner.
+  (auth-platform: the owner endpoint answers 200
+  `{ dispensaryId, userId, staffRole: 'owner', acceptedAt }`; unknown email → 404.)
 
 ## Checkout handoff tip (owner: checkout; consumers: checkout-web, ios)
 

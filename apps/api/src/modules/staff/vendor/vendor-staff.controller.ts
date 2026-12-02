@@ -2,7 +2,8 @@
  * /v1/vendor/staff HTTP surface (Phase 15.4).
  *
  *   GET    /v1/vendor/staff        — list roster (active + removed)
- *   POST   /v1/vendor/staff        — invite an existing user by email
+ *   POST   /v1/vendor/staff        — invite an existing user by email; 202 with
+ *                                    a uniform body (no existence oracle)
  *   PATCH  /v1/vendor/staff/:id    — change role
  *   DELETE /v1/vendor/staff/:id    — soft-remove (set removed_at)
  *
@@ -10,10 +11,10 @@
  *
  *   1. Global JwtAuthGuard
  *   2. VendorContextGuard
- *   3. RolesGuard (narrowed to manager+; budtenders are blocked at the
- *      platform-role gate plus the sidebar role gate in Phase 13)
+ *   3. RolesGuard (narrowed to manager+). Both guards evaluate @Roles
+ *      against the PER-DISPENSARY staff role (M-1).
  *
- * The platform-level `@Roles` allowlist gates *entry* to the controller.
+ * The `@Roles` allowlist gates *entry* to the controller.
  * The per-dispensary owner-only invariants (assigning `owner`, last-owner
  * protection) live in the service so they can be unit tested against
  * fakes — they are not expressible as a single decorator.
@@ -43,6 +44,7 @@ import { VendorContextGuard } from '../../listings/vendor/vendor-context.guard.j
 import {
   InviteStaffRequestDto,
   PatchStaffRequestDto,
+  type InviteStaffResponse,
   type VendorStaffListResponse,
   type VendorStaffResponse,
 } from './dto/index.js';
@@ -63,12 +65,12 @@ export class VendorStaffController {
   }
 
   @Post()
-  @HttpCode(HttpStatus.CREATED)
+  @HttpCode(HttpStatus.ACCEPTED)
   @RateLimit({ name: 'vendor-staff-invite', tracker: 'user', limit: 30, windowMs: 60_000 })
   invite(
     @CurrentDispensary() ctx: VendorContext,
     @Body() body: InviteStaffRequestDto,
-  ): Promise<VendorStaffResponse> {
+  ): Promise<InviteStaffResponse> {
     return this.staff.invite(ctx, body);
   }
 

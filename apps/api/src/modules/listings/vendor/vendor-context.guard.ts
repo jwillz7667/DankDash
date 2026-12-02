@@ -3,47 +3,73 @@
  *
  *   1. Reads the `X-Dispensary-Id` header. Missing or non-UUID → 422
  *      (the request itself is malformed, distinct from 401/403).
- *   2. Verifies the authenticated principal is an *active* staff member of
- *      that dispensary via `dispensary_staff` (`removedAt IS NULL`). Any
- *      mismatch — header references a dispensary the user does not staff,
- *      or the membership has been revoked — surfaces as 403. Returning
- *      404 on the dispensary itself would leak existence; the user *did*
+ *   2. Requires an ACTIVE and ACCEPTED staff membership of that dispensary
+ *      (`removedAt IS NULL`, `acceptedAt IS NOT NULL`). No membership → 403
+ *      FORBIDDEN; a pending invite → 403 STAFF_INVITE_PENDING (the user must
+ *      call POST /v1/me/dispensaries/:id/accept-invite first). Returning 404
+ *      on the dispensary itself would leak existence; the user *did*
  *      authenticate, just not for this context.
- *   3. Attaches a typed VendorContext to the request so handler params
- *      can pull it via `@CurrentDispensary()` instead of re-running the
- *      lookup. Also rebinds the request user's role to the per-dispensary
- *      `staffRole` is intentionally NOT done — the global role on the
- *      JWT remains authoritative for `@Roles(...)` checks.
+ *   3. Requires the dispensary to be operating: `onboarding` or `active`
+ *      and not soft-deleted. `paused` (admin suspension), `terminated` and
+ *      deleted dispensaries → 403 DISPENSARY_UNAVAILABLE.
+ *   4. Authorizes the route's `@Roles(...)` against the PER-DISPENSARY
+ *      `staffRole` (M-1), not the global JWT role: a user who is `owner` at
+ *      A and `budtender` at B is a budtender at B. Platform `admin` /
+ *      `superadmin` principals keep their listed privileges. Done here, not
+ *      only in RolesGuard, so the check holds whatever order the guards are
+ *      declared in. RolesGuard defers to this decision once the context is
+ *      attached.
+ *   5. MFA: a `manager` / `owner` staff role requires a token whose amr
+ *      includes `otp` (H-15), even if the user's global role is a lower one.
+ *   6. Attaches a typed VendorContext for `@CurrentDispensary()`.
  *
- * Runs after JwtAuthGuard (global) and before RolesGuard (route-local).
- * RolesGuard gates *which staff roles* may hit a route (e.g. POST may
- * require `manager` or `owner`); this guard owns the "is the principal
- * legitimately acting on behalf of this dispensary" question.
- *
- * Active membership is defined by `removedAt IS NULL`. An invited-but-
- * unaccepted staff member (`acceptedAt IS NULL`) is *not* gated here —
- * the unaccepted state is for invitation UX, not authorization. Routes
- * that require an accepted membership (Phase 5 onwards) can layer that
- * check on the returned VendorContext via the decorator's metadata.
+ * Runs after JwtAuthGuard (global). Every vendor controller declares
+ * `@UseGuards(VendorContextGuard, RolesGuard)` (asserted by
+ * vendor-guard-order.test.ts).
  */
-import { DispensaryStaffRepository } from '@dankdash/db';
+import { DispensariesRepository, DispensaryStaffRepository } from '@dankdash/db';
 import { AuthError, ForbiddenError, ValidationError } from '@dankdash/types';
-import { Injectable, type CanActivate, type ExecutionContext } from '@nestjs/common';
+import { Inject, Injectable, type CanActivate, type ExecutionContext } from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
+import { hasSecondFactor } from '../../auth/auth-methods.js';
+import { MfaEnrollmentRequiredError, VendorAccessError } from '../../auth/auth.errors.js';
+import { ROLES_KEY } from '../../auth/decorators/roles.decorator.js';
+import { PLATFORM_ROLES, PRIVILEGED_STAFF_ROLES } from '../../staff/staff-roles.js';
 import { VENDOR_CONTEXT_REQUEST_KEY, type VendorContext } from './vendor-context.types.js';
+import type { UserRoleDto } from '../../auth/dto/user-summary.dto.js';
 import type { AuthenticatedUser } from '../../auth/guards/auth-types.js';
 import type { FastifyRequest } from 'fastify';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 const DISPENSARY_HEADER = 'x-dispensary-id';
+const OPERATING_STATUSES: ReadonlySet<string> = new Set(['onboarding', 'active']);
 
 interface RequestWithUserAndContext extends FastifyRequest {
   user?: AuthenticatedUser;
   [VENDOR_CONTEXT_REQUEST_KEY]?: VendorContext;
 }
 
+/**
+ * True when a principal acting through `ctx` satisfies `required`: the
+ * per-dispensary staff role is listed, or the global role is a platform
+ * role (admin / superadmin) that is listed. Shared with RolesGuard.
+ */
+export function vendorRoleAllowed(
+  required: readonly UserRoleDto[],
+  ctx: VendorContext,
+  globalRole: UserRoleDto,
+): boolean {
+  if (required.includes(ctx.staffRole)) return true;
+  return PLATFORM_ROLES.has(globalRole) && required.includes(globalRole);
+}
+
 @Injectable()
 export class VendorContextGuard implements CanActivate {
-  constructor(private readonly staff: DispensaryStaffRepository) {}
+  constructor(
+    private readonly staff: DispensaryStaffRepository,
+    private readonly dispensaries: DispensariesRepository,
+    @Inject(Reflector) private readonly reflector: Reflector,
+  ) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const req = context.switchToHttp().getRequest<RequestWithUserAndContext>();
@@ -68,7 +94,6 @@ export class VendorContextGuard implements CanActivate {
     if (!UUID_REGEX.test(headerValue)) {
       throw new ValidationError('X-Dispensary-Id must be a UUID', {
         header: 'X-Dispensary-Id',
-        value: headerValue,
       });
     }
 
@@ -79,13 +104,51 @@ export class VendorContextGuard implements CanActivate {
         { dispensaryId: headerValue },
       );
     }
+    if (membership.acceptedAt === null) {
+      throw new VendorAccessError(
+        'STAFF_INVITE_PENDING',
+        'Accept the staff invitation before acting for this dispensary',
+        { dispensaryId: headerValue },
+      );
+    }
 
-    req[VENDOR_CONTEXT_REQUEST_KEY] = {
+    const access = await this.dispensaries.findAccessState(headerValue);
+    if (access?.deletedAt !== null || !OPERATING_STATUSES.has(access.status)) {
+      throw new VendorAccessError(
+        'DISPENSARY_UNAVAILABLE',
+        'This dispensary is suspended or closed',
+        { dispensaryId: headerValue },
+      );
+    }
+
+    const ctx: VendorContext = {
       dispensaryId: membership.dispensaryId,
       userId: user.userId,
       staffRole: membership.role,
       staffMemberId: membership.id,
     };
+
+    const required = this.reflector.getAllAndOverride<readonly UserRoleDto[] | undefined>(
+      ROLES_KEY,
+      [context.getHandler(), context.getClass()],
+    );
+    if (
+      required !== undefined &&
+      required.length > 0 &&
+      !vendorRoleAllowed(required, ctx, user.role)
+    ) {
+      throw new VendorAccessError(
+        'STAFF_ROLE_FORBIDDEN',
+        `staff role '${ctx.staffRole}' is not permitted on this route`,
+        { dispensaryId: headerValue },
+      );
+    }
+
+    if (PRIVILEGED_STAFF_ROLES.has(ctx.staffRole) && !hasSecondFactor(user.amr)) {
+      throw new MfaEnrollmentRequiredError();
+    }
+
+    req[VENDOR_CONTEXT_REQUEST_KEY] = ctx;
     return true;
   }
 }

@@ -108,7 +108,11 @@ describe('AdminDispensariesController.create', () => {
     const controller = new AdminDispensariesController(svc as unknown as AdminDispensariesService);
 
     const body = makeBody();
-    const res = await controller.create(body);
+    const res = await controller.create(body, {
+      userId: '01935f3d-0000-7000-8000-0000000000a1',
+      sessionId: '01935f3d-0000-7000-8000-0000000000a2',
+      role: 'admin',
+    });
 
     expect(svc.createCalls).toEqual([body]);
     expect(res).toEqual(DISPENSARY);

@@ -21,6 +21,7 @@
  */
 import { createZodDto } from 'nestjs-zod';
 import { z } from 'zod';
+import { NormalizedEmailSchema } from '../../../../common/email.js';
 import {
   DispensaryHoursSchema,
   GeoPointSchema,
@@ -71,6 +72,12 @@ export const CreateDispensaryRequestSchema = z
     logoImageKey: z.string().min(1).max(500).nullable().optional(),
     heroImageKey: z.string().min(1).max(500).nullable().optional(),
     brandColorHex: HexColor.nullable().optional(),
+    /**
+     * Existing user to attach as the dispensary's first ACCEPTED owner
+     * (C-6). Without one, a new dispensary has nobody who can invite staff
+     * or satisfy the activation gate.
+     */
+    ownerEmail: NormalizedEmailSchema.optional(),
   })
   .strict()
   .refine((d) => d.licenseExpiresAt > d.licenseIssuedAt, {
@@ -143,3 +150,18 @@ export const PatchDispensaryRequestSchema = z
 export type PatchDispensaryRequest = z.infer<typeof PatchDispensaryRequestSchema>;
 
 export class PatchDispensaryRequestDto extends createZodDto(PatchDispensaryRequestSchema) {}
+
+/** `POST /v1/admin/dispensaries/:id/owner` (C-6). */
+export const AttachOwnerRequestSchema = z.object({ email: NormalizedEmailSchema }).strict();
+export type AttachOwnerRequest = z.infer<typeof AttachOwnerRequestSchema>;
+export class AttachOwnerRequestDto extends createZodDto(AttachOwnerRequestSchema) {}
+
+export const AttachOwnerResponseSchema = z
+  .object({
+    dispensaryId: z.string().uuid(),
+    userId: z.string().uuid(),
+    staffRole: z.literal('owner'),
+    acceptedAt: z.string().datetime({ offset: true }),
+  })
+  .strict();
+export type AttachOwnerResponse = z.infer<typeof AttachOwnerResponseSchema>;

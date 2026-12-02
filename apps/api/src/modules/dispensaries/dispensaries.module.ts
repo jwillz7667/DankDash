@@ -22,6 +22,7 @@ import {
   DispensariesRepository,
   DispensaryListingsRepository,
   DispensaryStaffRepository,
+  UsersRepository,
   type Database,
 } from '@dankdash/db';
 import { Module, type FactoryProvider } from '@nestjs/common';
@@ -63,12 +64,13 @@ const dispensariesServiceProvider: FactoryProvider<DispensariesService> = {
 
 const adminDispensariesServiceProvider: FactoryProvider<AdminDispensariesService> = {
   provide: AdminDispensariesService,
-  inject: [DispensariesRepository, DispensaryStaffRepository, CatalogCacheService],
+  inject: [DispensariesRepository, DispensaryStaffRepository, CatalogCacheService, UsersRepository],
   useFactory: (
     dispensaries: DispensariesRepository,
     staff: DispensaryStaffRepository,
     cache: CatalogCacheService,
-  ): AdminDispensariesService => new AdminDispensariesService(dispensaries, staff, cache),
+    users: UsersRepository,
+  ): AdminDispensariesService => new AdminDispensariesService(dispensaries, staff, cache, users),
 };
 
 @Module({

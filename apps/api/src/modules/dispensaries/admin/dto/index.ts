@@ -1,4 +1,9 @@
 export {
+  AttachOwnerRequestDto,
+  AttachOwnerRequestSchema,
+  AttachOwnerResponseSchema,
+  type AttachOwnerRequest,
+  type AttachOwnerResponse,
   CreateDispensaryRequestDto,
   CreateDispensaryRequestSchema,
   PatchDispensaryRequestDto,
