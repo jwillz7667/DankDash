@@ -1,5 +1,8 @@
 import { RepositoryError } from '@dankdash/types';
-import { and, desc, eq, gte, isNull, lt, sql, sum } from 'drizzle-orm';
+import { and, desc, eq, gte, isNull, lt, or, sql, sum } from 'drizzle-orm';
+import { blindIndex, openColumn, sealColumn } from '../column-protection.js';
+import { DOCUMENT_HASH_CONTEXT } from '../document-hash.js';
+import { ENCRYPTION_CONTEXT } from '../encryption.js';
 import {
   type LedgerAccountType,
   type PaymentStatus,
@@ -20,11 +23,71 @@ import {
   type NewPayout,
   type NewRefund,
   type PaymentMethod,
+  type PaymentMethodDbInsert,
+  type PaymentMethodDbRow,
   type PaymentTransaction,
   type Payout,
   type Refund,
 } from '../schema/payments.js';
 import { BaseRepository, newId } from './base.js';
+
+/**
+ * Sealed-column mapping for payment methods (audit M-17). The Aeropay ref and
+ * bank name are Restricted: they are written to `_enc` columns, the ref also
+ * to an HMAC blind index for webhook lookups, and the legacy plaintext
+ * columns are cleared on every write that touches them.
+ */
+function toPublicPaymentMethod(row: PaymentMethodDbRow): PaymentMethod {
+  const {
+    aeropayPaymentMethodRefEnc,
+    aeropayPaymentMethodRefHash: _hash,
+    bankNameEnc,
+    ...rest
+  } = row;
+  void _hash;
+  return {
+    ...rest,
+    aeropayPaymentMethodRef: openColumn(
+      aeropayPaymentMethodRefEnc,
+      rest.aeropayPaymentMethodRef,
+      ENCRYPTION_CONTEXT.PAYMENT_METHOD_AEROPAY_REF,
+    ),
+    bankName: openColumn(bankNameEnc, rest.bankName, ENCRYPTION_CONTEXT.PAYMENT_METHOD_BANK_NAME),
+  };
+}
+
+type SealedPaymentMethodColumns = Pick<
+  PaymentMethodDbInsert,
+  | 'aeropayPaymentMethodRef'
+  | 'aeropayPaymentMethodRefEnc'
+  | 'aeropayPaymentMethodRefHash'
+  | 'bankName'
+  | 'bankNameEnc'
+>;
+
+function sealPaymentMethodWrite<
+  T extends {
+    readonly aeropayPaymentMethodRef?: string | null | undefined;
+    readonly bankName?: string | null | undefined;
+  },
+>(input: T): Omit<T, 'aeropayPaymentMethodRef' | 'bankName'> & SealedPaymentMethodColumns {
+  const { aeropayPaymentMethodRef, bankName, ...rest } = input;
+  const sealed: SealedPaymentMethodColumns = {};
+  if (aeropayPaymentMethodRef !== undefined) {
+    sealed.aeropayPaymentMethodRef = null;
+    sealed.aeropayPaymentMethodRefEnc =
+      sealColumn(aeropayPaymentMethodRef, ENCRYPTION_CONTEXT.PAYMENT_METHOD_AEROPAY_REF) ?? null;
+    sealed.aeropayPaymentMethodRefHash =
+      aeropayPaymentMethodRef === null
+        ? null
+        : blindIndex(aeropayPaymentMethodRef, DOCUMENT_HASH_CONTEXT.PAYMENT_METHOD_AEROPAY_REF);
+  }
+  if (bankName !== undefined) {
+    sealed.bankName = null;
+    sealed.bankNameEnc = sealColumn(bankName, ENCRYPTION_CONTEXT.PAYMENT_METHOD_BANK_NAME) ?? null;
+  }
+  return { ...rest, ...sealed };
+}
 
 export class PaymentMethodsRepository extends BaseRepository {
   async findById(id: string): Promise<PaymentMethod | null> {
@@ -33,15 +96,29 @@ export class PaymentMethodsRepository extends BaseRepository {
       .from(paymentMethods)
       .where(eq(paymentMethods.id, id))
       .limit(1);
-    return row ?? null;
+    return row === undefined ? null : toPublicPaymentMethod(row);
   }
 
   async listForUser(userId: string): Promise<readonly PaymentMethod[]> {
-    return this.db
+    const rows = await this.db
       .select()
       .from(paymentMethods)
       .where(and(eq(paymentMethods.userId, userId), isNull(paymentMethods.deletedAt)))
       .orderBy(desc(paymentMethods.isDefault), desc(paymentMethods.createdAt));
+    return rows.map(toPublicPaymentMethod);
+  }
+
+  /**
+   * Every payment method a user has ever had, including soft-deleted rows —
+   * the data-export surface (`GET /v1/me/export`).
+   */
+  async listAllForUser(userId: string): Promise<readonly PaymentMethod[]> {
+    const rows = await this.db
+      .select()
+      .from(paymentMethods)
+      .where(eq(paymentMethods.userId, userId))
+      .orderBy(desc(paymentMethods.createdAt));
+    return rows.map(toPublicPaymentMethod);
   }
 
   async findDefaultForUser(userId: string): Promise<PaymentMethod | null> {
@@ -56,7 +133,7 @@ export class PaymentMethodsRepository extends BaseRepository {
         ),
       )
       .limit(1);
-    return row ?? null;
+    return row === undefined ? null : toPublicPaymentMethod(row);
   }
 
   /**
@@ -68,14 +145,29 @@ export class PaymentMethodsRepository extends BaseRepository {
    * Returns deleted rows too so a re-link of a soft-deleted bank account
    * is detected and surfaces as a domain conflict instead of silently
    * creating a duplicate row.
+   *
+   * The ref is sealed, so the lookup goes through the HMAC blind index; the
+   * legacy plaintext column is also matched for rows the backfill has not
+   * reached. The blind index normalises case, so candidates are confirmed by
+   * exact comparison of the decrypted ref.
    */
   async findByAeropayRef(aeropayRef: string): Promise<PaymentMethod | null> {
-    const [row] = await this.db
+    const hash = blindIndex(aeropayRef, DOCUMENT_HASH_CONTEXT.PAYMENT_METHOD_AEROPAY_REF);
+    const rows = await this.db
       .select()
       .from(paymentMethods)
-      .where(eq(paymentMethods.aeropayPaymentMethodRef, aeropayRef))
-      .limit(1);
-    return row ?? null;
+      .where(
+        or(
+          eq(paymentMethods.aeropayPaymentMethodRefHash, hash),
+          eq(paymentMethods.aeropayPaymentMethodRef, aeropayRef),
+        ),
+      )
+      .orderBy(desc(paymentMethods.createdAt));
+    for (const row of rows) {
+      const method = toPublicPaymentMethod(row);
+      if (method.aeropayPaymentMethodRef === aeropayRef) return method;
+    }
+    return null;
   }
 
   async create(
@@ -83,10 +175,10 @@ export class PaymentMethodsRepository extends BaseRepository {
   ): Promise<PaymentMethod> {
     const [row] = await this.db
       .insert(paymentMethods)
-      .values({ ...input, id: input.id ?? newId() })
+      .values({ ...sealPaymentMethodWrite(input), id: input.id ?? newId() })
       .returning();
     if (row === undefined) throw new RepositoryError('payment_methods insert returned no row');
-    return row;
+    return toPublicPaymentMethod(row);
   }
 
   async setDefault(userId: string, paymentMethodId: string): Promise<void> {
@@ -108,7 +200,7 @@ export class PaymentMethodsRepository extends BaseRepository {
       .set({ status, updatedAt: new Date() })
       .where(eq(paymentMethods.id, id))
       .returning();
-    return row ?? null;
+    return row === undefined ? null : toPublicPaymentMethod(row);
   }
 
   /**
@@ -124,10 +216,10 @@ export class PaymentMethodsRepository extends BaseRepository {
   ): Promise<PaymentMethod | null> {
     const [row] = await this.db
       .update(paymentMethods)
-      .set({ ...patch, updatedAt: new Date() })
+      .set({ ...sealPaymentMethodWrite(patch), updatedAt: new Date() })
       .where(eq(paymentMethods.id, id))
       .returning();
-    return row ?? null;
+    return row === undefined ? null : toPublicPaymentMethod(row);
   }
 
   async softDelete(id: string): Promise<void> {
@@ -139,11 +231,11 @@ export class PaymentMethodsRepository extends BaseRepository {
   }
 
   /**
-   * Soft-deletes every live payment method a user owns in one statement — the
-   * payments arm of account deletion. Clears `is_default` in the same write so
-   * the one-default partial unique index never trips. Returns the number of
-   * rows tombstoned. Rows are retained (FK from `payment_transactions` is
-   * ON DELETE RESTRICT) so settled charges keep a valid reference.
+   * Soft-deletes every live payment method a user owns in one statement.
+   * Clears `is_default` in the same write so the one-default partial unique
+   * index never trips. Returns the number of rows tombstoned. Rows are
+   * retained (FK from `payment_transactions` is ON DELETE RESTRICT) so
+   * settled charges keep a valid reference.
    */
   async softDeleteAllForUser(userId: string, now: Date = new Date()): Promise<number> {
     const result = await this.db

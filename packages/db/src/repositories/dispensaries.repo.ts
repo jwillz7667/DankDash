@@ -1,10 +1,13 @@
 import { RepositoryError } from '@dankdash/types';
 import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { openColumn, sealColumn } from '../column-protection.js';
+import { ENCRYPTION_CONTEXT } from '../encryption.js';
 import { type GeoPoint, type GeoPolygon } from '../schema/custom-types.js';
 import {
   dispensaries,
   dispensaryStaff,
   type Dispensary,
+  type DispensaryDbInsert,
   type DispensaryStaffMember,
   type NewDispensary,
   type NewDispensaryStaffMember,
@@ -46,6 +49,7 @@ export interface CreateDispensaryInput extends Omit<NewDispensary, 'location' | 
 interface DispensaryRow extends Omit<Dispensary, 'location' | 'deliveryPolygon'> {
   readonly location: string;
   readonly deliveryPolygon: string;
+  readonly aeropayAccountRefEnc: Uint8Array | null;
 }
 
 const LOCATION_SQL = sql<string>`ST_AsGeoJSON(${dispensaries.location})`;
@@ -78,6 +82,7 @@ const SELECT_COLUMNS = {
   heroImageKey: dispensaries.heroImageKey,
   brandColorHex: dispensaries.brandColorHex,
   aeropayAccountRef: dispensaries.aeropayAccountRef,
+  aeropayAccountRefEnc: dispensaries.aeropayAccountRefEnc,
   isAcceptingOrders: dispensaries.isAcceptingOrders,
   ratingAvg: dispensaries.ratingAvg,
   ratingCount: dispensaries.ratingCount,
@@ -88,10 +93,35 @@ const SELECT_COLUMNS = {
 } as const;
 
 function inflateDispensary(row: DispensaryRow): Dispensary {
+  const { aeropayAccountRefEnc, ...rest } = row;
   return {
-    ...row,
+    ...rest,
+    aeropayAccountRef: openColumn(
+      aeropayAccountRefEnc,
+      rest.aeropayAccountRef,
+      ENCRYPTION_CONTEXT.DISPENSARY_AEROPAY_ACCOUNT_REF,
+    ),
     location: parsePoint(row.location),
     deliveryPolygon: parsePolygon(row.deliveryPolygon),
+  };
+}
+
+/**
+ * Seal the Restricted payout bank ref (audit M-17): a write that carries
+ * `aeropayAccountRef` stores it in `aeropay_account_ref_enc` and clears the
+ * legacy plaintext column; absent leaves both untouched.
+ */
+function sealDispensaryWrite<T extends { readonly aeropayAccountRef?: string | null | undefined }>(
+  input: T,
+): Omit<T, 'aeropayAccountRef'> &
+  Pick<DispensaryDbInsert, 'aeropayAccountRef' | 'aeropayAccountRefEnc'> {
+  const { aeropayAccountRef, ...rest } = input;
+  if (aeropayAccountRef === undefined) return rest;
+  return {
+    ...rest,
+    aeropayAccountRef: null,
+    aeropayAccountRefEnc:
+      sealColumn(aeropayAccountRef, ENCRYPTION_CONTEXT.DISPENSARY_AEROPAY_ACCOUNT_REF) ?? null,
   };
 }
 
@@ -157,7 +187,7 @@ export class DispensariesRepository extends BaseRepository {
     const [inserted] = await this.db
       .insert(dispensaries)
       .values({
-        ...input,
+        ...sealDispensaryWrite(input),
         id,
         location: pointToSql(input.location),
         deliveryPolygon: polygonToSql(input.deliveryPolygon),
@@ -207,7 +237,7 @@ export class DispensariesRepository extends BaseRepository {
     const [updated] = await this.db
       .update(dispensaries)
       .set({
-        ...columns,
+        ...sealDispensaryWrite(columns),
         ...(deliveryPolygon !== undefined
           ? { deliveryPolygon: polygonToSql(deliveryPolygon) }
           : {}),

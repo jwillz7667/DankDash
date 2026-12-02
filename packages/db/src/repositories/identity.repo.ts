@@ -1,5 +1,7 @@
 import { RepositoryError } from '@dankdash/types';
 import { and, desc, eq, isNull, lt, sql } from 'drizzle-orm';
+import { assertIsoDateForSealing, openColumn, sealColumn } from '../column-protection.js';
+import { ENCRYPTION_CONTEXT } from '../encryption.js';
 import { type GeoPoint } from '../schema/custom-types.js';
 import { parsePoint, pointToSql } from '../schema/geo.js';
 import {
@@ -13,6 +15,8 @@ import {
   type PasswordResetToken,
   type Session,
   type User,
+  type UserDbInsert,
+  type UserDbRow,
   type UserAddress,
   type UserIdDocument,
   userAddresses,
@@ -68,29 +72,65 @@ function inflateAddress(row: UserAddressRow): UserAddress {
   return { ...row, location: parsePoint(row.location) };
 }
 
+/**
+ * Decrypt the sealed DOB onto the public `dateOfBirth` field (legacy
+ * plaintext is the fallback for rows the backfill has not reached) and drop
+ * the ciphertext from the returned object.
+ */
+function toPublicUser(row: UserDbRow): User {
+  const { dateOfBirthEnc, ...rest } = row;
+  return {
+    ...rest,
+    dateOfBirth: openColumn(
+      dateOfBirthEnc,
+      rest.dateOfBirth,
+      ENCRYPTION_CONTEXT.USER_DATE_OF_BIRTH,
+    ),
+  };
+}
+
+/**
+ * Map a public write onto the sealed columns: a `dateOfBirth` present in the
+ * write (including `null`) is sealed into `date_of_birth_enc` and the legacy
+ * plaintext column is cleared in the same statement. Absent (`undefined`)
+ * leaves both columns untouched.
+ */
+function sealUserWrite<T extends { readonly dateOfBirth?: string | null | undefined }>(
+  input: T,
+): Omit<T, 'dateOfBirth'> & Pick<UserDbInsert, 'dateOfBirth' | 'dateOfBirthEnc'> {
+  const { dateOfBirth, ...rest } = input;
+  if (dateOfBirth === undefined) return rest;
+  assertIsoDateForSealing(dateOfBirth, 'dateOfBirth');
+  return {
+    ...rest,
+    dateOfBirth: null,
+    dateOfBirthEnc: sealColumn(dateOfBirth, ENCRYPTION_CONTEXT.USER_DATE_OF_BIRTH) ?? null,
+  };
+}
+
 export class UsersRepository extends BaseRepository {
   async findById(id: string): Promise<User | null> {
     const [row] = await this.db.select().from(users).where(eq(users.id, id)).limit(1);
-    return row ?? null;
+    return row === undefined ? null : toPublicUser(row);
   }
 
   async findByEmail(email: string): Promise<User | null> {
     const [row] = await this.db.select().from(users).where(eq(users.email, email)).limit(1);
-    return row ?? null;
+    return row === undefined ? null : toPublicUser(row);
   }
 
   async findByPhone(phone: string): Promise<User | null> {
     const [row] = await this.db.select().from(users).where(eq(users.phone, phone)).limit(1);
-    return row ?? null;
+    return row === undefined ? null : toPublicUser(row);
   }
 
   async create(input: Omit<NewUser, 'id'> & { readonly id?: string }): Promise<User> {
     const [row] = await this.db
       .insert(users)
-      .values({ ...input, id: input.id ?? newId() })
+      .values({ ...sealUserWrite(input), id: input.id ?? newId() })
       .returning();
     if (row === undefined) throw new RepositoryError('users insert returned no row');
-    return row;
+    return toPublicUser(row);
   }
 
   async update(
@@ -99,10 +139,10 @@ export class UsersRepository extends BaseRepository {
   ): Promise<User | null> {
     const [row] = await this.db
       .update(users)
-      .set({ ...patch, updatedAt: new Date() })
+      .set({ ...sealUserWrite(patch), updatedAt: new Date() })
       .where(eq(users.id, id))
       .returning();
-    return row ?? null;
+    return row === undefined ? null : toPublicUser(row);
   }
 
   async markKycVerified(id: string, provider: string, providerRef: string): Promise<User | null> {
@@ -158,6 +198,7 @@ export class UsersRepository extends BaseRepository {
         firstName: null,
         lastName: null,
         dateOfBirth: null,
+        dateOfBirthEnc: null,
         mfaEnabled: false,
         mfaSecretEnc: null,
         passwordHash: ANONYMIZED_PASSWORD_HASH,
@@ -166,7 +207,7 @@ export class UsersRepository extends BaseRepository {
       })
       .where(and(eq(users.id, id), isNull(users.deletedAt)))
       .returning();
-    return row ?? null;
+    return row === undefined ? null : toPublicUser(row);
   }
 }
 

@@ -83,3 +83,62 @@ $$ LANGUAGE plpgsql;
 
 SELECT dankdash_protect_append_only_partitions();
 --> statement-breakpoint
+
+-- ============================================================================
+-- Part 2 — Envelope-encrypted Restricted columns (audit M-17, spec §8.1).
+--
+-- Spec §8.1 classifies DOB and bank references as Restricted and requires
+-- column-level envelope encryption; docs/spec/schema.sql (and 0000) declared
+-- them as plaintext, contradicting §8.1. §8.1 wins (see the note in
+-- docs/spec/schema.sql). Each Restricted column gets a sealed `_enc bytea`
+-- sibling written by the repository layer (packages/db/src/column-protection.ts)
+-- with a per-column AAD context registered in ENCRYPTION_CONTEXT.
+--
+-- This migration is additive only. It does NOT drop or rewrite the plaintext
+-- columns: ciphertext can only be produced in the app (the master key never
+-- reaches Postgres). Rollout:
+--   1. deploy this migration + the repository change (new writes are sealed
+--      and clear the plaintext column);
+--   2. run `pnpm --filter @dankdash/db encrypt-restricted` (idempotent,
+--      batched) to seal existing rows and NULL their plaintext;
+--   3. once it reports zero remaining rows, a follow-up migration drops the
+--      plaintext columns (docs/runbooks/restricted-column-encryption.md).
+-- ============================================================================
+
+ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "date_of_birth_enc" bytea;
+--> statement-breakpoint
+ALTER TABLE "payment_methods" ADD COLUMN IF NOT EXISTS "aeropay_payment_method_ref_enc" bytea;
+--> statement-breakpoint
+-- HMAC-SHA256 blind index (pepper = DOCUMENT_HASH_PEPPER_BASE64) so the
+-- bank_account webhook can still find a payment method by Aeropay ref.
+ALTER TABLE "payment_methods" ADD COLUMN IF NOT EXISTS "aeropay_payment_method_ref_hash" bytea;
+--> statement-breakpoint
+ALTER TABLE "payment_methods" ADD COLUMN IF NOT EXISTS "bank_name_enc" bytea;
+--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS "payment_methods_aeropay_ref_hash_idx"
+  ON "payment_methods" ("aeropay_payment_method_ref_hash")
+  WHERE "aeropay_payment_method_ref_hash" IS NOT NULL;
+--> statement-breakpoint
+ALTER TABLE "dispensaries" ADD COLUMN IF NOT EXISTS "aeropay_account_ref_enc" bytea;
+--> statement-breakpoint
+ALTER TABLE "drivers" ADD COLUMN IF NOT EXISTS "aeropay_account_ref_enc" bytea;
+--> statement-breakpoint
+ALTER TABLE "age_verifications" ADD COLUMN IF NOT EXISTS "document_dob_value_enc" bytea;
+--> statement-breakpoint
+COMMENT ON COLUMN "users"."date_of_birth" IS
+  'DEPRECATED plaintext (Restricted). Superseded by date_of_birth_enc; NULLed by the repository on write and by the encrypt-restricted backfill. Dropped in a follow-up migration.';
+--> statement-breakpoint
+COMMENT ON COLUMN "payment_methods"."aeropay_payment_method_ref" IS
+  'DEPRECATED plaintext (Restricted). Superseded by aeropay_payment_method_ref_enc + _hash.';
+--> statement-breakpoint
+COMMENT ON COLUMN "payment_methods"."bank_name" IS
+  'DEPRECATED plaintext (Restricted). Superseded by bank_name_enc.';
+--> statement-breakpoint
+COMMENT ON COLUMN "dispensaries"."aeropay_account_ref" IS
+  'DEPRECATED plaintext (Restricted). Superseded by aeropay_account_ref_enc.';
+--> statement-breakpoint
+COMMENT ON COLUMN "drivers"."aeropay_account_ref" IS
+  'DEPRECATED plaintext (Restricted). Superseded by aeropay_account_ref_enc.';
+--> statement-breakpoint
+COMMENT ON COLUMN "age_verifications"."document_dob_value" IS
+  'DEPRECATED plaintext (Restricted). Superseded by document_dob_value_enc.';

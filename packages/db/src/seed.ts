@@ -2,6 +2,9 @@ import { createHash } from 'node:crypto';
 import { type Logger } from 'pino';
 import { truncateIncludingAppendOnlyDb } from './append-only.js';
 import { type Database } from './client.js';
+import { blindIndex, sealColumn } from './column-protection.js';
+import { DOCUMENT_HASH_CONTEXT } from './document-hash.js';
+import { ENCRYPTION_CONTEXT } from './encryption.js';
 import { type GeoPoint, type GeoPolygon } from './schema/custom-types.js';
 import {
   type IdDocumentType,
@@ -1379,7 +1382,8 @@ export async function seed(opts: SeedOptions): Promise<SeedSummary> {
       status: user.status,
       firstName: user.firstName,
       lastName: user.lastName,
-      dateOfBirth: user.dateOfBirth,
+      // Restricted (§8.1): seeded sealed, exactly as the repository writes it.
+      dateOfBirthEnc: sealColumn(user.dateOfBirth, ENCRYPTION_CONTEXT.USER_DATE_OF_BIRTH) ?? null,
       kycVerifiedAt: user.kycVerifiedAt,
       kycProvider: user.kycVerifiedAt === null ? null : 'persona',
       kycProviderRef: user.kycVerifiedAt === null ? null : `persona-ref-${user.key}`,
@@ -1625,8 +1629,15 @@ export async function seed(opts: SeedOptions): Promise<SeedSummary> {
       id: stableUuid('payment-method', pm.key),
       userId: stableUuid('user', pm.userKey),
       type: pm.type,
-      aeropayPaymentMethodRef: `aeropay-${pm.key}`,
-      bankName: pm.bankName,
+      aeropayPaymentMethodRefEnc: sealColumn(
+        `aeropay-${pm.key}`,
+        ENCRYPTION_CONTEXT.PAYMENT_METHOD_AEROPAY_REF,
+      ),
+      aeropayPaymentMethodRefHash: blindIndex(
+        `aeropay-${pm.key}`,
+        DOCUMENT_HASH_CONTEXT.PAYMENT_METHOD_AEROPAY_REF,
+      ),
+      bankNameEnc: sealColumn(pm.bankName, ENCRYPTION_CONTEXT.PAYMENT_METHOD_BANK_NAME),
       last4: pm.last4,
       isDefault: true,
       status: pm.status,

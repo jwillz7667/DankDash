@@ -61,6 +61,24 @@ export {
   type EncryptionService,
 } from './encryption.js';
 export {
+  assertIsoDateForSealing,
+  blindIndex,
+  columnProtection,
+  installColumnProtection,
+  isColumnProtectionInstalled,
+  openColumn,
+  sealColumn,
+  uninstallColumnProtection,
+  type ColumnProtection,
+} from './column-protection.js';
+export {
+  backfillRestrictedColumns,
+  RESTRICTED_COLUMN_TARGETS,
+  type BackfillColumnReport,
+  type BackfillOptions,
+  type RestrictedColumnTarget,
+} from './encrypt-restricted.js';
+export {
   createDocumentHasher,
   createDocumentHasherFromBase64,
   DOCUMENT_HASH_CONTEXT,

@@ -105,3 +105,45 @@ Privileged roles = `manager`, `owner`, `admin`, `superadmin` (budtender, custome
   post-commit and marks the row dispatched; a drain loop emits anything left undispatched.
   Listeners must therefore be idempotent per `(orderId, toStatus, eventId)`.
 - `OrderTransitionedEvent` gains `eventId` (the `order_events` row id).
+
+## Restricted column protection (owner: data-protection)
+
+Added by the data-protection package (migration 0034, M-17). Other packages must follow it when
+they touch these tables.
+
+- `users.date_of_birth`, `payment_methods.aeropay_payment_method_ref` / `bank_name`,
+  `dispensaries.aeropay_account_ref`, `drivers.aeropay_account_ref` and
+  `age_verifications.document_dob_value` are sealed into `*_enc bytea` columns by the repositories.
+  The public row types (`User`, `PaymentMethod`, `Dispensary`, `Driver`, `AgeVerification`) keep
+  the plaintext field names; the `*_enc` / `*_hash` columns never leave the repository.
+- Write these fields **only through the repositories** (`UsersRepository.create/update`,
+  `PaymentMethodsRepository.create/updateBankAccountDetails`, `DispensariesRepository.create/update`,
+  `DriversRepository.create/update`, `AgeVerificationsRepository.record/recordIdempotent`). Raw SQL
+  or `db.insert(schema.x)` writes of the legacy plaintext columns are not allowed in new code.
+- Any new process that uses these repositories must call `installColumnProtection({ encryption,
+hasher })` from `@dankdash/db` at boot (the API's `EncryptionModule` and workers' `main()` do).
+  Test harnesses use `installTestColumnProtection()` from `@dankdash/db/testing`. Without it the
+  repositories throw `EncryptionError('ENCRYPTION_CONFIG_INVALID')`.
+- New Restricted columns register their AAD context in `ENCRYPTION_CONTEXT`
+  (`packages/db/src/encryption.ts`) and, if they need equality lookup, a blind-index context in
+  `DOCUMENT_HASH_CONTEXT`.
+- `UsersRepository.findById` etc. now throw on a ciphertext that fails authentication instead of
+  returning the row; there is no silent null.
+
+## Logging (owner: data-protection)
+
+- Nest `Logger` instances in the API now write through pino (`NestPinoLogger`), so pino redaction
+  applies. Both call shapes work: `logger.warn({ fields }, 'message')` and
+  `logger.error('message', stack)`.
+- Never interpolate Restricted identifiers (refs, verification ids, DOB, secrets, tokens) into a
+  log message string; ESLint rejects it. Log them as structured fields, or log
+  `logFingerprint(value)` from `@dankdash/config` for correlation.
+
+## Append-only tables and the seed (owner: data-protection)
+
+- `order_events`, `order_status_history`, `audit_log`, `ledger_entries` and all their partitions
+  reject `TRUNCATE` (migration 0034). Packages adding a new append-only table should add it to
+  `dankdash_protect_append_only_partitions()` in their own migration.
+- Test harnesses truncate through `truncateIncludingAppendOnly(sql, statement)` /
+  `truncateIncludingAppendOnlyDb(db, statement)` from `@dankdash/db`.
+- The seed CLI runs only with `NODE_ENV` in `development|test` **and** `DANKDASH_ALLOW_SEED=1`.

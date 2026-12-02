@@ -11,6 +11,7 @@ import {
   unique,
   uuid,
 } from 'drizzle-orm/pg-core';
+import { bytea } from './custom-types.js';
 import { complianceCheckType, metrcStatus, verificationContext } from './enums.js';
 import { users } from './identity.js';
 import { orders } from './orders.js';
@@ -101,7 +102,10 @@ export const ageVerifications = pgTable(
     failureReason: text('failure_reason'),
     scanImageKey: text('scan_image_key'),
     selfieImageKey: text('selfie_image_key'),
+    /** Legacy plaintext (Restricted); NULLed on write, read as fallback only. */
     documentDobValue: date('document_dob_value'),
+    /** Sealed ID-document DOB (context `age_verifications.document_dob_value_enc`). */
+    documentDobValueEnc: bytea('document_dob_value_enc'),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
   },
   (table) => [
@@ -120,5 +124,8 @@ export type ComplianceCheck = typeof complianceChecks.$inferSelect;
 export type NewComplianceCheck = typeof complianceChecks.$inferInsert;
 export type MetrcTransaction = typeof metrcTransactions.$inferSelect;
 export type NewMetrcTransaction = typeof metrcTransactions.$inferInsert;
-export type AgeVerification = typeof ageVerifications.$inferSelect;
-export type NewAgeVerification = typeof ageVerifications.$inferInsert;
+export type AgeVerificationDbRow = typeof ageVerifications.$inferSelect;
+export type AgeVerificationDbInsert = typeof ageVerifications.$inferInsert;
+/** Public shape: `documentDobValue` decrypted; the sealed column stays in the repo. */
+export type AgeVerification = Omit<AgeVerificationDbRow, 'documentDobValueEnc'>;
+export type NewAgeVerification = Omit<AgeVerificationDbInsert, 'documentDobValueEnc'>;

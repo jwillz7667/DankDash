@@ -1,11 +1,16 @@
 #!/usr/bin/env node
 import { pino } from 'pino';
 import { createPool } from './client.js';
+import { installColumnProtection } from './column-protection.js';
+import { createDocumentHasherFromBase64 } from './document-hash.js';
+import { createEncryptionServiceFromBase64 } from './encryption.js';
 import { assertSeedAllowed } from './seed-guard.js';
 import { seed } from './seed.js';
 
 interface CliEnv {
   readonly DATABASE_URL?: string;
+  readonly COLUMN_ENCRYPTION_KEY_BASE64?: string;
+  readonly DOCUMENT_HASH_PEPPER_BASE64?: string;
   readonly DANKDASH_ALLOW_SEED?: string;
   readonly DANKDASH_SEED_TRUNCATE?: string;
   readonly LOG_LEVEL?: string;
@@ -36,6 +41,22 @@ async function main(): Promise<number> {
     logger.error({ err: error }, 'seed: refusing to run');
     return 2;
   }
+
+  // The seed writes Restricted columns sealed, exactly like the repositories
+  // (migration 0034), so it needs the same key material as the API.
+  if (
+    env.COLUMN_ENCRYPTION_KEY_BASE64 === undefined ||
+    env.COLUMN_ENCRYPTION_KEY_BASE64 === '' ||
+    env.DOCUMENT_HASH_PEPPER_BASE64 === undefined ||
+    env.DOCUMENT_HASH_PEPPER_BASE64 === ''
+  ) {
+    logger.error('seed: COLUMN_ENCRYPTION_KEY_BASE64 and DOCUMENT_HASH_PEPPER_BASE64 are required');
+    return 2;
+  }
+  installColumnProtection({
+    encryption: createEncryptionServiceFromBase64(env.COLUMN_ENCRYPTION_KEY_BASE64),
+    hasher: createDocumentHasherFromBase64(env.DOCUMENT_HASH_PEPPER_BASE64),
+  });
 
   // Default true; opt out with DANKDASH_SEED_TRUNCATE=false for incremental dev use.
   const truncate = env.DANKDASH_SEED_TRUNCATE !== 'false';

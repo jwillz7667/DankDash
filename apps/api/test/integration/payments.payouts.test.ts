@@ -22,6 +22,7 @@
  */
 import { createHmac } from 'node:crypto';
 import { type AeropayBankAccount, type AeropayLinkSession } from '@dankdash/aeropay';
+import { DispensariesRepository } from '@dankdash/db';
 import { type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { AEROPAY_CLIENT, type AeropayClientLike } from '../../src/modules/payments/tokens.js';
@@ -127,11 +128,15 @@ async function fetchPayoutByRef(aeropayPayoutRef: string): Promise<PayoutRow | u
 }
 
 async function fetchDispensaryBankRef(): Promise<string | null> {
+  // The ref is a sealed Restricted column (migration 0034); read it through
+  // the repository, and assert separately that no plaintext copy is stored.
   const rows = await getPool().sql.unsafe<Array<{ aeropay_account_ref: string | null }>>(
     `SELECT aeropay_account_ref FROM dispensaries WHERE id = $1`,
     [MPLS],
   );
-  return rows[0]?.aeropay_account_ref ?? null;
+  expect(rows[0]?.aeropay_account_ref ?? null).toBeNull();
+  const dispensary = await new DispensariesRepository(getPool().db).findById(MPLS);
+  return dispensary?.aeropayAccountRef ?? null;
 }
 
 describe('dispensary payouts — bank linking + completion webhooks', () => {

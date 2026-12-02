@@ -40,7 +40,10 @@ export const drivers = pgTable(
     // only. Written solely by the `bank_account.linked` webhook once Aeropay
     // confirms a `driver:<userId>`-namespaced link. Mirrors
     // `dispensaries.aeropay_account_ref`.
+    /** Legacy plaintext (Restricted); NULLed on write, read as fallback only. */
     aeropayAccountRef: text('aeropay_account_ref'),
+    /** Sealed payout bank ref (context `drivers.aeropay_account_ref_enc`). */
+    aeropayAccountRefEnc: bytea('aeropay_account_ref_enc'),
     currentStatus: driverStatus('current_status').notNull().default('offline'),
     lastStatusChangeAt: timestamp('last_status_change_at', { withTimezone: true, mode: 'date' })
       .notNull()
@@ -142,12 +145,16 @@ export const dispatchOffers = pgTable(
   ],
 );
 
-type DriverDbRow = typeof drivers.$inferSelect;
-/** Public driver shape — `currentLocation` parsed from `ST_AsGeoJSON`. */
-export type Driver = Omit<DriverDbRow, 'currentLocation'> & {
+export type DriverDbRow = typeof drivers.$inferSelect;
+/**
+ * Public driver shape — `currentLocation` parsed from `ST_AsGeoJSON`;
+ * `aeropayAccountRef` decrypted (the sealed column stays in the repo).
+ */
+export type Driver = Omit<DriverDbRow, 'currentLocation' | 'aeropayAccountRefEnc'> & {
   readonly currentLocation: GeoPoint | null;
 };
-export type NewDriver = typeof drivers.$inferInsert;
+export type DriverDbInsert = typeof drivers.$inferInsert;
+export type NewDriver = Omit<DriverDbInsert, 'aeropayAccountRefEnc'>;
 
 type DriverShiftDbRow = typeof driverShifts.$inferSelect;
 /** Public shift shape — start/end locations parsed from `ST_AsGeoJSON`. */

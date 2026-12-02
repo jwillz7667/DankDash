@@ -999,6 +999,8 @@ We use two providers deliberately — different fraud signatures, and outage iso
 
 Restricted data is encrypted using envelope encryption — column key wrapped by a master key stored in Railway's secret manager. Decryption happens in the app layer, never in the database (so DBA access alone doesn't expose plaintext).
 
+> **Implementation note (2026-12-02 audit M-17).** `schema.sql` historically declared several Restricted columns (DOB, Aeropay refs, bank name, ID-document DOB) as plaintext, contradicting this section; this section wins. Migration 0034 adds sealed `*_enc bytea` columns written by the repository layer (`packages/db/src/column-protection.ts`) with AES-256-GCM envelope encryption (per-value DEK wrapped by the master key, per-column AAD) in Node rather than `pgcrypto`, so the master key never reaches Postgres. Equality lookups use an HMAC blind index. The plaintext columns are being retired per `docs/runbooks/restricted-column-encryption.md`.
+
 ### 8.2 Compliance with Privacy Laws
 
 Minnesota doesn't (yet) have a state-level consumer privacy act, but we design as if it does:

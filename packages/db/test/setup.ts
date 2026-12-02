@@ -12,6 +12,11 @@ import { pino } from 'pino';
 // `@dankdash/db` only resolves against the built artifacts. Same pattern as
 // `test/global-setup.ts`.
 import { createPool, type Pool, seed, truncateIncludingAppendOnly } from '../src/index.js';
+import { installTestColumnProtection } from '../src/testing/column-protection.js';
+
+// Repositories seal Restricted columns (migration 0034); every integration
+// file imports this module, so install the test cipher once here.
+installTestColumnProtection();
 
 class TestEnvNotSetError extends Error {
   public override readonly name = 'TestEnvNotSetError';

@@ -13,6 +13,7 @@ import {
   uniqueIndex,
   uuid,
 } from 'drizzle-orm/pg-core';
+import { bytea } from './custom-types.js';
 import {
   ledgerAccountType,
   paymentMethodStatus,
@@ -33,8 +34,16 @@ export const paymentMethods = pgTable(
       .notNull()
       .references(() => users.id, { onDelete: 'cascade' }),
     type: paymentMethodType('type').notNull(),
+    /** Legacy plaintext (Restricted); NULLed on write, read as fallback only. */
     aeropayPaymentMethodRef: text('aeropay_payment_method_ref'),
+    /** Legacy plaintext (Restricted); NULLed on write, read as fallback only. */
     bankName: text('bank_name'),
+    /** Sealed Aeropay ref (context `payment_methods.aeropay_payment_method_ref_enc`). */
+    aeropayPaymentMethodRefEnc: bytea('aeropay_payment_method_ref_enc'),
+    /** HMAC blind index over the Aeropay ref for webhook equality lookup. */
+    aeropayPaymentMethodRefHash: bytea('aeropay_payment_method_ref_hash'),
+    /** Sealed bank name (context `payment_methods.bank_name_enc`). */
+    bankNameEnc: bytea('bank_name_enc'),
     last4: text('last4'),
     isDefault: boolean('is_default').notNull().default(false),
     status: paymentMethodStatus('status').notNull().default('pending'),
@@ -49,6 +58,9 @@ export const paymentMethods = pgTable(
     uniqueIndex('payment_methods_one_default')
       .on(table.userId)
       .where(sql`${table.isDefault} = true AND ${table.deletedAt} IS NULL`),
+    index('payment_methods_aeropay_ref_hash_idx')
+      .on(table.aeropayPaymentMethodRefHash)
+      .where(sql`${table.aeropayPaymentMethodRefHash} IS NOT NULL`),
   ],
 );
 
@@ -179,8 +191,15 @@ export const refunds = pgTable(
   ],
 );
 
-export type PaymentMethod = typeof paymentMethods.$inferSelect;
-export type NewPaymentMethod = typeof paymentMethods.$inferInsert;
+export type PaymentMethodDbRow = typeof paymentMethods.$inferSelect;
+export type PaymentMethodDbInsert = typeof paymentMethods.$inferInsert;
+type PaymentMethodSealedColumns =
+  | 'aeropayPaymentMethodRefEnc'
+  | 'aeropayPaymentMethodRefHash'
+  | 'bankNameEnc';
+/** Public shape: refs are decrypted plaintext; sealed columns stay in the repo. */
+export type PaymentMethod = Omit<PaymentMethodDbRow, PaymentMethodSealedColumns>;
+export type NewPaymentMethod = Omit<PaymentMethodDbInsert, PaymentMethodSealedColumns>;
 export type PaymentTransaction = typeof paymentTransactions.$inferSelect;
 export type NewPaymentTransaction = typeof paymentTransactions.$inferInsert;
 export type LedgerEntry = typeof ledgerEntries.$inferSelect;

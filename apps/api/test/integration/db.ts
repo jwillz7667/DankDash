@@ -14,7 +14,15 @@
  * The pool is process-shared (vitest runs apps/api with `singleFork`) so
  * connection churn between tests stays at zero.
  */
-import { createPool, seed, truncateIncludingAppendOnly, type Pool } from '@dankdash/db';
+import {
+  createDocumentHasherFromBase64,
+  createEncryptionServiceFromBase64,
+  createPool,
+  installColumnProtection,
+  seed,
+  truncateIncludingAppendOnly,
+  type Pool,
+} from '@dankdash/db';
 import { pino } from 'pino';
 
 class TestEnvNotSetError extends Error {
@@ -33,6 +41,15 @@ export function getPool(): Pool {
   if (cached !== undefined) return cached;
   const url = process.env['TEST_DATABASE_URL'];
   if (url === undefined || url.length === 0) throw new TestEnvNotSetError();
+  // Seed writes sealed Restricted columns (migration 0034). Install the same
+  // key material the booted AppModule's EncryptionModule will use (both read
+  // the env seeded by test/helpers/env-setup.ts) so seeded rows decrypt.
+  installColumnProtection({
+    encryption: createEncryptionServiceFromBase64(
+      process.env['COLUMN_ENCRYPTION_KEY_BASE64'] ?? '',
+    ),
+    hasher: createDocumentHasherFromBase64(process.env['DOCUMENT_HASH_PEPPER_BASE64'] ?? ''),
+  });
   cached = createPool({
     databaseUrl: url,
     logger: LOGGER,
