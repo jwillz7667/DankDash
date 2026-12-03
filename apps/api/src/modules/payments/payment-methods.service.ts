@@ -507,8 +507,13 @@ export class PaymentMethodsService {
     const live = await this.aeropay.getPayment(aeropayPaymentId);
     if (live.orderRef !== tx.orderId) {
       this.logger.error(
-        `aeropay payment ${aeropayPaymentId} reports order_ref ${live.orderRef}, not order ` +
-          `${tx.orderId} of payment_tx ${tx.id}; not reversing, reconcile by hand`,
+        {
+          aeropayPaymentId,
+          orderRef: live.orderRef,
+          orderId: tx.orderId,
+          paymentTransactionId: tx.id,
+        },
+        'aeropay payment reports a different order_ref than its payment_tx; not reversing, reconcile by hand',
       );
       return;
     }
@@ -930,8 +935,13 @@ export class PaymentMethodsService {
     const live = await this.aeropay.getPayment(aeropayPaymentId);
     if (live.orderRef !== orphan.orderId || live.amountCents !== orphan.amountCents) {
       this.logger.error(
-        `aeropay payment ${aeropayPaymentId} does not match outcome-unknown payment_tx ` +
-          `${orphan.id} (order_ref ${live.orderRef}, ${String(live.amountCents)}c); not adopting`,
+        {
+          aeropayPaymentId,
+          paymentTransactionId: orphan.id,
+          orderRef: live.orderRef,
+          amountCents: live.amountCents,
+        },
+        'aeropay payment does not match the outcome-unknown payment_tx; not adopting',
       );
       return null;
     }
