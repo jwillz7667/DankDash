@@ -558,6 +558,18 @@ describe('dispute templates', () => {
     expect(push.data.resolution).toBe('refund');
   });
 
+  it('dispute.resolved (refund without an amount) confirms the resolution without a figure', () => {
+    const rendered = renderTemplate('dispute.resolved', {
+      orderId: ORDER_ID,
+      shortCode: SHORT_CODE,
+      resolution: 'refund',
+    });
+    const push = rendered[0];
+    if (push?.channel !== 'push') throw new TypeError('expected push');
+    expect(push.body).toContain('We resolved your reported issue');
+    expect(push.body).not.toContain('$');
+  });
+
   it('dispute.resolved (no_action) omits any refund language', () => {
     const rendered = renderTemplate('dispute.resolved', {
       orderId: ORDER_ID,

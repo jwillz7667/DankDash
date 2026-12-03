@@ -194,6 +194,7 @@ export class NotificationDispatcher {
             userEmail: user.email,
             userPhone: user.phone,
             rendered: notification,
+            /* c8 ignore next -- persisted and rendered come from the same template, so the lengths always match */
             persisted: persisted[i] ?? notification,
           }),
         );

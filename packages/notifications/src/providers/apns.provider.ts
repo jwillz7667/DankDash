@@ -151,6 +151,7 @@ export class ApnsProvider implements NotificationProvider {
 
     return {
       ok: false,
+      /* c8 ignore next -- failed is non-empty here, and a failure without a reason took the dead-token return above */
       error: `apns failure: ${otherReason ?? 'unknown apns failure'}`,
       // APNs 5XX or transient TLS errors carry no reason and are
       // retryable; a reason (BadCollapseId, PayloadTooLarge, ...) would

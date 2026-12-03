@@ -68,6 +68,7 @@ async function readJson(res: Response): Promise<Record<string, unknown>> {
   } catch (err) {
     // A non-JSON body (an HTML error page from a proxy) still carries a
     // usable status; surface it as an error body rather than throwing.
+    /* c8 ignore next -- JSON.parse on a string only throws SyntaxError, which is an Error */
     return { message: `non-JSON response (${err instanceof Error ? err.name : 'parse error'})` };
   }
 }

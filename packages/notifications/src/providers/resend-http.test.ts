@@ -50,4 +50,19 @@ describe('createResendHttpEmailsApi', () => {
     const scalar = createResendHttpEmailsApi({ apiKey: 'k', fetch: respond(200, '"x"') });
     await expect(scalar.send(PAYLOAD)).resolves.toMatchObject({ data: null });
   });
+
+  it('falls back to the global fetch when none is injected', async () => {
+    const globalFetch = respond(200, JSON.stringify({ id: 'em_global' }));
+    vi.stubGlobal('fetch', globalFetch);
+    try {
+      const api = createResendHttpEmailsApi({ apiKey: 'k' });
+      await expect(api.send(PAYLOAD)).resolves.toEqual({
+        data: { id: 'em_global' },
+        error: null,
+      });
+      expect(globalFetch).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

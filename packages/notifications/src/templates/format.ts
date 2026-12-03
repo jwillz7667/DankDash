@@ -88,6 +88,7 @@ const SCHEDULED_WINDOW_FORMATTER = new Intl.DateTimeFormat('en-US', {
 export function formatScheduledWindow(scheduledForIso: string): string {
   const parts = SCHEDULED_WINDOW_FORMATTER.formatToParts(new Date(scheduledForIso));
   const get = (type: Intl.DateTimeFormatPartTypes): string =>
+    /* c8 ignore next -- the formatter is built with every part requested below */
     parts.find((p) => p.type === type)?.value ?? '';
   const weekday = get('weekday');
   const month = get('month');
