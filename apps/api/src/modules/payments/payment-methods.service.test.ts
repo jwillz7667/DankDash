@@ -2794,4 +2794,72 @@ describe('PaymentMethodsService — late Aeropay events for an outcome-unknown c
     expect(aeropay.refundCalls).toEqual([]);
     expect(txRepo.rows[0]?.status).toBe('failed');
   });
+
+  it('leaves the row failed when Aeropay already reports the late payment failed', async () => {
+    const { service, aeropay, txRepo, event } = seedUnknownOutcome('failed');
+
+    await service.applyWebhook(event('payment.authorized'));
+
+    expect(aeropay.cancelCalls).toEqual([]);
+    expect(aeropay.refundCalls).toEqual([]);
+    expect(txRepo.rows[0]?.status).toBe('failed');
+    expect(txRepo.rows[0]?.providerRef).toBe(LATE_ID);
+  });
+
+  it('follows a concurrent delivery that adopted the real id first', async () => {
+    const { service, txRepo, aeropay, event } = seedUnknownOutcome('settled');
+    txRepo.adoptProviderRef = (id: string): Promise<PaymentTransaction | null> => {
+      // The other delivery won the compare-and-set on the pending ref.
+      const row = txRepo.rows.find((r) => r.id === id);
+      if (row !== undefined) row.providerRef = LATE_ID;
+      return Promise.resolve(null);
+    };
+
+    await service.applyWebhook(event('payment.settled'));
+
+    expect(txRepo.findByProviderRefCalls.at(-1)).toEqual({
+      provider: 'aeropay',
+      providerRef: LATE_ID,
+    });
+    // The adopted row is still an outcome-unknown failure, so it is reversed once.
+    expect(aeropay.refundCalls).toHaveLength(1);
+  });
+});
+
+describe('PaymentMethodsService — payment row vanishing under the lock', () => {
+  it('throws RepositoryError when a settling row is gone once locked', async () => {
+    const { service, txRepo, ordersRepo, ledgerRepo } = build();
+    txRepo.rows.push(makePaymentTransaction({ status: 'authorized' }));
+    ordersRepo.rows.push(makeOrder());
+    txRepo.lockById = (): Promise<PaymentTransaction | null> => Promise.resolve(null);
+
+    await expect(
+      service.applyWebhook({
+        type: 'payment.settled',
+        eventId: 'evt_settle_vanished',
+        objectId: AEROPAY_PAYMENT_ID,
+        occurredAt: WEBHOOK_OCCURRED_AT,
+        raw: {},
+      }),
+    ).rejects.toBeInstanceOf(RepositoryError);
+    expect(ledgerRepo.recordTransactionCalls).toHaveLength(0);
+  });
+
+  it('throws RepositoryError when a refunded row is gone once locked', async () => {
+    const { service, txRepo, ordersRepo, ledgerRepo } = build();
+    txRepo.rows.push(makePaymentTransaction({ status: 'settled' }));
+    ordersRepo.rows.push(makeOrder({ status: 'delivered' }));
+    txRepo.lockById = (): Promise<PaymentTransaction | null> => Promise.resolve(null);
+
+    await expect(
+      service.applyWebhook({
+        type: 'payment.refunded',
+        eventId: 'evt_refund_vanished',
+        objectId: AEROPAY_PAYMENT_ID,
+        occurredAt: WEBHOOK_OCCURRED_AT,
+        raw: {},
+      }),
+    ).rejects.toBeInstanceOf(RepositoryError);
+    expect(ledgerRepo.recordTransactionCalls).toHaveLength(0);
+  });
 });

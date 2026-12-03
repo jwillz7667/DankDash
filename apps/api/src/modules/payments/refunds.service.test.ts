@@ -359,6 +359,22 @@ describe('RefundsService.initiate', () => {
     ).rejects.toBeInstanceOf(NotFoundError);
   });
 
+  it('createPendingRefundInTx refuses an order from another dispensary (dispute path)', async () => {
+    const rig = build();
+    const order = rig.orders.rows[0];
+    if (order === undefined) throw new RepositoryError('fixture order missing');
+
+    await expect(
+      rig.service.createPendingRefundInTx(
+        {} as Database,
+        { ...VENDOR_CTX, dispensaryId: OTHER_DISPENSARY_ID },
+        order,
+        { amountCents: 1_000, reasonCode: 'quality' },
+      ),
+    ).rejects.toBeInstanceOf(NotFoundError);
+    expect(rig.refunds.rows).toHaveLength(0);
+  });
+
   it('rejects when the order has no settled payment', async () => {
     const rig = build();
     rig.payments.rows[0] = makePaymentTransaction({ status: 'authorized' });
