@@ -45,6 +45,7 @@
   },
   "dependencies": {
     "@dankdash/config": "workspace:*",
+    "@dankdash/types": "workspace:*",
     "@opentelemetry/api": "^1.9.0",
     "@opentelemetry/exporter-trace-otlp-http": "^0.218.0",
     "@opentelemetry/instrumentation": "^0.218.0",

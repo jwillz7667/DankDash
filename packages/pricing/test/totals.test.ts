@@ -17,9 +17,10 @@
  *   - Local sales tax add-on lifts the sales tax proportionally.
  *   - Discount = subtotal is allowed (free order with delivery fee).
  *   - Empty cart, NaN inputs, fractional cents, negative tip, etc. all
- *     throw RangeError — these are programmer errors at the boundary
+ *     throw InvariantError — these are programmer errors at the boundary
  *     between the cart service and pricing, never user input.
  */
+import { InvariantError } from '@dankdash/types';
 import { describe, expect, it } from 'vitest';
 import { computeOrderTotals, computePlatformFeeCents } from '../src/index.js';
 import type { PricingLine, PricingOptions } from '../src/index.js';
@@ -210,7 +211,7 @@ describe('computeOrderTotals — local sales tax', () => {
 
 describe('computeOrderTotals — input validation', () => {
   it('throws on an empty cart', () => {
-    expect(() => computeOrderTotals([], noFees)).toThrow(RangeError);
+    expect(() => computeOrderTotals([], noFees)).toThrow(InvariantError);
   });
 
   it.each<[string, PricingLine]>([
@@ -226,7 +227,7 @@ describe('computeOrderTotals — input validation', () => {
     ['fractional quantity', { unitPriceCents: 1500, quantity: 1.5, productType: 'flower' }],
     ['NaN quantity', { unitPriceCents: 1500, quantity: Number.NaN, productType: 'flower' }],
   ])('rejects bad line input: %s', (_label, line) => {
-    expect(() => computeOrderTotals([line], noFees)).toThrow(RangeError);
+    expect(() => computeOrderTotals([line], noFees)).toThrow(InvariantError);
   });
 
   it.each<[string, PricingOptions]>([
@@ -254,7 +255,7 @@ describe('computeOrderTotals — input validation', () => {
     ],
   ])('rejects bad option input: %s', (_label, opts) => {
     const lines: PricingLine[] = [{ unitPriceCents: 1000, quantity: 1, productType: 'flower' }];
-    expect(() => computeOrderTotals(lines, opts)).toThrow(RangeError);
+    expect(() => computeOrderTotals(lines, opts)).toThrow(InvariantError);
   });
 
   it('rejects a discount that exceeds the subtotal', () => {
@@ -262,7 +263,7 @@ describe('computeOrderTotals — input validation', () => {
 
     expect(() =>
       computeOrderTotals(lines, { deliveryFeeCents: 0, driverTipCents: 0, discountCents: 1001 }),
-    ).toThrow(RangeError);
+    ).toThrow(InvariantError);
   });
 });
 
@@ -312,15 +313,15 @@ describe('computePlatformFeeCents', () => {
   });
 
   it('rejects negative subtotals as programmer error', () => {
-    expect(() => computePlatformFeeCents(-1)).toThrow(RangeError);
+    expect(() => computePlatformFeeCents(-1)).toThrow(InvariantError);
   });
 
   it('rejects fractional cents as programmer error', () => {
-    expect(() => computePlatformFeeCents(100.5)).toThrow(RangeError);
+    expect(() => computePlatformFeeCents(100.5)).toThrow(InvariantError);
   });
 
   it('rejects NaN as programmer error', () => {
-    expect(() => computePlatformFeeCents(Number.NaN)).toThrow(RangeError);
+    expect(() => computePlatformFeeCents(Number.NaN)).toThrow(InvariantError);
   });
 
   it('scales linearly across realistic order sizes', () => {

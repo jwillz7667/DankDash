@@ -5,6 +5,7 @@
  * mapping, and the retry/exhaustion semantics — without asserting any
  * specific code (that would be a flaky test against `randomBytes`).
  */
+import { InvariantError } from '@dankdash/types';
 import { describe, expect, it, vi } from 'vitest';
 import {
   CROCKFORD_ALPHABET,
@@ -157,7 +158,7 @@ describe('withCollisionRetry', () => {
         () => Promise.resolve(false),
         maxAttempts,
       ),
-    ).rejects.toBeInstanceOf(RangeError);
+    ).rejects.toBeInstanceOf(InvariantError);
   });
 });
 

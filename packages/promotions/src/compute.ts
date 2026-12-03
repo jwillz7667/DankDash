@@ -14,13 +14,14 @@
  * the post-tax total, so taxes are still computed and remitted on the full
  * pre-discount price — the promo's funder absorbs the discount, not the state.
  */
+import { InvariantError } from '@dankdash/types';
 import { Decimal } from 'decimal.js';
 import { PROMO_PERCENT_MAX, PROMO_PERCENT_MIN } from './constants.js';
 import type { PromoDefinition } from './types.js';
 
 function requireNonNegativeInt(value: number, label: string): void {
   if (!Number.isFinite(value) || !Number.isInteger(value) || value < 0) {
-    throw new RangeError(
+    throw new InvariantError(
       `promotions: ${label} must be a non-negative integer (got ${String(value)})`,
     );
   }
@@ -52,7 +53,7 @@ export function computeDiscountCents(
         promo.value < PROMO_PERCENT_MIN ||
         promo.value > PROMO_PERCENT_MAX
       ) {
-        throw new RangeError(
+        throw new InvariantError(
           `promotions: percent promo value must be an integer in [${String(PROMO_PERCENT_MIN)}, ${String(
             PROMO_PERCENT_MAX,
           )}] (got ${String(promo.value)})`,

@@ -39,6 +39,7 @@
  * was performed); its share of a refund stays with the dispensary reserve,
  * which is what every refund paid before this change.
  */
+import { InvariantError } from '@dankdash/types';
 import { Decimal } from 'decimal.js';
 import { computePlatformFeeCents } from './totals.js';
 
@@ -83,7 +84,7 @@ export interface RefundReversal {
 
 function requireNonNegativeInt(value: number, label: string): void {
   if (!Number.isFinite(value) || !Number.isInteger(value) || value < 0) {
-    throw new RangeError(
+    throw new InvariantError(
       `pricing.settlement: ${label} must be a non-negative integer (got ${String(value)})`,
     );
   }
@@ -170,13 +171,13 @@ export function allocateRefundReversal(
   requireNonNegativeInt(priorRefundedCents, 'priorRefundedCents');
   requireNonNegativeInt(refundCents, 'refundCents');
   if (refundCents === 0) {
-    throw new RangeError('pricing.settlement: refundCents must be positive');
+    throw new InvariantError('pricing.settlement: refundCents must be positive');
   }
   if (dist.totalCents <= 0) {
-    throw new RangeError('pricing.settlement: cannot reverse a zero-total distribution');
+    throw new InvariantError('pricing.settlement: cannot reverse a zero-total distribution');
   }
   if (priorRefundedCents + refundCents > dist.totalCents) {
-    throw new RangeError(
+    throw new InvariantError(
       `pricing.settlement: cumulative refund ${String(priorRefundedCents + refundCents)} ` +
         `exceeds the distributed total ${String(dist.totalCents)}`,
     );

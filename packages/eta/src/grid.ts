@@ -23,6 +23,7 @@
  * the EtaService exposes the precision in its constructor so a future
  * ops tweak rolls out atomically across all readers/writers.
  */
+import { InvariantError } from '@dankdash/types';
 import type { LatLng } from './distance.js';
 
 /** Default grid precision: ~100m cells at MN latitudes. */
@@ -51,10 +52,14 @@ export function quantizeToGrid(
   precisionDegrees: number = DEFAULT_GRID_PRECISION_DEGREES,
 ): GridCell {
   if (!Number.isFinite(point.lat) || !Number.isFinite(point.lng)) {
-    throw new RangeError(`quantizeToGrid: non-finite point (lat=${point.lat}, lng=${point.lng})`);
+    throw new InvariantError(
+      `quantizeToGrid: non-finite point (lat=${point.lat}, lng=${point.lng})`,
+    );
   }
   if (!Number.isFinite(precisionDegrees) || precisionDegrees <= 0) {
-    throw new RangeError(`quantizeToGrid: precisionDegrees must be > 0 (got ${precisionDegrees})`);
+    throw new InvariantError(
+      `quantizeToGrid: precisionDegrees must be > 0 (got ${precisionDegrees})`,
+    );
   }
   return {
     latIndex: Math.round(point.lat / precisionDegrees),

@@ -26,6 +26,7 @@
  * abort, not silently create an order without a code.
  */
 import { randomBytes } from 'node:crypto';
+import { InvariantError } from '@dankdash/types';
 
 /** Crockford base32 alphabet (uppercase). 32 symbols, no I/L/O/U. */
 export const CROCKFORD_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
@@ -71,12 +72,12 @@ export function isValidShortCode(code: string): boolean {
  */
 export const DEFAULT_MAX_ATTEMPTS = 8;
 
-export class ShortCodeCollisionError extends Error {
-  override readonly name = 'ShortCodeCollisionError';
+export class ShortCodeCollisionError extends InvariantError {
   constructor(attempts: number) {
     super(
       `Failed to generate a unique short code after ${String(attempts)} attempts; ` +
         `address space exhaustion or buggy collision predicate`,
+      { attempts },
     );
   }
 }
@@ -92,7 +93,7 @@ export async function withCollisionRetry(
   maxAttempts: number = DEFAULT_MAX_ATTEMPTS,
 ): Promise<string> {
   if (!Number.isInteger(maxAttempts) || maxAttempts < 1) {
-    throw new RangeError(`maxAttempts must be a positive integer (got ${String(maxAttempts)})`);
+    throw new InvariantError(`maxAttempts must be a positive integer (got ${String(maxAttempts)})`);
   }
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     const candidate = generate();

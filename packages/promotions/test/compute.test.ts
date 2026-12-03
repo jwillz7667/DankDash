@@ -1,3 +1,4 @@
+import { InvariantError } from '@dankdash/types';
 import { describe, expect, it } from 'vitest';
 import { computeDiscountCents } from '../src/compute.js';
 import type { PromoDefinition } from '../src/types.js';
@@ -23,20 +24,22 @@ function promo(overrides: Partial<PromoDefinition>): PromoDefinition {
 
 describe('computeDiscountCents — input guards', () => {
   it('rejects a negative subtotal', () => {
-    expect(() => computeDiscountCents(promo({}), -1, 0)).toThrow(RangeError);
+    expect(() => computeDiscountCents(promo({}), -1, 0)).toThrow(InvariantError);
   });
 
   it('rejects a non-integer subtotal', () => {
-    expect(() => computeDiscountCents(promo({}), 100.5, 0)).toThrow(RangeError);
+    expect(() => computeDiscountCents(promo({}), 100.5, 0)).toThrow(InvariantError);
   });
 
   it('rejects a non-finite subtotal', () => {
-    expect(() => computeDiscountCents(promo({}), Number.POSITIVE_INFINITY, 0)).toThrow(RangeError);
+    expect(() => computeDiscountCents(promo({}), Number.POSITIVE_INFINITY, 0)).toThrow(
+      InvariantError,
+    );
   });
 
   it('rejects a negative delivery fee', () => {
     expect(() => computeDiscountCents(promo({ type: 'free_delivery', value: 0 }), 100, -1)).toThrow(
-      RangeError,
+      InvariantError,
     );
   });
 });
@@ -69,15 +72,15 @@ describe('computeDiscountCents — percent', () => {
   });
 
   it('rejects a percent value below the minimum', () => {
-    expect(() => computeDiscountCents(promo({ value: 0 }), 5000, 0)).toThrow(RangeError);
+    expect(() => computeDiscountCents(promo({ value: 0 }), 5000, 0)).toThrow(InvariantError);
   });
 
   it('rejects a percent value above the maximum', () => {
-    expect(() => computeDiscountCents(promo({ value: 101 }), 5000, 0)).toThrow(RangeError);
+    expect(() => computeDiscountCents(promo({ value: 101 }), 5000, 0)).toThrow(InvariantError);
   });
 
   it('rejects a non-integer percent value', () => {
-    expect(() => computeDiscountCents(promo({ value: 12.5 }), 5000, 0)).toThrow(RangeError);
+    expect(() => computeDiscountCents(promo({ value: 12.5 }), 5000, 0)).toThrow(InvariantError);
   });
 });
 
@@ -92,7 +95,7 @@ describe('computeDiscountCents — fixed_amount', () => {
 
   it('rejects a negative fixed amount', () => {
     expect(() => computeDiscountCents(promo({ type: 'fixed_amount', value: -1 }), 5000, 0)).toThrow(
-      RangeError,
+      InvariantError,
     );
   });
 });

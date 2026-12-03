@@ -10,6 +10,7 @@
  *     dispensary takes the remainder, and a series of partial refunds that
  *     adds up to the full charge reverses each leg exactly.
  */
+import { InvariantError } from '@dankdash/types';
 import { describe, expect, it } from 'vitest';
 import {
   allocateRefundReversal,
@@ -89,10 +90,10 @@ describe('computeSettlementDistribution', () => {
 
   it('rejects non-integer or negative inputs', () => {
     expect(() => computeSettlementDistribution({ ...base, driverTipCents: -1 })).toThrow(
-      RangeError,
+      InvariantError,
     );
     expect(() => computeSettlementDistribution({ ...base, salesTaxCents: 1.5 })).toThrow(
-      RangeError,
+      InvariantError,
     );
   });
 });
@@ -104,7 +105,7 @@ describe('maxDispensaryFundedDiscountCents', () => {
   });
 
   it('rejects a negative subtotal', () => {
-    expect(() => maxDispensaryFundedDiscountCents(-1)).toThrow(RangeError);
+    expect(() => maxDispensaryFundedDiscountCents(-1)).toThrow(InvariantError);
   });
 });
 
@@ -179,9 +180,9 @@ describe('allocateRefundReversal', () => {
   });
 
   it('rejects a zero refund, an over-refund, or a zero-total distribution', () => {
-    expect(() => allocateRefundReversal(dist, 0, 0)).toThrow(RangeError);
-    expect(() => allocateRefundReversal(dist, 10, dist.totalCents)).toThrow(RangeError);
-    expect(() => allocateRefundReversal(dist, -1, 5)).toThrow(RangeError);
+    expect(() => allocateRefundReversal(dist, 0, 0)).toThrow(InvariantError);
+    expect(() => allocateRefundReversal(dist, 10, dist.totalCents)).toThrow(InvariantError);
+    expect(() => allocateRefundReversal(dist, -1, 5)).toThrow(InvariantError);
     const empty = computeSettlementDistribution({
       subtotalCents: 0,
       cannabisTaxCents: 0,
@@ -191,6 +192,6 @@ describe('allocateRefundReversal', () => {
       discountCents: 0,
       discountFundedBy: null,
     });
-    expect(() => allocateRefundReversal(empty, 0, 1)).toThrow(RangeError);
+    expect(() => allocateRefundReversal(empty, 0, 1)).toThrow(InvariantError);
   });
 });

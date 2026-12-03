@@ -1,3 +1,4 @@
+import { InvariantError } from '@dankdash/types';
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_GRID_PRECISION_DEGREES,
@@ -36,14 +37,14 @@ describe('quantizeToGrid', () => {
   });
 
   it('throws on a non-finite lat/lng', () => {
-    expect(() => quantizeToGrid({ lat: Number.NaN, lng: 0 })).toThrow(RangeError);
-    expect(() => quantizeToGrid({ lat: 0, lng: Number.POSITIVE_INFINITY })).toThrow(RangeError);
+    expect(() => quantizeToGrid({ lat: Number.NaN, lng: 0 })).toThrow(InvariantError);
+    expect(() => quantizeToGrid({ lat: 0, lng: Number.POSITIVE_INFINITY })).toThrow(InvariantError);
   });
 
   it('throws on zero or negative precision', () => {
-    expect(() => quantizeToGrid({ lat: 0, lng: 0 }, 0)).toThrow(RangeError);
-    expect(() => quantizeToGrid({ lat: 0, lng: 0 }, -0.001)).toThrow(RangeError);
-    expect(() => quantizeToGrid({ lat: 0, lng: 0 }, Number.NaN)).toThrow(RangeError);
+    expect(() => quantizeToGrid({ lat: 0, lng: 0 }, 0)).toThrow(InvariantError);
+    expect(() => quantizeToGrid({ lat: 0, lng: 0 }, -0.001)).toThrow(InvariantError);
+    expect(() => quantizeToGrid({ lat: 0, lng: 0 }, Number.NaN)).toThrow(InvariantError);
   });
 
   it('exports the spec-mandated default precision (≈100m cells in MN)', () => {

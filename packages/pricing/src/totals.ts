@@ -22,11 +22,12 @@
  * this directly so the rule is enforced by the library, not by us.
  *
  * Validation: integer cents in, integer cents out. Any non-integer or
- * negative input throws `RangeError` — a callsite that hands us
+ * negative input throws `InvariantError` — a callsite that hands us
  * `4500.5` cents is broken and there is no safe coercion. Callers
  * (cart service, checkout service) already work in integer cents so
  * this only fires on programmer error or a corrupt persistence layer.
  */
+import { InvariantError } from '@dankdash/types';
 import { Decimal } from 'decimal.js';
 import {
   CANNABIS_TAX_RATE,
@@ -48,13 +49,15 @@ const PLATFORM_RATE = new Decimal(PLATFORM_FEE_RATE);
 
 function requireNonNegativeInt(value: number, label: string): void {
   if (!Number.isFinite(value) || !Number.isInteger(value) || value < 0) {
-    throw new RangeError(`pricing: ${label} must be a non-negative integer (got ${String(value)})`);
+    throw new InvariantError(
+      `pricing: ${label} must be a non-negative integer (got ${String(value)})`,
+    );
   }
 }
 
 function requirePositiveInt(value: number, label: string): void {
   if (!Number.isFinite(value) || !Number.isInteger(value) || value <= 0) {
-    throw new RangeError(`pricing: ${label} must be a positive integer (got ${String(value)})`);
+    throw new InvariantError(`pricing: ${label} must be a positive integer (got ${String(value)})`);
   }
 }
 
@@ -68,7 +71,7 @@ export function computeOrderTotals(
   options: PricingOptions,
 ): PricingResult {
   if (lines.length === 0) {
-    throw new RangeError('pricing: lines must contain at least one entry');
+    throw new InvariantError('pricing: lines must contain at least one entry');
   }
   requireNonNegativeInt(options.deliveryFeeCents, 'deliveryFeeCents');
   requireNonNegativeInt(options.driverTipCents, 'driverTipCents');
@@ -76,7 +79,7 @@ export function computeOrderTotals(
 
   const localRate = options.localSalesTaxRate ?? 0;
   if (!Number.isFinite(localRate) || localRate < 0) {
-    throw new RangeError(
+    throw new InvariantError(
       `pricing: localSalesTaxRate must be a non-negative finite number (got ${String(localRate)})`,
     );
   }
@@ -118,7 +121,7 @@ export function computeOrderTotals(
   }
 
   if (options.discountCents > subtotalCents) {
-    throw new RangeError(
+    throw new InvariantError(
       `pricing: discountCents (${String(options.discountCents)}) exceeds subtotal (${String(subtotalCents)})`,
     );
   }
