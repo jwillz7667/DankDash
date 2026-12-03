@@ -14,6 +14,56 @@ A one-paragraph entry per completed phase. Newest first. Source of truth for
 
 ---
 
+## Red-team audit remediation (2026-12-02 audit)
+
+_Status: partial (owner decisions pending in `BLOCKED.md`). Completed
+2026-12-03. Branch: `claude/exciting-cerf-gsclij`. Area merges up to
+`cc15694`, then the cross-cutting pass `4c35a09..HEAD`._
+
+Fixes for `docs/audits/2026-12-02-red-team-audit.md`, done per area on
+`fix/*` branches (auth-platform, order-events, driver-lifecycle, payments,
+checkout, compliance-catalog, metrc-workers, catalog-governance,
+data-protection, portal-web, rls, ios) and merged here, followed by a
+cross-cutting pass:
+
+- **Coverage (H-22, M-30)**: CI runs every non-API package with
+  `--coverage --force`, so each package's thresholds now gate. 100% for
+  compliance, the API payments glob, aeropay, pricing, promotions and the
+  workers payout jobs; an 80% floor everywhere else (api, workers, realtime,
+  db, portal, checkout-web and the remaining packages). Tests were added
+  until every threshold passed; none were lowered.
+- **CI hardening (L-21)**: read-only top-level `permissions` in every
+  workflow, no `TURBO_TOKEN` on PR runs, the iOS workflow fails without
+  Xcode 26 and builds Release as well as Debug, docker-compose binds to
+  127.0.0.1 with a pinned Mailhog. The gitleaks allowlist names six fixture
+  files instead of exempting every test file, PROGRESS.md and BLOCKED.md.
+- **Typed errors (L-24)**: the lint rule bans constructing or extending any
+  built-in error in source; every raw `TypeError` / `RangeError` /
+  `extends Error` was moved onto a `DomainError` subclass (new
+  `InvariantError` for programmer-error guards). The remaining silent
+  `.catch(() => undefined)` calls on Redis shutdown now fall back to
+  `disconnect()`, and the unreferenced `probe-pg.mjs` script is gone.
+- **Migration runner (Data L5)**: a pending migration numbered below the
+  highest applied one is refused unless `allowOutOfOrder` /
+  `DANKDASH_MIGRATIONS_ALLOW_OUT_OF_ORDER=1` is set; rollback follows
+  `applied_at`; applied rows missing from the journal are logged and shown
+  as `orphaned` by `migrate:status`.
+- **Smaller items**: caller-supplied `X-Request-Id` is limited to 128 token
+  characters; `test-utils` scenarios rebuilt on the real schema with typed
+  inserts and a test that runs them; docs drift fixed in CLAUDE.md
+  (node-cron, Swift language modes, integer-cent money, RLS and roles,
+  `TEST_EXTERNAL_*`, the two order-transition entry points), the realtime
+  Railway config (no sticky sessions, one replica) and `infra/README.md`
+  (manual migration step).
+
+Deferred (each needs an owner decision, see `BLOCKED.md`): login write
+timing (L-6), the CLAUDE.md order-lifecycle wording sign-off (M-14),
+production repair of demoted driver applicants (L-3), the private R2 bucket
+rollout (C-4/H-12/H-21), checkout decline, crash and cancel semantics plus a
+mandatory Idempotency-Key (M-4), the 72 h Metrc backfill window (H-8), APNs
+and deployment env values, upload size enforcement (L-16), free text on
+account deletion (M-19) and per-user order RLS (M-2).
+
 ## Scheduled orders — "schedule for later" (future-dated delivery)
 
 _Status: shipped. Branch: `feat/scheduled-orders` (off `main`). See ADR 0011._
