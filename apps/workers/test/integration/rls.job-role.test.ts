@@ -29,6 +29,7 @@ import {
   DispensariesRepository,
   ENCRYPTION_CONTEXT,
   MetrcTransactionsRepository,
+  OrderItemsRepository,
   OrdersRepository,
   PartitionsRepository,
   readDatabaseRoleFacts,
@@ -78,10 +79,11 @@ function superuserPool(): Pool {
   });
 }
 
-function receiptFor(tag: string, at: Date): MetrcReceipt {
+function receiptFor(tag: string, at: Date, externalReceiptNumber: string | null): MetrcReceipt {
   return {
     id: RECEIPT_ID,
     receiptNumber: String(RECEIPT_ID).padStart(13, '0'),
+    externalReceiptNumber,
     salesDateTime: at,
     salesCustomerType: 'Consumer',
     totalPackages: 1,
@@ -170,18 +172,20 @@ describe('worker jobs as the production owner role (RLS enforced)', () => {
       metrcRowId = metrcRow.id;
     });
 
-    function depsOn(pool: Pool): MetrcReconciliationJobDeps {
+    function depsOn(pool: Pool, externalReceiptNumber: string | null): MetrcReconciliationJobDeps {
       const fakeMetrc = {
         listActiveReceipts: (input: { readonly licenseNumber: string }) =>
           Promise.resolve(
             input.licenseNumber === licenseNumber
-              ? [receiptFor(PACKAGE_TAG, new Date(Date.now() - 3_600_000))]
+              ? [receiptFor(PACKAGE_TAG, new Date(Date.now() - 3_600_000), externalReceiptNumber)]
               : [],
           ),
+        listInactiveReceipts: () => Promise.resolve([]),
       };
       return {
         metricTransactions: new MetrcTransactionsRepository(pool.db),
         orders: new OrdersRepository(pool.db),
+        orderItems: new OrderItemsRepository(pool.db),
         dispensaries: new DispensariesRepository(pool.db),
         metrc: fakeMetrc as unknown as MetrcClient,
         encryption,
@@ -190,7 +194,10 @@ describe('worker jobs as the production owner role (RLS enforced)', () => {
     }
 
     it('reconciles a reported row through the FORCEd orders policy in system context', async () => {
-      const summary = await runMetrcReconciliationJob({ now: new Date(), deps: depsOn(job) });
+      const summary = await runMetrcReconciliationJob({
+        now: new Date(),
+        deps: depsOn(job, orderId),
+      });
 
       expect(summary).toMatchObject({ reconciled: 1, unexpectedUpstream: 0, errors: 0 });
       const [row] = await admin.sql<{ status: string; metrc_receipt_id: string | null }[]>`
@@ -202,11 +209,14 @@ describe('worker jobs as the production owner role (RLS enforced)', () => {
     it('matches nothing without a context: the owner is bound by FORCEd RLS', async () => {
       const summary = await runMetrcReconciliationJob({
         now: new Date(),
-        deps: depsOn(noContext),
+        deps: depsOn(noContext, null),
       });
 
       // The order is invisible, so the local row cannot be attributed to its
-      // dispensary and the upstream receipt looks unexpected.
+      // dispensary and the upstream receipt looks unexpected. The receipt
+      // carries no ExternalReceiptNumber: one naming the order would be
+      // claimed through metrc_transactions (not an RLS table) by the
+      // leftover-receipt path, which is not what this case pins.
       expect(summary).toMatchObject({ reconciled: 0, unexpectedUpstream: 1 });
       const [row] = await admin.sql<{ status: string }[]>`
         SELECT status FROM metrc_transactions WHERE id = ${metrcRowId}
