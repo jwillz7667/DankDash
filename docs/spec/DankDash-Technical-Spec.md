@@ -236,6 +236,10 @@ products                        -- catalog-level (shared across dispensaries)
   thc_mg_per_serving (numeric(10,3))
   image_keys (text[])            -- R2 object keys
   search_vector (tsvector)       -- gin index for fast search
+  created_by_dispensary_id (fk dispensaries, nullable)  -- NULL = shared catalog; set = vendor-owned
+  source_product_id (fk products, nullable)  -- copy-on-write fork lineage; admin governance
+                                 -- (takedown, potency, COAs) cascades to forks
+  CHECK(source_product_id IS NULL OR created_by_dispensary_id IS NOT NULL)
   created_at, updated_at
 
 dispensary_listings              -- dispensary-specific availability & pricing
@@ -249,7 +253,7 @@ dispensary_listings              -- dispensary-specific availability & pricing
   metrc_package_tag (text)       -- current package being sold from
   last_synced_at (timestamptz)
   is_active (boolean)
-  UNIQUE(dispensary_id, sku)
+  UNIQUE(dispensary_id, sku) WHERE is_active   -- deleted (inactive) listings release their SKU
 
 product_lab_results
   id (uuid pk)
