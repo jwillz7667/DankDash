@@ -237,7 +237,14 @@ const apiServer = createServer(async (req, res) => {
     return;
   }
 
+  // L-8: like the real API, logout sits behind the JWT guard. A call
+  // without the session's bearer token is rejected, so a portal that
+  // forgets it fails here instead of silently leaving the session live.
   if (req.method === 'POST' && path === '/v1/auth/logout') {
+    if (req.headers['authorization'] !== `Bearer ${defaultTokens().accessToken}`) {
+      sendJson(res, 401, { code: 'UNAUTHORIZED', message: 'missing bearer token' });
+      return;
+    }
     res.writeHead(204);
     res.end();
     return;

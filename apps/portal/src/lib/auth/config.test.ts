@@ -828,22 +828,84 @@ describe('session callback (H-18)', () => {
 });
 
 describe('events.signOut (L-8)', () => {
-  it('revokes the API refresh token', async () => {
-    const captured: CapturedFetchCall[] = [];
-    const fetchImpl = mockFetchByPath(
-      { '/v1/auth/logout': () => new Response(null, { status: 204 }) },
-      captured,
-    );
+  function signOutWith(fetchImpl: typeof fetch): (m: { token: unknown }) => Promise<void> {
     const config = buildAuthConfig({
       apiBaseUrl: 'https://api.test',
       authSecret: 'a'.repeat(32),
       fetchImpl,
     });
-    const signOut = config.events?.signOut as unknown as (m: { token: unknown }) => Promise<void>;
-    await signOut({ token: buildJwtToken() });
+    return config.events?.signOut as unknown as (m: { token: unknown }) => Promise<void>;
+  }
+
+  it('revokes the API refresh token with the access token as bearer', async () => {
+    const captured: CapturedFetchCall[] = [];
+    const fetchImpl = mockFetchByPath(
+      { '/v1/auth/logout': () => new Response(null, { status: 204 }) },
+      captured,
+    );
+    await signOutWith(fetchImpl)({
+      token: buildJwtToken({
+        accessToken: 'access-live',
+        accessTokenExpiresAt: '2099-01-01T00:15:00Z',
+      }),
+    });
     expect(captured).toHaveLength(1);
     expect(captured[0]?.url).toBe('https://api.test/v1/auth/logout');
+    expect(captured[0]?.method).toBe('POST');
+    expect(captured[0]?.headers['Authorization']).toBe('Bearer access-live');
     expect(captured[0]?.body).toEqual({ refreshToken: 'refresh-1' });
+  });
+
+  it('refreshes an expired access token first, then logs out with the new pair', async () => {
+    const captured: CapturedFetchCall[] = [];
+    const fetchImpl = mockFetchByPath(
+      {
+        '/v1/auth/refresh': () =>
+          new Response(
+            JSON.stringify({
+              tokens: {
+                accessToken: 'access-signout',
+                refreshToken: 'refresh-signout',
+                accessTokenExpiresAt: '2099-01-01T00:15:00Z',
+                refreshTokenExpiresAt: '2099-01-15T00:00:00Z',
+                tokenType: 'Bearer',
+              },
+            }),
+            { status: 200 },
+          ),
+        '/v1/auth/logout': () => new Response(null, { status: 204 }),
+      },
+      captured,
+    );
+    await signOutWith(fetchImpl)({ token: buildJwtToken({ refreshToken: 'refresh-expired-at' }) });
+    expect(captured.map((c) => c.url)).toEqual([
+      'https://api.test/v1/auth/refresh',
+      'https://api.test/v1/auth/logout',
+    ]);
+    expect(captured[0]?.body).toEqual({ refreshToken: 'refresh-expired-at' });
+    expect(captured[1]?.headers['Authorization']).toBe('Bearer access-signout');
+    expect(captured[1]?.body).toEqual({ refreshToken: 'refresh-signout' });
+  });
+
+  it('skips the logout call when the API already rejects the refresh token', async () => {
+    const captured: CapturedFetchCall[] = [];
+    const fetchImpl = mockFetchByPath(
+      {
+        '/v1/auth/refresh': () =>
+          new Response(JSON.stringify({ code: 'INVALID_REFRESH_TOKEN', message: 'revoked' }), {
+            status: 401,
+          }),
+      },
+      captured,
+    );
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await expect(
+      signOutWith(fetchImpl)({ token: buildJwtToken({ refreshToken: 'refresh-dead' }) }),
+    ).resolves.toBeUndefined();
+    expect(captured.map((c) => c.url)).toEqual(['https://api.test/v1/auth/refresh']);
+    infoSpy.mockRestore();
+    warnSpy.mockRestore();
   });
 
   it('logs (does not throw) when revocation fails', async () => {

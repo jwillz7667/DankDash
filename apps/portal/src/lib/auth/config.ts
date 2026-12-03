@@ -55,7 +55,8 @@
  *   encrypted cookie via `lib/auth/session-token.ts`.
  *
  * - **Sign-out revokes the API session (L-8).** `events.signOut` posts the
- *   refresh token to `/v1/auth/logout`; failures are logged.
+ *   refresh token to `/v1/auth/logout` with the access token as bearer
+ *   (refreshing first if it has expired); failures are logged.
  */
 import { CredentialsSignin } from '@auth/core/errors';
 import { type JWT } from '@auth/core/jwt';
@@ -357,7 +358,7 @@ export function buildAuthConfig(options: BuildAuthConfigOptions): NextAuthConfig
       async signOut(message) {
         const token = 'token' in message ? message.token : null;
         if (token === null || typeof token.refreshToken !== 'string') return;
-        await revokeApiSession(token.refreshToken, apiBaseUrl, fetchImpl);
+        await revokeApiSession(token, apiBaseUrl, fetchImpl);
       },
     },
   };
@@ -366,15 +367,42 @@ export function buildAuthConfig(options: BuildAuthConfigOptions): NextAuthConfig
 /**
  * L-8: signing out of the portal must end the API session too, or the
  * refresh token in the discarded cookie stays usable for 14 days.
- * Failures are logged (the cookie is cleared regardless).
+ *
+ * `/v1/auth/logout` sits behind the API's JWT guard, so the call carries
+ * the session's access token. When that token is expired (or about to
+ * be), the refresh token is rotated first and the logout goes out with
+ * the new pair; logging out with the new refresh token revokes the same
+ * session. A refresh the API rejects means the session is already dead,
+ * so there is nothing left to revoke. Failures are logged (the cookie is
+ * cleared regardless).
  */
 async function revokeApiSession(
-  refreshToken: string,
+  token: JWT,
   apiBaseUrl: string,
   fetchImpl?: typeof fetch,
 ): Promise<void> {
+  let accessToken = token.accessToken;
+  let refreshToken = token.refreshToken;
+  if (typeof accessToken !== 'string' || isAccessTokenExpiringSoon(token.accessTokenExpiresAt)) {
+    const outcome = await refreshAccessTokenOnce(refreshToken, apiBaseUrl, fetchImpl);
+    if (outcome.status === 'rejected') {
+      log.info('sign-out skipped API revocation: the refresh token is already invalid', {
+        userId: token.userId,
+      });
+      return;
+    }
+    if (outcome.status === 'transient') {
+      log.error('sign-out could not revoke the API session: refresh before logout failed', {
+        userId: token.userId,
+      });
+      return;
+    }
+    accessToken = outcome.tokens.accessToken;
+    refreshToken = outcome.tokens.refreshToken;
+  }
   const client = new ApiClient({
     baseUrl: apiBaseUrl,
+    accessToken,
     ...(fetchImpl !== undefined ? { fetchImpl } : {}),
   });
   try {
