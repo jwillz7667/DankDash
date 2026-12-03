@@ -16,10 +16,12 @@
  * provider+session_id) and short-circuits the transition when the order
  * already reflects the decision.
  */
+import { nextOrderState, OrderError } from '@dankdash/orders';
 import { ConflictError, NotFoundError } from '@dankdash/types';
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
   DriverIdScanService,
+  ID_SCAN_ATTEMPTS_EXHAUSTED_REASON,
   MAX_FAILED_ID_SCAN_ATTEMPTS,
   type DriverIdScanScopedRepos,
 } from './driver-id-scan.service.js';
@@ -39,7 +41,6 @@ import type {
   Database,
   DispensariesRepository,
   Dispensary,
-  NewAgeVerification,
   NewOrder,
   Order,
   OrdersRepository,
@@ -190,6 +191,20 @@ class FakeOrdersRepo implements Pick<
     return Promise.resolve(this.rowsByRef.get(ref) ?? null);
   }
 
+  /** Move the stored order (both lookup keys) to a new status. */
+  setStatus(id: string, status: Order['status'], patch: Partial<Order> = {}): void {
+    const existing = this.rows.get(id);
+    if (existing === undefined) throw new TypeError(`order ${id} not seeded`);
+    const next: Order = {
+      ...existing,
+      ...patch,
+      status,
+      statusChangedAt: new Date('2026-05-15T21:00:00.000Z'),
+    };
+    this.rows.set(id, next);
+    if (existing.driverId !== null) this.rows.set(`${id}:${existing.driverId}`, next);
+  }
+
   update(id: string, patch: Partial<Omit<NewOrder, 'id' | 'createdAt'>>): Promise<Order | null> {
     this.updateCalls.push({ id, patch });
     const existing = this.rows.get(id);
@@ -211,23 +226,49 @@ class FakeUsersRepo implements Pick<UsersRepository, 'findById'> {
   }
 }
 
+type RecordDecisionInput = Parameters<AgeVerificationsRepository['recordDecision']>[0];
+
+/**
+ * In-memory age_verifications with the repository's upsert semantics: one
+ * row per provider session, rewritten only while it is non-final.
+ */
 class FakeAgeVerificationsRepo implements Pick<
   AgeVerificationsRepository,
-  'recordIdempotent' | 'countFailedForOrder'
+  'recordDecision' | 'countFailedForOrder'
 > {
-  public records: (Omit<NewAgeVerification, 'id'> & { readonly id?: string })[] = [];
-  public failedCount = 0;
+  /** Every recordDecision call, in order (including no-op repeats). */
+  public records: RecordDecisionInput[] = [];
+  /** Current row per provider session id. */
+  public rows = new Map<string, AgeVerification>();
+  /** When set, countFailedForOrder returns this instead of counting rows. */
+  public failedCount: number | null = null;
 
-  countFailedForOrder(): Promise<number> {
-    return Promise.resolve(this.failedCount);
+  countFailedForOrder(orderId: string): Promise<number> {
+    if (this.failedCount !== null) return Promise.resolve(this.failedCount);
+    let count = 0;
+    for (const row of this.rows.values()) {
+      if (row.orderId === orderId && !row.passed) count += 1;
+    }
+    return Promise.resolve(count);
   }
 
-  recordIdempotent(
-    input: Omit<NewAgeVerification, 'id'> & { readonly id?: string },
-  ): Promise<AgeVerification> {
+  /** Seed a row as if an earlier session had already been decided. */
+  seedRow(input: RecordDecisionInput): void {
+    this.rows.set(input.providerSessionId, this.toRow(input));
+  }
+
+  recordDecision(input: RecordDecisionInput): Promise<AgeVerification> {
     this.records.push(input);
-    const row: AgeVerification = {
-      id: input.id ?? `av_${this.records.length.toString()}`,
+    const existing = this.rows.get(input.providerSessionId);
+    if (existing?.decisionFinal === true) return Promise.resolve(existing);
+    const row = this.toRow(input, existing?.id);
+    this.rows.set(input.providerSessionId, row);
+    return Promise.resolve(row);
+  }
+
+  private toRow(input: RecordDecisionInput, id?: string): AgeVerification {
+    return {
+      id: id ?? input.id ?? `av_${(this.rows.size + 1).toString()}`,
       userId: input.userId,
       context: input.context,
       orderId: input.orderId ?? null,
@@ -239,9 +280,9 @@ class FakeAgeVerificationsRepo implements Pick<
       scanImageKey: input.scanImageKey ?? null,
       selfieImageKey: input.selfieImageKey ?? null,
       documentDobValue: input.documentDobValue ?? null,
+      decisionFinal: input.decisionFinal,
       createdAt: new Date('2026-05-15T21:00:00.000Z'),
     };
-    return Promise.resolve(row);
   }
 }
 
@@ -295,50 +336,46 @@ class FakeVeriffClient {
   };
 }
 
+/**
+ * Applies transitions with the real `@dankdash/orders` machine, so an
+ * illegal edge rejects with the same OrderError the production service
+ * raises under its row lock. `interleave` runs once just before the next
+ * transition takes effect: a test uses it to settle the order the way a
+ * concurrent delivery would between the service's unlocked read and the
+ * lock.
+ */
 class FakeOrderTransitionService {
   public calls: TransitionRequest[] = [];
   public throwError: Error | null = null;
+  public interleave: (() => void) | null = null;
 
   constructor(private readonly orders: FakeOrdersRepo) {}
 
   transition = (req: TransitionRequest): Promise<TransitionResult> => {
     this.calls.push(req);
     if (this.throwError !== null) return Promise.reject(this.throwError);
+    const interleave = this.interleave;
+    this.interleave = null;
+    interleave?.();
 
     const driverKey = `${req.orderId}:${DRIVER_USER_ID}`;
     const existing = this.orders.rows.get(driverKey) ?? this.orders.rows.get(req.orderId);
     if (existing === undefined) {
       return Promise.reject(new Error(`fake transition: order ${req.orderId} not seeded`));
     }
-    const toStatus = nextStatusForEvent(req.event);
-    const next: Order = {
-      ...existing,
-      status: toStatus,
-      statusChangedAt: new Date('2026-05-15T21:00:00.000Z'),
-      ...(req.patch as Partial<Order> | undefined),
-    } as Order;
-    this.orders.rows.set(req.orderId, next);
-    if (existing.driverId !== null) this.orders.rows.set(driverKey, next);
+    let toStatus: Order['status'];
+    try {
+      toStatus = nextOrderState(existing.status, req.event);
+    } catch (err) {
+      return Promise.reject(err instanceof Error ? err : new Error(String(err)));
+    }
+    this.orders.setStatus(req.orderId, toStatus, req.patch as Partial<Order> | undefined);
     return Promise.resolve({
       orderId: req.orderId,
       fromStatus: existing.status,
       toStatus,
     });
   };
-}
-
-function nextStatusForEvent(event: TransitionRequest['event']): Order['status'] {
-  switch (event) {
-    case 'DRIVER_ID_SCAN_STARTED':
-    case 'DRIVER_ID_SCAN_RETRY':
-      return 'id_scan_pending';
-    case 'ID_SCAN_PASSED':
-      return 'id_scan_passed';
-    case 'ID_SCAN_FAILED':
-      return 'id_scan_failed';
-    default:
-      throw new Error(`FakeOrderTransitionService: unexpected event ${event}`);
-  }
 }
 
 interface Rig {
@@ -927,6 +964,234 @@ describe('DriverIdScanService.applyWebhookDecision', () => {
       relayActorUserId: null,
       relayActorRole: 'system',
       reason: 'face_mismatch',
+    });
+  });
+});
+
+describe('DriverIdScanService non-final decisions and the attempt cap (M-24, C-4)', () => {
+  let rig: Rig;
+  beforeEach(() => {
+    rig = makeRig();
+    rig.orders.seedForDriver(
+      makeOrder({ status: 'id_scan_pending', deliveryIdScanRef: VERIFICATION_ID }),
+    );
+  });
+
+  const DECISION_AT = '2026-05-15T21:00:00.000Z';
+
+  function resubmission(verificationId = VERIFICATION_ID): VeriffDecision {
+    return {
+      type: 'resubmission',
+      verificationId,
+      orderId: ORDER_ID,
+      decisionAt: DECISION_AT,
+      reason: 'blurry_document',
+      code: 9103,
+    };
+  }
+
+  function declined(verificationId: string): VeriffDecision {
+    return {
+      type: 'declined',
+      verificationId,
+      orderId: ORDER_ID,
+      decisionAt: DECISION_AT,
+      reason: 'face_mismatch',
+      code: 9102,
+    };
+  }
+
+  /** A failed session that ran earlier against this order. */
+  function seedFailedSession(sessionId: string): void {
+    rig.ageVerifications.seedRow({
+      userId: CUSTOMER_ID,
+      context: 'delivery_handoff',
+      orderId: ORDER_ID,
+      provider: 'veriff',
+      providerSessionId: sessionId,
+      passed: false,
+      passedAt: null,
+      failureReason: 'face_mismatch',
+      documentDobValue: null,
+      decisionFinal: true,
+    });
+  }
+
+  function currentOrder(): Order {
+    const row = rig.orders.rows.get(ORDER_ID);
+    if (row === undefined) throw new TypeError('order missing');
+    return row;
+  }
+
+  it('writes resubmission / expired rows as non-final and final decisions as final', async () => {
+    await rig.service.applyWebhookDecision(resubmission());
+    expect(rig.ageVerifications.records[0]).toMatchObject({ passed: false, decisionFinal: false });
+
+    rig.veriff.nextDecision = declined(VERIFICATION_ID);
+    await rig.service.submitResult(DRIVER_USER_ID, ORDER_ID, { verificationId: VERIFICATION_ID });
+    expect(rig.ageVerifications.records[1]).toMatchObject({ passed: false, decisionFinal: true });
+  });
+
+  it('resubmission then approval on one session stores the pass and the DOB (C-4)', async () => {
+    await rig.service.applyWebhookDecision(resubmission());
+    expect(currentOrder().status).toBe('id_scan_pending');
+
+    await rig.service.applyWebhookDecision({
+      type: 'approved',
+      verificationId: VERIFICATION_ID,
+      orderId: ORDER_ID,
+      decisionAt: DECISION_AT,
+      code: 9001,
+      person: SAM_DOCUMENT,
+    });
+
+    expect(rig.ageVerifications.rows.size).toBe(1);
+    expect(rig.ageVerifications.rows.get(VERIFICATION_ID)).toMatchObject({
+      passed: true,
+      passedAt: new Date(DECISION_AT),
+      failureReason: null,
+      documentDobValue: '1996-01-01',
+      decisionFinal: true,
+    });
+    expect(await rig.ageVerifications.countFailedForOrder(ORDER_ID)).toBe(0);
+    expect(currentOrder().status).toBe('id_scan_passed');
+  });
+
+  it('decline, retry, decline, retry, resubmission: the cap closes the scan and the order can be returned (M-24)', async () => {
+    // Two declined sessions already moved the order through id_scan_failed
+    // and back; the third session is pending.
+    seedFailedSession('session-1');
+    seedFailedSession('session-2');
+
+    await rig.service.applyWebhookDecision(resubmission());
+
+    expect(rig.transitions.calls).toHaveLength(1);
+    const closing = rig.transitions.calls[0]!;
+    expect(closing.event).toBe('ID_SCAN_FAILED');
+    expect(closing.actor).toEqual({ role: 'system' });
+    expect(closing.payload).toMatchObject({
+      reason: ID_SCAN_ATTEMPTS_EXHAUSTED_REASON,
+      failedAttempts: MAX_FAILED_ID_SCAN_ATTEMPTS,
+      maxAttempts: MAX_FAILED_ID_SCAN_ATTEMPTS,
+      verificationId: VERIFICATION_ID,
+    });
+    expect(closing.patch).toEqual({ deliveryIdScanPassed: false });
+    expect(currentOrder().status).toBe('id_scan_failed');
+    // The return route the 409 points the driver at is now legal.
+    expect(nextOrderState(currentOrder().status, 'DRIVER_RETURNED')).toBe('returned_to_store');
+
+    // And a new session is refused without another Veriff call.
+    const promise = rig.service.startSession(DRIVER_USER_ID, ORDER_ID);
+    await expect(promise).rejects.toMatchObject({ code: 'ID_SCAN_ATTEMPTS_EXHAUSTED' });
+    expect(rig.veriff.createSessionCalls).toHaveLength(0);
+  });
+
+  it('a non-final decision below the cap leaves the order pending', async () => {
+    seedFailedSession('session-1');
+
+    await rig.service.applyWebhookDecision(resubmission());
+
+    expect(rig.transitions.calls).toHaveLength(0);
+    expect(currentOrder().status).toBe('id_scan_pending');
+  });
+
+  it('startSession on a pending order that already hit the cap fails the scan, then answers 409', async () => {
+    seedFailedSession('session-1');
+    seedFailedSession('session-2');
+    seedFailedSession(VERIFICATION_ID);
+
+    const promise = rig.service.startSession(DRIVER_USER_ID, ORDER_ID);
+    await expect(promise).rejects.toBeInstanceOf(ConflictError);
+    await expect(promise).rejects.toMatchObject({ code: 'ID_SCAN_ATTEMPTS_EXHAUSTED' });
+
+    expect(rig.veriff.createSessionCalls).toHaveLength(0);
+    expect(rig.transitions.calls).toHaveLength(1);
+    expect(rig.transitions.calls[0]).toMatchObject({
+      event: 'ID_SCAN_FAILED',
+      actor: { role: 'system' },
+      payload: {
+        reason: ID_SCAN_ATTEMPTS_EXHAUSTED_REASON,
+        relayActorUserId: DRIVER_USER_ID,
+        relayActorRole: 'driver',
+      },
+    });
+    expect(currentOrder().status).toBe('id_scan_failed');
+    expect(nextOrderState(currentOrder().status, 'DRIVER_RETURNED')).toBe('returned_to_store');
+  });
+
+  it('a final row is never rewritten by a later decision for the same session', async () => {
+    rig.veriff.nextDecision = declined(VERIFICATION_ID);
+    await rig.service.submitResult(DRIVER_USER_ID, ORDER_ID, { verificationId: VERIFICATION_ID });
+
+    await rig.service.applyWebhookDecision({
+      type: 'approved',
+      verificationId: VERIFICATION_ID,
+      orderId: ORDER_ID,
+      decisionAt: DECISION_AT,
+      code: 9001,
+      person: SAM_DOCUMENT,
+    });
+
+    expect(rig.ageVerifications.rows.get(VERIFICATION_ID)).toMatchObject({
+      passed: false,
+      failureReason: 'face_mismatch',
+    });
+    expect(currentOrder().status).toBe('id_scan_failed');
+    expect(rig.transitions.calls).toHaveLength(1);
+  });
+});
+
+describe('DriverIdScanService concurrent decisions (C-4)', () => {
+  let rig: Rig;
+  beforeEach(() => {
+    rig = makeRig();
+    rig.orders.seedForDriver(
+      makeOrder({ status: 'id_scan_pending', deliveryIdScanRef: VERIFICATION_ID }),
+    );
+  });
+
+  const APPROVED: VeriffDecision = {
+    type: 'approved',
+    verificationId: VERIFICATION_ID,
+    orderId: ORDER_ID,
+    decisionAt: '2026-05-15T21:00:00.000Z',
+    code: 9001,
+    person: SAM_DOCUMENT,
+  };
+
+  it('a decision that loses the race to an identical one is an idempotent no-op', async () => {
+    // Both deliveries read id_scan_pending; the other one wins the lock.
+    rig.transitions.interleave = () => {
+      rig.orders.setStatus(ORDER_ID, 'id_scan_passed', { deliveryIdScanPassed: true });
+    };
+
+    await expect(rig.service.applyWebhookDecision(APPROVED)).resolves.toBeUndefined();
+    expect(rig.orders.rows.get(ORDER_ID)?.status).toBe('id_scan_passed');
+  });
+
+  it('the SDK callback losing the race does not surface an error to the driver', async () => {
+    rig.transitions.interleave = () => {
+      rig.orders.setStatus(ORDER_ID, 'id_scan_passed', { deliveryIdScanPassed: true });
+    };
+
+    await expect(
+      rig.service.submitResult(DRIVER_USER_ID, ORDER_ID, { verificationId: VERIFICATION_ID }),
+    ).resolves.toBeUndefined();
+  });
+
+  it('still propagates a refusal while the order is pending', async () => {
+    rig.transitions.throwError = OrderError.invalidTransition('id_scan_pending', 'ID_SCAN_PASSED');
+
+    await expect(rig.service.applyWebhookDecision(APPROVED)).rejects.toMatchObject({
+      code: 'ORDER_INVALID_TRANSITION',
+    });
+  });
+
+  it('propagates errors that are not transition refusals', async () => {
+    rig.transitions.throwError = new ConflictError('SOMETHING_ELSE', 'boom');
+
+    await expect(rig.service.applyWebhookDecision(APPROVED)).rejects.toMatchObject({
+      code: 'SOMETHING_ELSE',
     });
   });
 });

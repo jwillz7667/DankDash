@@ -12,9 +12,13 @@
  *        with 422 COMPLIANCE_HOURS_VIOLATION; the order can then be
  *        returned from id_scan_passed.
  *   M-24 id-scan-session answers 409 ID_SCAN_ATTEMPTS_EXHAUSTED after 3
- *        failed verifications for the order, before calling Veriff.
+ *        failed verifications for the order, before calling Veriff. When
+ *        the cap is reached by a resubmission (order still id_scan_pending)
+ *        the scan is closed with ID_SCAN_FAILED, so the return route works.
  *   C-4  a signed Veriff webhook that approves an under-21 document fails
- *        the scan (id_scan_failed) and stores the document DOB.
+ *        the scan (id_scan_failed) and stores the document DOB; an approval
+ *        after a resubmission on the same session overwrites the
+ *        resubmission row with the pass and the DOB.
  */
 import { createHmac, randomUUID } from 'node:crypto';
 import { newId, stableUuid } from '@dankdash/db';
@@ -261,6 +265,117 @@ describe('driver lifecycle remediation (C-1, H-12, H-4, M-24, C-4)', () => {
     expect(await statusOf(orderId)).toBe('id_scan_failed');
   });
 
+  it('decline, retry, decline, retry, resubmission: the cap closes the scan and the driver returns the order (M-24)', async () => {
+    const verificationId = 'veriff-session-third';
+    const orderId = await seedOrder({ status: 'id_scan_pending', scanRef: verificationId });
+    await assignDriver(orderId, 'en_route_dropoff');
+    await insertDeclinedSessions(orderId, ['v-1', 'v-2']);
+
+    const res = await veriffWebhook({
+      status: 'success',
+      verification: {
+        id: verificationId,
+        status: 'resubmission_requested',
+        code: 9103,
+        vendorData: orderId,
+        reason: 'blurry_document',
+        decisionTime: new Date().toISOString(),
+      },
+    });
+    expect(res.statusCode, res.body).toBe(204);
+    expect(await statusOf(orderId)).toBe('id_scan_failed');
+    const [event] = await getPool().sql.unsafe<{ reason: string }[]>(
+      `SELECT payload->>'reason' AS reason FROM order_events
+        WHERE order_id = $1::uuid AND event_type = 'ID_SCAN_FAILED'`,
+      [orderId],
+    );
+    expect(event?.reason).toBe('attempts_exhausted');
+
+    const session = await post(`/v1/driver/orders/${orderId}/id-scan-session`, undefined);
+    expect(session.statusCode, session.body).toBe(409);
+    expect(session.json<ErrorBody>().error.code).toBe('ID_SCAN_ATTEMPTS_EXHAUSTED');
+
+    const returned = await post(`/v1/driver/orders/${orderId}/return`, {
+      reason: 'recipient could not complete the ID check',
+    });
+    expect(returned.statusCode, returned.body).toBe(201);
+    expect(await statusOf(orderId)).toBe('returned_to_store');
+    expect(await driverRow()).toMatchObject({ current_order_id: null, current_status: 'online' });
+  });
+
+  it('id-scan-session on a pending order already at the cap opens the return route (M-24)', async () => {
+    const orderId = await seedOrder({ status: 'id_scan_pending', scanRef: 'veriff-pending' });
+    await assignDriver(orderId, 'en_route_dropoff');
+    await insertDeclinedSessions(orderId, ['v-1', 'v-2', 'v-3']);
+
+    const session = await post(`/v1/driver/orders/${orderId}/id-scan-session`, undefined);
+    expect(session.statusCode, session.body).toBe(409);
+    expect(session.json<ErrorBody>().error.code).toBe('ID_SCAN_ATTEMPTS_EXHAUSTED');
+    expect(await statusOf(orderId)).toBe('id_scan_failed');
+
+    const returned = await post(`/v1/driver/orders/${orderId}/return`, {
+      reason: 'ID check attempts used up',
+    });
+    expect(returned.statusCode, returned.body).toBe(201);
+    expect(await statusOf(orderId)).toBe('returned_to_store');
+  });
+
+  it('an approval after a resubmission on the same session stores the pass and the DOB (C-4)', async () => {
+    const verificationId = 'veriff-session-resubmitted';
+    const orderId = await seedOrder({ status: 'id_scan_pending', scanRef: verificationId });
+    await assignDriver(orderId, 'en_route_dropoff');
+
+    const resubmitted = await veriffWebhook({
+      status: 'success',
+      verification: {
+        id: verificationId,
+        status: 'resubmission_requested',
+        code: 9103,
+        vendorData: orderId,
+        reason: 'blurry_document',
+        decisionTime: new Date().toISOString(),
+      },
+    });
+    expect(resubmitted.statusCode, resubmitted.body).toBe(204);
+    expect(await statusOf(orderId)).toBe('id_scan_pending');
+
+    const approved = await veriffWebhook({
+      status: 'success',
+      verification: {
+        id: verificationId,
+        status: 'approved',
+        code: 9001,
+        vendorData: orderId,
+        decisionTime: new Date().toISOString(),
+        person: { firstName: 'ALICE', lastName: 'KIM', dateOfBirth: '1992-03-14' },
+      },
+    });
+    expect(approved.statusCode, approved.body).toBe(204);
+    expect(await statusOf(orderId)).toBe('id_scan_passed');
+
+    const rows = await getPool().sql.unsafe<
+      {
+        passed: boolean;
+        failure_reason: string | null;
+        document_dob_value: string | null;
+        decision_final: boolean;
+      }[]
+    >(
+      `SELECT passed, failure_reason, document_dob_value::text AS document_dob_value,
+              decision_final
+         FROM age_verifications WHERE provider_session_id = $1`,
+      [verificationId],
+    );
+    expect(rows).toEqual([
+      {
+        passed: true,
+        failure_reason: null,
+        document_dob_value: '1992-03-14',
+        decision_final: true,
+      },
+    ]);
+  });
+
   it('a Veriff approval of an under-21 document fails the scan and stores the DOB (C-4)', async () => {
     const verificationId = 'veriff-session-minor';
     const orderId = await seedOrder({ status: 'id_scan_pending', scanRef: verificationId });
@@ -448,6 +563,18 @@ async function setOrder(
     `UPDATE orders SET status = $2, delivery_id_scan_passed = $3 WHERE id = $1::uuid`,
     [orderId, status, opts.deliveryIdScanPassed],
   );
+}
+
+/** Declined Veriff sessions recorded against the order before this test. */
+async function insertDeclinedSessions(orderId: string, refs: readonly string[]): Promise<void> {
+  for (const ref of refs) {
+    await getPool().sql.unsafe(
+      `INSERT INTO age_verifications (id, user_id, context, order_id, provider,
+                                      provider_session_id, passed, failure_reason)
+       VALUES ($1::uuid, $2::uuid, 'delivery_handoff', $3::uuid, 'veriff', $4, false, 'declined')`,
+      [newId(), SEED_IDS.user.customer1, orderId, `${orderId}-${ref}`],
+    );
+  }
 }
 
 async function statusOf(orderId: string): Promise<string> {

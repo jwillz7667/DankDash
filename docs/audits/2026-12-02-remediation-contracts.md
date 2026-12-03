@@ -129,6 +129,13 @@ Privileged roles = `manager`, `owner`, `admin`, `superadmin` (budtender, custome
   failed attempts per order; the client then offers only "Return to dispensary".
   - "Failed attempt" = one `age_verifications` row with `passed = false` for the order
     (Veriff declined / resubmission / expired, or the server-side age/name check refused).
+    One row per Veriff session: a resubmission / expired row is rewritten by that session's
+    final decision, so a session that ends approved stops counting.
+  - Resubmission / expired leave the order in `id_scan_pending`, where `DRIVER_RETURNED` is
+    illegal. When the cap is reached on such an order (by the decision itself, or by an
+    `id-scan-session` request against it), the server first fires `ID_SCAN_FAILED` with event
+    payload `reason: 'attempts_exhausted'`, so the order is in `id_scan_failed` and the return
+    route works. The 409 is still returned to the session request.
 - Delivery-time sale hours (H-4): `POST /v1/driver/orders/:id/delivery-confirm` returns
   `422 COMPLIANCE_HOURS_VIOLATION` outside the dispensary's effective sale window. An approved
   scan outside the window lands in `id_scan_failed` with event payload
