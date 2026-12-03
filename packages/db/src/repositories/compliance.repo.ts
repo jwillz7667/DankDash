@@ -14,11 +14,15 @@ import {
   sql,
   type SQL,
 } from 'drizzle-orm';
+import { assertIsoDateForSealing, openColumn, sealColumn } from '../column-protection.js';
+import { ENCRYPTION_CONTEXT } from '../encryption.js';
 import {
   ageVerifications,
   complianceChecks,
   metrcTransactions,
   type AgeVerification,
+  type AgeVerificationDbInsert,
+  type AgeVerificationDbRow,
   type ComplianceCheck,
   type MetrcTransaction,
   type NewAgeVerification,
@@ -526,6 +530,40 @@ export class MetrcTransactionsRepository extends BaseRepository {
   }
 }
 
+/**
+ * The ID-document DOB is Restricted (audit M-17): sealed into
+ * `document_dob_value_enc`, legacy plaintext column cleared on write, read
+ * back decrypted with the plaintext column as the pre-backfill fallback.
+ */
+function toPublicAgeVerification(row: AgeVerificationDbRow): AgeVerification {
+  const { documentDobValueEnc, ...rest } = row;
+  return {
+    ...rest,
+    documentDobValue: openColumn(
+      documentDobValueEnc,
+      rest.documentDobValue,
+      ENCRYPTION_CONTEXT.AGE_VERIFICATION_DOCUMENT_DOB,
+    ),
+  };
+}
+
+function sealAgeVerificationWrite<
+  T extends { readonly documentDobValue?: string | null | undefined },
+>(
+  input: T,
+): Omit<T, 'documentDobValue'> &
+  Pick<AgeVerificationDbInsert, 'documentDobValue' | 'documentDobValueEnc'> {
+  const { documentDobValue, ...rest } = input;
+  if (documentDobValue === undefined) return rest;
+  assertIsoDateForSealing(documentDobValue, 'documentDobValue');
+  return {
+    ...rest,
+    documentDobValue: null,
+    documentDobValueEnc:
+      sealColumn(documentDobValue, ENCRYPTION_CONTEXT.AGE_VERIFICATION_DOCUMENT_DOB) ?? null,
+  };
+}
+
 export class AgeVerificationsRepository extends BaseRepository {
   async findById(id: string): Promise<AgeVerification | null> {
     const [row] = await this.db
@@ -533,7 +571,7 @@ export class AgeVerificationsRepository extends BaseRepository {
       .from(ageVerifications)
       .where(eq(ageVerifications.id, id))
       .limit(1);
-    return row ?? null;
+    return row === undefined ? null : toPublicAgeVerification(row);
   }
 
   async findByProviderSessionId(
@@ -550,16 +588,17 @@ export class AgeVerificationsRepository extends BaseRepository {
         ),
       )
       .limit(1);
-    return row ?? null;
+    return row === undefined ? null : toPublicAgeVerification(row);
   }
 
   async listForUser(userId: string, limit = 50): Promise<readonly AgeVerification[]> {
-    return this.db
+    const rows = await this.db
       .select()
       .from(ageVerifications)
       .where(eq(ageVerifications.userId, userId))
       .orderBy(desc(ageVerifications.createdAt))
       .limit(limit);
+    return rows.map(toPublicAgeVerification);
   }
 
   /**
@@ -583,7 +622,7 @@ export class AgeVerificationsRepository extends BaseRepository {
       )
       .orderBy(desc(ageVerifications.passedAt))
       .limit(1);
-    return row ?? null;
+    return row === undefined ? null : toPublicAgeVerification(row);
   }
 
   async findForOrder(orderId: string): Promise<AgeVerification | null> {
@@ -593,7 +632,7 @@ export class AgeVerificationsRepository extends BaseRepository {
       .where(and(eq(ageVerifications.orderId, orderId), eq(ageVerifications.passed, true)))
       .orderBy(desc(ageVerifications.passedAt))
       .limit(1);
-    return row ?? null;
+    return row === undefined ? null : toPublicAgeVerification(row);
   }
 
   async record(
@@ -601,10 +640,10 @@ export class AgeVerificationsRepository extends BaseRepository {
   ): Promise<AgeVerification> {
     const [row] = await this.db
       .insert(ageVerifications)
-      .values({ ...input, id: input.id ?? newId() })
+      .values({ ...sealAgeVerificationWrite(input), id: input.id ?? newId() })
       .returning();
     if (row === undefined) throw new RepositoryError('age_verifications insert returned no row');
-    return row;
+    return toPublicAgeVerification(row);
   }
 
   /**
@@ -642,12 +681,12 @@ export class AgeVerificationsRepository extends BaseRepository {
   ): Promise<AgeVerification> {
     const [inserted] = await this.db
       .insert(ageVerifications)
-      .values({ ...input, id: input.id ?? newId() })
+      .values({ ...sealAgeVerificationWrite(input), id: input.id ?? newId() })
       .onConflictDoNothing({
         target: [ageVerifications.provider, ageVerifications.providerSessionId],
       })
       .returning();
-    if (inserted !== undefined) return inserted;
+    if (inserted !== undefined) return toPublicAgeVerification(inserted);
     const existing = await this.findByProviderSessionId(input.provider, input.providerSessionId);
     if (existing === null) {
       throw new RepositoryError(

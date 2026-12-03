@@ -66,19 +66,19 @@ Generate dev JWT keys when you need them:
 
 ## Common commands
 
-| Task                         | Command                                                           |
-| ---------------------------- | ----------------------------------------------------------------- |
-| Run everything in watch mode | `pnpm dev`                                                        |
-| Run a single app in watch    | `pnpm --filter @dankdash/api dev`                                 |
-| Run one test file            | `pnpm --filter @dankdash/compliance test -- path/to/file.test.ts` |
-| Apply database migrations    | `pnpm --filter @dankdash/db migrate`                              |
-| Seed deterministic dev data  | `pnpm --filter @dankdash/db seed`                                 |
-| Format the whole repo        | `pnpm format`                                                     |
-| Check formatting (CI parity) | `pnpm format:check`                                               |
-| Build for production         | `pnpm build`                                                      |
-| Bring infra up               | `docker compose up -d`                                            |
-| Reset infra (wipes data)     | `docker compose down -v`                                          |
-| Open the iOS consumer app    | `open DankDash.xcodeproj`                                         |
+| Task                         | Command                                                                      |
+| ---------------------------- | ---------------------------------------------------------------------------- |
+| Run everything in watch mode | `pnpm dev`                                                                   |
+| Run a single app in watch    | `pnpm --filter @dankdash/api dev`                                            |
+| Run one test file            | `pnpm --filter @dankdash/compliance test -- path/to/file.test.ts`            |
+| Apply database migrations    | `pnpm --filter @dankdash/db migrate`                                         |
+| Seed deterministic dev data  | `NODE_ENV=development DANKDASH_ALLOW_SEED=1 pnpm --filter @dankdash/db seed` |
+| Format the whole repo        | `pnpm format`                                                                |
+| Check formatting (CI parity) | `pnpm format:check`                                                          |
+| Build for production         | `pnpm build`                                                                 |
+| Bring infra up               | `docker compose up -d`                                                       |
+| Reset infra (wipes data)     | `docker compose down -v`                                                     |
+| Open the iOS consumer app    | `open DankDash.xcodeproj`                                                    |
 
 Mailhog UI is at `http://localhost:8026`. LocalStack S3 is at `http://localhost:4566`.
 

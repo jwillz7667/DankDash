@@ -417,3 +417,70 @@ validation. One request shape changes: `contentLength` on image-upload tickets i
 sourceProductId, isActive, deletedAt], page: { limit, offset, total } }`.
 - Deleting a listing releases its SKU. `PATCH /v1/vendor/listings/:id { isActive: true }` on a
   deleted listing whose SKU was reused returns `409 LISTING_SKU_TAKEN`.
+
+## Restricted column protection (owner: data-protection)
+
+Added by the data-protection package (migration 0034, M-17). Other packages must follow it when
+they touch these tables.
+
+- `users.date_of_birth`, `payment_methods.aeropay_payment_method_ref` / `bank_name`,
+  `dispensaries.aeropay_account_ref`, `drivers.aeropay_account_ref` and
+  `age_verifications.document_dob_value` are sealed into `*_enc bytea` columns by the repositories.
+  The public row types (`User`, `PaymentMethod`, `Dispensary`, `Driver`, `AgeVerification`) keep
+  the plaintext field names; the `*_enc` / `*_hash` columns never leave the repository.
+- Write these fields **only through the repositories** (`UsersRepository.create/update`,
+  `PaymentMethodsRepository.create/updateBankAccountDetails`, `DispensariesRepository.create/update`,
+  `DriversRepository.create/update`, `AgeVerificationsRepository.record/recordIdempotent`). Raw SQL
+  or `db.insert(schema.x)` writes of the legacy plaintext columns are not allowed in new code.
+- Any new process that uses these repositories must call `installColumnProtection({ encryption,
+hasher })` from `@dankdash/db` at boot (the API's `EncryptionModule` and workers' `main()` do).
+  Test harnesses use `installTestColumnProtection()` from `@dankdash/db/testing`. Without it the
+  repositories throw `EncryptionError('ENCRYPTION_CONFIG_INVALID')`.
+- New Restricted columns register their AAD context in `ENCRYPTION_CONTEXT`
+  (`packages/db/src/encryption.ts`) and, if they need equality lookup, a blind-index context in
+  `DOCUMENT_HASH_CONTEXT`.
+- `UsersRepository.findById` etc. now throw on a ciphertext that fails authentication instead of
+  returning the row; there is no silent null.
+- Read precedence during the transition: a non-null legacy plaintext column wins over the sealed
+  value (only a pre-backfill row or an old-version instance can hold plaintext after 0034, so it is
+  the newer value). The `encrypt-restricted` backfill applies the same rule.
+
+## Logging (owner: data-protection)
+
+- L-16 is split. data-protection fixed the Sentry scrubbing and pino redaction depth. The upload
+  size half ("upload size limit client-side only", `packages/storage/src/r2.ts`) is not fixed by
+  data-protection: the signed-length presigned PUT primitive in `packages/storage` came from
+  driver-lifecycle (driver documents, see "Driver documents"), and catalog-governance adopted it
+  for vendor image uploads (see "Vendor images and catalog governance"). The portal client
+  sending `contentLength` is the remaining piece, owned by portal-web.
+
+- Nest `Logger` instances in the API now write through pino (`NestPinoLogger`), so pino redaction
+  applies. Both call shapes work: `logger.warn({ fields }, 'message')` and
+  `logger.error('message', stack)`.
+- Never interpolate Restricted identifiers (refs, verification ids, DOB, secrets, tokens) into a
+  log message string; ESLint rejects it. Log them as structured fields, or log
+  `logFingerprint(value)` from `@dankdash/config` for correlation.
+
+## Append-only tables and the seed (owner: data-protection)
+
+- `order_events`, `order_status_history`, `audit_log`, `ledger_entries` and all their partitions
+  reject `TRUNCATE` (migration 0034). Packages adding a new append-only table should add it to
+  `dankdash_protect_append_only_partitions()` in their own migration.
+- `dankdash_rollover_monthly_partitions()` calls `dankdash_protect_append_only_partitions()` itself
+  (0034 redefines it), so partitions it creates are guarded however it is invoked. A migration that
+  redefines the rollover must keep that call; one that creates partitions by hand must call
+  `dankdash_protect_append_only_partitions()` afterwards.
+- Test harnesses truncate through `truncateIncludingAppendOnly(sql, statement)` /
+  `truncateIncludingAppendOnlyDb(db, statement)` from `@dankdash/db`.
+- The seed CLI runs only with `NODE_ENV` in `development|test` **and** `DANKDASH_ALLOW_SEED=1`.
+
+## Data export and account deletion (owner: data-protection)
+
+- `GET /v1/me/export` (authenticated, any role) → 200 JSON `DataExportResponse`
+  (`apps/api/src/modules/identity/dto/data-export.dto.ts`, `formatVersion: 1`), header
+  `Cache-Control: no-store`, rate limit 3/hour/user (429). Deleted/unknown user → 404. Clients that
+  add an "Export my data" entry point consume this shape as-is.
+- `DELETE /v1/me` response is unchanged (`{ deletedAt }`, 409 `ACCOUNT_HAS_ACTIVE_ORDERS`). It now
+  additionally scrubs addresses, payment-method bank linkage, KYC provider ref and session
+  IP/user agent, and deletes push tokens. Clients still call `DELETE /v1/me/push-tokens/:id` on
+  sign-out as before; deletion makes that call unnecessary afterwards but harmless.

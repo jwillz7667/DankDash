@@ -206,6 +206,13 @@
       "breakpoints": true
     },
     {
+      "idx": 34,
+      "version": "7",
+      "when": 1751472000034,
+      "tag": "0034_data_protection",
+      "breakpoints": true
+    },
+    {
       "idx": 36,
       "version": "7",
       "when": 1764633600036,

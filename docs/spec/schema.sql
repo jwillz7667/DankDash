@@ -10,6 +10,22 @@
 --   - Soft delete via deleted_at on domain tables
 --   - Audit columns: created_at, updated_at, created_by, updated_by
 --   - History tables are append-only — no UPDATE/DELETE permitted to app role
+--     (and, since migration 0034, no TRUNCATE either)
+--
+-- Spec conflict note (2026-12-02 audit M-17):
+--   §8.1 classifies DOB and bank references as Restricted and requires
+--   column-level envelope encryption decrypted only in the app layer. This
+--   DDL declares `users.date_of_birth`, `payment_methods.aeropay_payment_method_ref`,
+--   `payment_methods.bank_name`, `dispensaries.aeropay_account_ref`,
+--   `drivers.aeropay_account_ref` and `age_verifications.document_dob_value`
+--   as plaintext, which contradicts §8.1. §8.1 wins. The implementation
+--   (packages/db migration 0034) adds a sealed `<column>_enc bytea` sibling
+--   per Restricted column (AES-256-GCM envelope, per-column AAD context in
+--   packages/db/src/encryption.ts ENCRYPTION_CONTEXT), plus an HMAC blind
+--   index `aeropay_payment_method_ref_hash` for webhook lookups. The
+--   plaintext columns below are DEPRECATED: the repository NULLs them on
+--   write, `encrypt-restricted` backfills existing rows, and a follow-up
+--   migration drops them (docs/runbooks/restricted-column-encryption.md).
 -- ============================================================================
 
 CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
@@ -51,7 +67,7 @@ CREATE TABLE users (
   status          user_status NOT NULL DEFAULT 'pending_kyc',
   first_name      text,
   last_name       text,
-  date_of_birth   date,
+  date_of_birth   date,          -- DEPRECATED plaintext; see date_of_birth_enc (0034)
   kyc_verified_at timestamptz,
   kyc_provider    text,
   kyc_provider_ref text,
@@ -178,7 +194,7 @@ CREATE TABLE dispensaries (
   logo_image_key           text,
   hero_image_key           text,
   brand_color_hex          text,
-  aeropay_account_ref      text,
+  aeropay_account_ref      text,  -- DEPRECATED plaintext; see aeropay_account_ref_enc (0034)
   is_accepting_orders      boolean NOT NULL DEFAULT false,
   rating_avg               numeric(3,2),
   rating_count             integer NOT NULL DEFAULT 0,
@@ -495,8 +511,8 @@ CREATE TABLE payment_methods (
   id                          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id                     uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   type                        payment_method_type NOT NULL,
-  aeropay_payment_method_ref  text,
-  bank_name                   text,
+  aeropay_payment_method_ref  text,  -- DEPRECATED plaintext; see _enc + _hash (0034)
+  bank_name                   text,  -- DEPRECATED plaintext; see bank_name_enc (0034)
   last4                       text,
   is_default                  boolean NOT NULL DEFAULT false,
   status                      payment_method_status NOT NULL DEFAULT 'pending',

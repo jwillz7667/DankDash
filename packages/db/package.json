@@ -30,7 +30,8 @@
     "migrate": "tsx src/migrate.cli.ts up",
     "migrate:rollback": "tsx src/migrate.cli.ts down",
     "migrate:status": "tsx src/migrate.cli.ts status",
-    "seed": "tsx src/seed.cli.ts"
+    "seed": "tsx src/seed.cli.ts",
+    "encrypt-restricted": "tsx src/encrypt-restricted.cli.ts"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",

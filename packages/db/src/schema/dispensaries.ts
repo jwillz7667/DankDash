@@ -51,7 +51,10 @@ export const dispensaries = pgTable(
     logoImageKey: text('logo_image_key'),
     heroImageKey: text('hero_image_key'),
     brandColorHex: text('brand_color_hex'),
+    /** Legacy plaintext (Restricted); NULLed on write, read as fallback only. */
     aeropayAccountRef: text('aeropay_account_ref'),
+    /** Sealed payout bank ref (context `dispensaries.aeropay_account_ref_enc`). */
+    aeropayAccountRefEnc: bytea('aeropay_account_ref_enc'),
     isAcceptingOrders: boolean('is_accepting_orders').notNull().default(false),
     ratingAvg: numeric('rating_avg', { precision: 3, scale: 2 }),
     ratingCount: integer('rating_count').notNull().default(0),
@@ -98,17 +101,21 @@ export const dispensaryStaff = pgTable(
   ],
 );
 
-type DispensaryDbRow = typeof dispensaries.$inferSelect;
+export type DispensaryDbRow = typeof dispensaries.$inferSelect;
 /**
  * Public `Dispensary` shape — geo columns surface as parsed GeoJSON value
  * types, not the raw WKB hex string the postgres driver returns. The repo
  * SELECTs project `location` and `delivery_polygon` through `ST_AsGeoJSON`
  * and `parsePoint` / `parsePolygon` inflates them on the read path.
  */
-export type Dispensary = Omit<DispensaryDbRow, 'location' | 'deliveryPolygon'> & {
+export type Dispensary = Omit<
+  DispensaryDbRow,
+  'location' | 'deliveryPolygon' | 'aeropayAccountRefEnc'
+> & {
   readonly location: GeoPoint;
   readonly deliveryPolygon: GeoPolygon;
 };
-export type NewDispensary = typeof dispensaries.$inferInsert;
+export type DispensaryDbInsert = typeof dispensaries.$inferInsert;
+export type NewDispensary = Omit<DispensaryDbInsert, 'aeropayAccountRefEnc'>;
 export type DispensaryStaffMember = typeof dispensaryStaff.$inferSelect;
 export type NewDispensaryStaffMember = typeof dispensaryStaff.$inferInsert;

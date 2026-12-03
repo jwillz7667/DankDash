@@ -14,14 +14,19 @@
  *   POST  /v1/me/dispensaries/:dispensaryId/accept-invite
  *                                       — Authenticated. Accepts the caller's
  *                                         pending staff invite (C-6).
+ *   GET   /v1/me/export                — Authenticated. Spec §8.2 data
+ *                                         export: the caller's own records as
+ *                                         one JSON document. no-store,
+ *                                         rate-limited (3/hour/user).
+ *   DELETE /v1/me                      — Authenticated. Irreversibly deletes
+ *                                         the account: anonymizes PII,
+ *                                         revokes + scrubs sessions, scrubs
+ *                                         and tombstones addresses + payment
+ *                                         methods, deletes push tokens. 409 if
+ *                                         an order is still in flight.
  *
  * GET /v1/me and GET /v1/me/dispensaries are on the MFA-enrollment allowlist
  * (@AllowWithoutMfa) so an unenrolled privileged user can still bootstrap.
- *   DELETE /v1/me                      — Authenticated. Irreversibly deletes
- *                                         the account: anonymizes PII,
- *                                         revokes sessions, soft-deletes
- *                                         addresses + payment methods. 409 if
- *                                         an order is still in flight.
  *
  * The webhook lives on a separate controller because the body shape is raw
  * (HMAC verification requires the exact incoming bytes) and the route is
@@ -33,6 +38,7 @@ import {
   Controller,
   Delete,
   Get,
+  Header,
   HttpCode,
   HttpStatus,
   Param,
@@ -44,10 +50,12 @@ import { RateLimit } from '../../common/decorators/rate-limit.decorator.js';
 import { AllowWithoutMfa } from '../auth/decorators/allow-without-mfa.decorator.js';
 import { CurrentUser } from '../auth/decorators/current-user.decorator.js';
 import { AccountDeletionService } from './account-deletion.service.js';
+import { DataExportService } from './data-export.service.js';
 import {
   UpdateMeRequestDto,
   type AcceptInviteResponse,
   type AccountDeletionResponse,
+  type DataExportResponse,
   type DispensaryMembershipsResponse,
   type KycStartResponse,
   type MeResponse,
@@ -60,6 +68,7 @@ export class IdentityController {
   constructor(
     private readonly identity: IdentityService,
     private readonly accountDeletion: AccountDeletionService,
+    private readonly dataExport: DataExportService,
   ) {}
 
   @AllowWithoutMfa()
@@ -106,6 +115,19 @@ export class IdentityController {
   @Post('identity/kyc/start')
   startKyc(@CurrentUser() user: AuthenticatedUser): Promise<KycStartResponse> {
     return this.identity.startKyc(user.userId);
+  }
+
+  /**
+   * Spec §8.2 data export. Synchronous: a customer's footprint is small
+   * (orders paged 100 at a time inside one read-only snapshot). The body
+   * holds the caller's own Restricted data (DOB), so it must never be
+   * cached by an intermediary.
+   */
+  @Get('me/export')
+  @Header('Cache-Control', 'no-store')
+  @RateLimit({ name: 'me-export', tracker: 'user', limit: 3, windowMs: 60 * 60_000 })
+  exportMe(@CurrentUser() user: AuthenticatedUser): Promise<DataExportResponse> {
+    return this.dataExport.exportForUser(user.userId);
   }
 
   @Delete('me')

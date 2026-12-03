@@ -11,7 +11,12 @@ import { pino } from 'pino';
 // `pnpm build` has produced `dist/index.d.ts` — the package-name alias
 // `@dankdash/db` only resolves against the built artifacts. Same pattern as
 // `test/global-setup.ts`.
-import { createPool, type Pool, seed } from '../src/index.js';
+import { createPool, type Pool, seed, truncateIncludingAppendOnly } from '../src/index.js';
+import { installTestColumnProtection } from '../src/testing/column-protection.js';
+
+// Repositories seal Restricted columns (migration 0034); every integration
+// file imports this module, so install the test cipher once here.
+installTestColumnProtection();
 
 class TestEnvNotSetError extends Error {
   public override readonly name = 'TestEnvNotSetError';
@@ -55,7 +60,7 @@ const TRUNCATE_SQL = `
 
 export async function resetDb(): Promise<void> {
   const pool = getPool();
-  await pool.sql.unsafe(TRUNCATE_SQL);
+  await truncateIncludingAppendOnly(pool.sql, TRUNCATE_SQL);
 }
 
 export async function seedDefault(): Promise<void> {

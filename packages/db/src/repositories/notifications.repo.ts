@@ -159,6 +159,29 @@ export class PushTokensRepository extends BaseRepository {
       .where(eq(pushTokens.id, id));
   }
 
+  /**
+   * Hard-deletes every push token a user registered — the push arm of
+   * account deletion (audit M-19). APNs tokens identify a device, carry no
+   * retention requirement, and must stop receiving pushes for a deleted
+   * account. Returns rows deleted.
+   */
+  async deleteAllForUser(userId: string): Promise<number> {
+    const rows = await this.db
+      .delete(pushTokens)
+      .where(eq(pushTokens.userId, userId))
+      .returning({ id: pushTokens.id });
+    return rows.length;
+  }
+
+  /** Every push-token row for a user (active or not) — data export. */
+  async listAllForUser(userId: string): Promise<readonly PushToken[]> {
+    return this.db
+      .select()
+      .from(pushTokens)
+      .where(eq(pushTokens.userId, userId))
+      .orderBy(desc(pushTokens.createdAt));
+  }
+
   async deactivateByApnsToken(apnsToken: string): Promise<number> {
     const rows = await this.db
       .update(pushTokens)

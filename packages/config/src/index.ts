@@ -8,7 +8,16 @@ export {
   resolveDeploymentEnvironment,
   apnsBundleIdsByAppVariant,
 } from './env.js';
-export { createLogger, type Logger, type LoggerOptions } from './logger.js';
+export {
+  createLogger,
+  logFingerprint,
+  PII_REDACT_PATHS,
+  SENSITIVE_HEADER_NAMES,
+  SENSITIVE_LEAF_KEYS,
+  SENSITIVE_PAYLOAD_KEYS,
+  type Logger,
+  type LoggerOptions,
+} from './logger.js';
 export {
   type EnvIssue,
   PRODUCTION_OVERRIDE_KEYS,

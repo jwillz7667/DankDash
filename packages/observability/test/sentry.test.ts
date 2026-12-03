@@ -8,10 +8,10 @@
  *  - With a DSN: returns an `initialized: true` handle whose
  *    `captureException` and `close` are real (no exception thrown).
  *
- * The beforeSend hook is not exercised end-to-end here — that would
- * need a real Sentry transport. The hook is small and pure (reads
- * ALS, merges tags) and has its behaviour covered indirectly by the
- * ALS test.
+ *  - With a DSN and an in-memory transport: Restricted extras are
+ *    scrubbed by beforeSend before the envelope reaches the transport
+ *    (audit L-16). The scrubber itself is unit-tested in
+ *    sentry-scrub.test.ts.
  */
 import { describe, expect, it } from 'vitest';
 import { initSentry } from '../src/errors/sentry.js';
@@ -73,5 +73,37 @@ describe('initSentry', () => {
     const closed = await handle.close(50);
     expect(typeof closed).toBe('boolean');
     expect(sent).toBeGreaterThan(0);
+  });
+
+  it('scrubs Restricted extras before the event reaches the transport', async () => {
+    const envelopes: string[] = [];
+    const handle = initSentry({
+      dsn: 'https://public@example.com/1',
+      serviceName: 'api',
+      serviceVersion: '1.2.3',
+      environment: 'test',
+      transport: () => ({
+        send: (envelope) => {
+          envelopes.push(JSON.stringify(envelope));
+          return Promise.resolve({ statusCode: 200 });
+        },
+        flush: () => Promise.resolve(true),
+      }),
+    });
+    // Built at runtime so the ContextLines integration (which ships source
+    // lines around the throw site) cannot echo the literal into the event.
+    const dob = ['1990', '01', '15'].join('-');
+    const ref = ['acct', 'secret', 'ref'].join('-');
+    handle.captureException(new Error('scrub-me'), {
+      requestId: 'req-1',
+      dateOfBirth: dob,
+      nested: { aeropayAccountRef: ref },
+    });
+    await handle.close(50);
+    const body = envelopes.join('\n');
+    expect(body).toContain('scrub-me');
+    expect(body).toContain('req-1');
+    expect(body).not.toContain(dob);
+    expect(body).not.toContain(ref);
   });
 });

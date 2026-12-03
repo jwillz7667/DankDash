@@ -11,7 +11,7 @@
  */
 import { type DestinationStream } from 'pino';
 import { describe, expect, it } from 'vitest';
-import { createLogger } from '../src/logger.js';
+import { createLogger, logFingerprint } from '../src/logger.js';
 
 const CENSOR = '[REDACTED]';
 
@@ -109,5 +109,94 @@ describe('createLogger redaction', () => {
     // fast-redact rejects some path combinations at construction; this guards
     // against a future leaf-key/prefix addition that would crash the logger.
     expect(() => createLogger({ name: 'ctor', environment: 'production' })).not.toThrow();
+  });
+
+  it('censors Restricted values five levels deep (compliance evaluation details)', () => {
+    const line = logOne({
+      err: {
+        details: {
+          evaluation: { results: { details: { dateOfBirth: '2040-01-01', rule: 'age' } } },
+        },
+      },
+    });
+    const details = (
+      (
+        ((line['err'] as Record<string, unknown>)['details'] as Record<string, unknown>)[
+          'evaluation'
+        ] as Record<string, unknown>
+      )['results'] as Record<string, unknown>
+    )['details'] as Record<string, unknown>;
+    expect(details['dateOfBirth']).toBe(CENSOR);
+    expect(details['rule']).toBe('age');
+  });
+
+  it('censors generic token / secret / session keys', () => {
+    const line = logOne({
+      token: 't',
+      sessionToken: 'st',
+      secret: 's',
+      secretBase32: 'JBSW',
+      result: { otpauthUrl: 'otpauth://x', tokens: { access: 'a' }, currentPassword: 'pw' },
+    });
+    expect(line['token']).toBe(CENSOR);
+    expect(line['sessionToken']).toBe(CENSOR);
+    expect(line['secret']).toBe(CENSOR);
+    expect(line['secretBase32']).toBe(CENSOR);
+    const result = line['result'] as Record<string, unknown>;
+    expect(result['otpauthUrl']).toBe(CENSOR);
+    expect(result['tokens']).toBe(CENSOR);
+    expect(result['currentPassword']).toBe(CENSOR);
+  });
+
+  it('censors `code` inside a request body or notification payload only', () => {
+    const line = logOne({
+      req: { body: { code: '123456' } },
+      notification: { payload: { code: 'reset-code' } },
+      err: { code: 'MFA_NOT_ENROLLED' },
+    });
+    const body = (line['req'] as Record<string, unknown>)['body'] as Record<string, unknown>;
+    expect(body['code']).toBe(CENSOR);
+    const payload = (line['notification'] as Record<string, unknown>)['payload'] as Record<
+      string,
+      unknown
+    >;
+    expect(payload['code']).toBe(CENSOR);
+    // The DomainError code is operator-facing and must survive.
+    expect((line['err'] as Record<string, unknown>)['code']).toBe('MFA_NOT_ENROLLED');
+  });
+
+  it('redacts set-cookie and webhook signature headers', () => {
+    const line = logOne({
+      req: {
+        headers: {
+          'set-cookie': 'sid=1',
+          'x-hmac-signature': 'sig',
+          'persona-signature': 'psig',
+          'aeropay-signature': 'asig',
+          'content-type': 'application/json',
+        },
+      },
+    });
+    const headers = (line['req'] as Record<string, unknown>)['headers'] as Record<string, unknown>;
+    expect(headers['set-cookie']).toBe(CENSOR);
+    expect(headers['x-hmac-signature']).toBe(CENSOR);
+    expect(headers['persona-signature']).toBe(CENSOR);
+    expect(headers['aeropay-signature']).toBe(CENSOR);
+    expect(headers['content-type']).toBe('application/json');
+  });
+});
+
+describe('logFingerprint', () => {
+  it('is stable, short and does not contain the input', () => {
+    const a = logFingerprint('veriff-session-123');
+    expect(a).toMatch(/^[0-9a-f]{12}$/);
+    expect(logFingerprint('veriff-session-123')).toBe(a);
+    expect(logFingerprint('veriff-session-124')).not.toBe(a);
+  });
+
+  it('returns null for absent values', () => {
+    expect(logFingerprint(null)).toBeNull();
+    expect(logFingerprint(undefined)).toBeNull();
+    expect(logFingerprint('')).toBeNull();
   });
 });

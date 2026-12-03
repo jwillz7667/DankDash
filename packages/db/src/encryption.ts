@@ -228,6 +228,14 @@ export const ENCRYPTION_CONTEXT = Object.freeze({
   USER_MFA_SECRET: 'users.mfa_secret_enc',
   DISPENSARY_METRC_API_KEY: 'dispensaries.metrc_api_key_enc',
   DISPENSARY_POS_CREDENTIALS: 'dispensaries.pos_credentials_enc',
+  // Restricted columns sealed transparently by the repository layer
+  // (migration 0034, audit M-17) — see ./column-protection.ts.
+  USER_DATE_OF_BIRTH: 'users.date_of_birth_enc',
+  PAYMENT_METHOD_AEROPAY_REF: 'payment_methods.aeropay_payment_method_ref_enc',
+  PAYMENT_METHOD_BANK_NAME: 'payment_methods.bank_name_enc',
+  DISPENSARY_AEROPAY_ACCOUNT_REF: 'dispensaries.aeropay_account_ref_enc',
+  DRIVER_AEROPAY_ACCOUNT_REF: 'drivers.aeropay_account_ref_enc',
+  AGE_VERIFICATION_DOCUMENT_DOB: 'age_verifications.document_dob_value_enc',
 } as const);
 
 export type EncryptionContext = (typeof ENCRYPTION_CONTEXT)[keyof typeof ENCRYPTION_CONTEXT];

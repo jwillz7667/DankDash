@@ -63,6 +63,7 @@ export {
 } from './dispensaries.repo.js';
 export {
   type AddressVerificationStamp,
+  ANONYMIZED_ADDRESS_LINE,
   type CreateUserAddressInput,
   type GeocodedAddressFields,
   PasswordResetTokensRepository,

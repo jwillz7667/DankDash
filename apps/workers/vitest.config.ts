@@ -20,5 +20,8 @@ export default defineConfig({
       },
     },
     globalSetup: ['./test/global-setup.ts'],
+    // Repositories seal Restricted columns (migration 0034); mirror main()'s
+    // installColumnProtection with fixed test keys in every test file.
+    setupFiles: ['./test/column-protection-setup.ts'],
   },
 });

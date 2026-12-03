@@ -1,6 +1,8 @@
 import { RepositoryError } from '@dankdash/types';
 import { and, asc, desc, eq, gt, isNull, lt, lte, notInArray, or, sql } from 'drizzle-orm';
+import { openColumn, sealColumn } from '../column-protection.js';
 import { STALE_SHIFT_INACTIVITY_MS, isDriverShiftStale } from '../domain/driver-shift-staleness.js';
+import { ENCRYPTION_CONTEXT } from '../encryption.js';
 import { type GeoPoint } from '../schema/custom-types.js';
 import {
   dispatchOffers,
@@ -9,6 +11,7 @@ import {
   drivers,
   type DispatchOffer,
   type Driver,
+  type DriverDbInsert,
   type DriverLocationHistoryRow,
   type DriverShift,
   type NewDispatchOffer,
@@ -112,6 +115,7 @@ const ACTIVE_DELIVERY_STATUSES: readonly DriverStatus[] = ['en_route_pickup', 'e
 
 interface DriverRow extends Omit<Driver, 'currentLocation'> {
   readonly currentLocation: string | null;
+  readonly aeropayAccountRefEnc: Uint8Array | null;
 }
 
 interface DriverShiftRow extends Omit<DriverShift, 'startingLocation' | 'endingLocation'> {
@@ -190,6 +194,7 @@ const DRIVER_COLUMNS = {
   backgroundCheckPassedAt: drivers.backgroundCheckPassedAt,
   backgroundCheckProviderRef: drivers.backgroundCheckProviderRef,
   aeropayAccountRef: drivers.aeropayAccountRef,
+  aeropayAccountRefEnc: drivers.aeropayAccountRefEnc,
   currentStatus: drivers.currentStatus,
   lastStatusChangeAt: drivers.lastStatusChangeAt,
   currentLocation: CURRENT_LOCATION_SQL,
@@ -203,9 +208,30 @@ const DRIVER_COLUMNS = {
 } as const;
 
 function inflateDriver(row: DriverRow): Driver {
+  const { aeropayAccountRefEnc, ...rest } = row;
   return {
-    ...row,
+    ...rest,
+    aeropayAccountRef: openColumn(
+      aeropayAccountRefEnc,
+      rest.aeropayAccountRef,
+      ENCRYPTION_CONTEXT.DRIVER_AEROPAY_ACCOUNT_REF,
+    ),
     currentLocation: row.currentLocation === null ? null : parsePoint(row.currentLocation),
+  };
+}
+
+/** Seal the Restricted payout bank ref; see `sealDispensaryWrite`. */
+function sealDriverWrite<T extends { readonly aeropayAccountRef?: string | null | undefined }>(
+  input: T,
+): Omit<T, 'aeropayAccountRef'> &
+  Pick<DriverDbInsert, 'aeropayAccountRef' | 'aeropayAccountRefEnc'> {
+  const { aeropayAccountRef, ...rest } = input;
+  if (aeropayAccountRef === undefined) return rest;
+  return {
+    ...rest,
+    aeropayAccountRef: null,
+    aeropayAccountRefEnc:
+      sealColumn(aeropayAccountRef, ENCRYPTION_CONTEXT.DRIVER_AEROPAY_ACCOUNT_REF) ?? null,
   };
 }
 
@@ -258,7 +284,7 @@ export class DriversRepository extends BaseRepository {
     const id = input.id ?? newId();
     const [inserted] = await this.db
       .insert(drivers)
-      .values({ ...input, id })
+      .values({ ...sealDriverWrite(input), id })
       .returning({ id: drivers.id });
     if (inserted === undefined) throw new RepositoryError('drivers insert returned no row');
     const row = await this.findById(inserted.id);
@@ -295,7 +321,7 @@ export class DriversRepository extends BaseRepository {
   ): Promise<Driver | null> {
     const [updated] = await this.db
       .update(drivers)
-      .set({ ...patch, updatedAt: new Date() })
+      .set({ ...sealDriverWrite(patch), updatedAt: new Date() })
       .where(eq(drivers.id, id))
       .returning({ id: drivers.id });
     if (updated === undefined) return null;

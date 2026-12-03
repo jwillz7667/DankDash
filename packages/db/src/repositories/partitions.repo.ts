@@ -87,6 +87,9 @@ export class PartitionsRepository extends BaseRepository {
    * overlap; 0009 removed that.
    */
   async rolloverMonthlyPartitions(): Promise<void> {
+    // Since 0034 the SQL function itself attaches the append-only TRUNCATE
+    // guard to the partitions it creates, so a rollover run from psql or a
+    // runbook is guarded too.
     await this.db.execute(sql`SELECT dankdash_rollover_monthly_partitions()`);
   }
 

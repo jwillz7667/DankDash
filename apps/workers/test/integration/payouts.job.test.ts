@@ -27,6 +27,7 @@ import {
   claimUnpaidEntriesForPayout,
   createPool,
   stableUuid,
+  truncateIncludingAppendOnly,
   type Pool,
 } from '@dankdash/db';
 import { ExternalServiceError, PaymentError } from '@dankdash/types';
@@ -143,7 +144,10 @@ describe('runPayoutJob — unpaid-ledger integration', () => {
   });
 
   beforeEach(async () => {
-    await pool.sql.unsafe(`TRUNCATE TABLE payouts, ledger_entries, dispensaries CASCADE`);
+    await truncateIncludingAppendOnly(
+      pool.sql,
+      `TRUNCATE TABLE payouts, ledger_entries, dispensaries CASCADE`,
+    );
     dispensaryId = await insertDispensary({ withAeropayBank: true });
     aeropay.calls.length = 0;
     aeropay.failWith = null;

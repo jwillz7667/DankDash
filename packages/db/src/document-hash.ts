@@ -127,6 +127,9 @@ export function createDocumentHasherFromBase64(base64Pepper: string): DocumentHa
 export const DOCUMENT_HASH_CONTEXT = Object.freeze({
   DRIVER_LICENSE_NUMBER: 'drivers.license_number',
   USER_ID_DOCUMENT_NUMBER: 'user_id_documents.document_number',
+  // Blind index over the sealed Aeropay ref so the bank_account webhook can
+  // still look a payment method up by ref (migration 0034, audit M-17).
+  PAYMENT_METHOD_AEROPAY_REF: 'payment_methods.aeropay_payment_method_ref',
 } as const);
 
 export type DocumentHashContext =

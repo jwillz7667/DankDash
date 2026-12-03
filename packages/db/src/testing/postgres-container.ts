@@ -21,6 +21,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from '@testcontainers/postgresql';
 import { pino, type Logger } from 'pino';
+import { truncateIncludingAppendOnly } from '../append-only.js';
 import { createPool, type Pool } from '../client.js';
 import { runMigrations } from '../migrate.js';
 
@@ -213,7 +214,10 @@ export async function setupTestDb(opts: SetupTestDbOptions = {}): Promise<TestDa
     `;
     if (rows.length === 0) return;
     const idents = rows.map((r) => `"public"."${r.tablename}"`).join(', ');
-    await pool.sql.unsafe(`TRUNCATE TABLE ${idents} RESTART IDENTITY CASCADE;`);
+    await truncateIncludingAppendOnly(
+      pool.sql,
+      `TRUNCATE TABLE ${idents} RESTART IDENTITY CASCADE;`,
+    );
   }
 
   async function stop(): Promise<void> {

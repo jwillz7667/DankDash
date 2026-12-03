@@ -55,8 +55,10 @@ import {
   WebhookEventsProcessedRepository,
   assignHeldDriverEarnings,
   claimUnpaidEntriesForPayout,
+  createDocumentHasherFromBase64,
   createEncryptionServiceFromBase64,
   createPoolFromEnv,
+  installColumnProtection,
   retryPendingRefund,
   reverseFailedOrderPayment,
 } from '@dankdash/db';
@@ -160,6 +162,12 @@ async function main(): Promise<void> {
   const dispensaryStaff = new DispensaryStaffRepository(pool.db);
   const users = new UsersRepository(pool.db);
   const encryption = createEncryptionServiceFromBase64(env.COLUMN_ENCRYPTION_KEY_BASE64);
+  // Repositories seal/open Restricted columns (payout bank refs read by the
+  // payout job) with the process-wide cipher (migration 0034, audit M-17).
+  installColumnProtection({
+    encryption,
+    hasher: createDocumentHasherFromBase64(env.DOCUMENT_HASH_PEPPER_BASE64),
+  });
 
   const http = new HttpClient({
     dispatcher: createUndiciDispatcher({ maxConnections: 8, keepAliveTimeoutMs: 30_000 }),

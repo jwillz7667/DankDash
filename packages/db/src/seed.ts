@@ -1,7 +1,10 @@
 import { createHash } from 'node:crypto';
-import { sql } from 'drizzle-orm';
 import { type Logger } from 'pino';
+import { truncateIncludingAppendOnlyDb } from './append-only.js';
 import { type Database } from './client.js';
+import { blindIndex, sealColumn } from './column-protection.js';
+import { DOCUMENT_HASH_CONTEXT } from './document-hash.js';
+import { ENCRYPTION_CONTEXT } from './encryption.js';
 import { type GeoPoint, type GeoPolygon } from './schema/custom-types.js';
 import {
   type IdDocumentType,
@@ -17,6 +20,7 @@ import {
 } from './schema/enums.js';
 import { pointToSql, polygonToSql } from './schema/geo.js';
 import * as schema from './schema/index.js';
+import { assertSeedNodeEnv } from './seed-guard.js';
 
 /**
  * Deterministic seed for development and integration tests. Re-running against
@@ -1344,7 +1348,11 @@ export async function seed(opts: SeedOptions): Promise<SeedSummary> {
     // RESTART IDENTITY resets driver_location_history's bigserial counter so
     // re-seeds produce identical ids on the partitioned write path.
     const quoted = TRUNCATE_TABLES.map((t) => `"${t}"`).join(', ');
-    await db.execute(sql.raw(`TRUNCATE TABLE ${quoted} RESTART IDENTITY CASCADE`));
+    // Defence in depth for programmatic callers that skip the CLI guard.
+    assertSeedNodeEnv({ NODE_ENV: process.env['NODE_ENV'] });
+    // order_events / audit_log / ledger_entries carry a BEFORE TRUNCATE
+    // guard (migration 0034); the seed is one of the two sanctioned callers.
+    await truncateIncludingAppendOnlyDb(db, `TRUNCATE TABLE ${quoted} RESTART IDENTITY CASCADE`);
   }
 
   // -------- Users (customers + drivers + staff) ----------------------------
@@ -1374,7 +1382,8 @@ export async function seed(opts: SeedOptions): Promise<SeedSummary> {
       status: user.status,
       firstName: user.firstName,
       lastName: user.lastName,
-      dateOfBirth: user.dateOfBirth,
+      // Restricted (§8.1): seeded sealed, exactly as the repository writes it.
+      dateOfBirthEnc: sealColumn(user.dateOfBirth, ENCRYPTION_CONTEXT.USER_DATE_OF_BIRTH) ?? null,
       kycVerifiedAt: user.kycVerifiedAt,
       kycProvider: user.kycVerifiedAt === null ? null : 'persona',
       kycProviderRef: user.kycVerifiedAt === null ? null : `persona-ref-${user.key}`,
@@ -1620,8 +1629,15 @@ export async function seed(opts: SeedOptions): Promise<SeedSummary> {
       id: stableUuid('payment-method', pm.key),
       userId: stableUuid('user', pm.userKey),
       type: pm.type,
-      aeropayPaymentMethodRef: `aeropay-${pm.key}`,
-      bankName: pm.bankName,
+      aeropayPaymentMethodRefEnc: sealColumn(
+        `aeropay-${pm.key}`,
+        ENCRYPTION_CONTEXT.PAYMENT_METHOD_AEROPAY_REF,
+      ),
+      aeropayPaymentMethodRefHash: blindIndex(
+        `aeropay-${pm.key}`,
+        DOCUMENT_HASH_CONTEXT.PAYMENT_METHOD_AEROPAY_REF,
+      ),
+      bankNameEnc: sealColumn(pm.bankName, ENCRYPTION_CONTEXT.PAYMENT_METHOD_BANK_NAME),
       last4: pm.last4,
       isDefault: true,
       status: pm.status,

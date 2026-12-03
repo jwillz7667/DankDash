@@ -31,6 +31,7 @@
  * the next payout run pays them, and a failed driver cashout's ledger debit is
  * reversed so the driver's balance is restored (C-2, H-14).
  */
+import { logFingerprint } from '@dankdash/config';
 import { resolvePayoutTerminalTransition, type Payout, type PayoutsRepository } from '@dankdash/db';
 import { Injectable, Logger } from '@nestjs/common';
 
@@ -43,7 +44,10 @@ export class PayoutWebhookService {
   async applyPaid(aeropayPayoutRef: string, occurredAt: Date): Promise<void> {
     const payout = await this.payouts.findByAeropayPayoutRef(aeropayPayoutRef);
     if (payout === null) {
-      this.logger.warn(`payout.paid for unknown aeropay_payout_ref=${aeropayPayoutRef} — ignoring`);
+      this.logger.warn(
+        { payoutRefFingerprint: logFingerprint(aeropayPayoutRef) },
+        'payout.paid for unknown aeropay payout ref — ignoring',
+      );
       return;
     }
     const resolution = resolvePayoutTerminalTransition(payout.status, 'completed');
@@ -65,7 +69,8 @@ export class PayoutWebhookService {
     const payout = await this.payouts.findByAeropayPayoutRef(aeropayPayoutRef);
     if (payout === null) {
       this.logger.warn(
-        `payout.failed for unknown aeropay_payout_ref=${aeropayPayoutRef} — ignoring`,
+        { payoutRefFingerprint: logFingerprint(aeropayPayoutRef) },
+        'payout.failed for unknown aeropay payout ref — ignoring',
       );
       return;
     }

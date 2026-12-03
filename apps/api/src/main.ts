@@ -26,7 +26,6 @@
 import { apiOtelHandle } from './infrastructure/tracing.js';
 import { assertBootEnv, loadEnv } from '@dankdash/config';
 import helmet from '@fastify/helmet';
-import { Logger } from '@nestjs/common';
 import { NestFactory, Reflector } from '@nestjs/core';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
@@ -40,6 +39,7 @@ import { RATE_LIMIT_STORE, type RateLimitStore } from './common/rate-limit/rate-
 import { apiAdapterOptions } from './infrastructure/http-adapter.js';
 import { resolveLogger } from './infrastructure/logger.js';
 import { installApiShutdown } from './infrastructure/shutdown.js';
+import { NestPinoLogger } from './infrastructure/nest-pino-logger.js';
 import {
   EXCEPTION_COUNTERS,
   HTTP_HISTOGRAMS,
@@ -87,7 +87,10 @@ async function bootstrap(): Promise<void> {
     rawBody: true,
   });
 
-  app.useLogger(new Logger());
+  // Every `new Logger(X.name)` delegates here: route Nest's logger through
+  // the shared pino instance so PII redaction applies to all of them
+  // (audit M-18). Nest's default ConsoleLogger bypassed redaction.
+  app.useLogger(new NestPinoLogger(logger));
   app.setGlobalPrefix('v1', { exclude: ['health', 'health/ready', 'health/live'] });
   // NOTE: no app.enableShutdownHooks(). installApiShutdown below is the one
   // signal handler; it awaits app.close() (which runs the same Nest

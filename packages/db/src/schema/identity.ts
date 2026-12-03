@@ -26,7 +26,16 @@ export const users = pgTable(
     status: userStatus('status').notNull().default('pending_kyc'),
     firstName: text('first_name'),
     lastName: text('last_name'),
+    /**
+     * Legacy plaintext DOB. Restricted (§8.1): the repository writes
+     * `dateOfBirthEnc` and NULLs this column; it is only read as a
+     * fallback until `db:encrypt-restricted` has backfilled every row, and
+     * is dropped by the follow-up migration (see
+     * docs/runbooks/restricted-column-encryption.md).
+     */
     dateOfBirth: date('date_of_birth'),
+    /** Envelope-encrypted DOB (context `users.date_of_birth_enc`). */
+    dateOfBirthEnc: bytea('date_of_birth_enc'),
     kycVerifiedAt: timestamp('kyc_verified_at', { withTimezone: true, mode: 'date' }),
     kycProvider: text('kyc_provider'),
     kycProviderRef: text('kyc_provider_ref'),
@@ -222,8 +231,15 @@ export const passwordResetTokens = pgTable(
   ],
 );
 
-export type User = typeof users.$inferSelect;
-export type NewUser = typeof users.$inferInsert;
+/** Raw row/insert shapes — repository-internal; include the sealed column. */
+export type UserDbRow = typeof users.$inferSelect;
+export type UserDbInsert = typeof users.$inferInsert;
+/**
+ * Public user shape. `dateOfBirth` is the decrypted plaintext; the sealed
+ * column never leaves the repository.
+ */
+export type User = Omit<UserDbRow, 'dateOfBirthEnc'>;
+export type NewUser = Omit<UserDbInsert, 'dateOfBirthEnc'>;
 
 type UserAddressDbRow = typeof userAddresses.$inferSelect;
 /**
