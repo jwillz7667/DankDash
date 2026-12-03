@@ -1,6 +1,7 @@
 /**
  * Boot-time guards and shared runtime settings for the workers process.
  */
+import { type Env, resolveDeploymentEnvironment } from '@dankdash/config';
 import { ConfigError } from '@dankdash/types';
 import { type RedisOptions } from 'ioredis';
 
@@ -10,16 +11,55 @@ import { type RedisOptions } from 'ioredis';
  * shared env checks; the workers process also refuses to start, so a
  * misconfigured deploy crash-loops loudly instead of running every other
  * cron while silently skipping state reporting.
+ *
+ * Keyed on the deployment environment, not NODE_ENV: the shared Railway
+ * service file pins NODE_ENV=production for staging and preview too.
+ * Production (explicit, or inferred from NODE_ENV when
+ * DEPLOYMENT_ENVIRONMENT is unset) must report. Any other deployment that
+ * enables Metrc must point at a sandbox host, never production Metrc, so a
+ * staging "delivery" is never filed with the state.
  */
+const METRC_HOST_SUFFIX = '.metrc.com';
+
+function isProductionMetrcHost(baseUrl: string): boolean {
+  let host: string;
+  try {
+    host = new URL(baseUrl).hostname.toLowerCase();
+  } catch {
+    // An unparseable URL cannot be proven safe; the schema already
+    // validates it as a URL, so this only guards direct callers.
+    return true;
+  }
+  return host.endsWith(METRC_HOST_SUFFIX) && !host.includes('sandbox');
+}
+
 export function assertMetrcEnabledInProduction(env: {
-  readonly NODE_ENV: string;
+  readonly NODE_ENV: Env['NODE_ENV'];
+  readonly DEPLOYMENT_ENVIRONMENT?: Env['DEPLOYMENT_ENVIRONMENT'];
   readonly ENABLE_METRC: boolean;
+  readonly METRC_API_BASE_URL: string;
 }): void {
-  if (env.NODE_ENV === 'production' && !env.ENABLE_METRC) {
+  const deployment = resolveDeploymentEnvironment(env);
+  const context = {
+    NODE_ENV: env.NODE_ENV,
+    DEPLOYMENT_ENVIRONMENT: deployment,
+    ENABLE_METRC: env.ENABLE_METRC,
+  };
+  if (deployment === 'production') {
+    if (!env.ENABLE_METRC) {
+      throw new ConfigError(
+        'CONFIG_INVALID',
+        'ENABLE_METRC must be true in production: every delivered order must be reported to Metrc',
+        context,
+      );
+    }
+    return;
+  }
+  if (env.ENABLE_METRC && isProductionMetrcHost(env.METRC_API_BASE_URL)) {
     throw new ConfigError(
       'CONFIG_INVALID',
-      'ENABLE_METRC must be true in production: every delivered order must be reported to Metrc',
-      { NODE_ENV: env.NODE_ENV, ENABLE_METRC: env.ENABLE_METRC },
+      `Non-production deployment (${deployment}) has ENABLE_METRC=true against production Metrc; point METRC_API_BASE_URL at the Metrc sandbox`,
+      { ...context, METRC_API_BASE_URL: env.METRC_API_BASE_URL },
     );
   }
 }

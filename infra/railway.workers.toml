@@ -32,5 +32,13 @@ restartPolicyType = "ALWAYS"
 numReplicas = 1
 
 [deploy.envs]
+# NODE_ENV is pinned to production for every Railway environment that uses
+# this file (staging and preview included). Guards that must only fire for
+# the real production deployment key on DEPLOYMENT_ENVIRONMENT instead
+# (audit H-5). Non-production Railway environments MUST set
+# DEPLOYMENT_ENVIRONMENT=staging (or preview) in their service variables;
+# with ENABLE_METRC=true they must also point METRC_API_BASE_URL at the
+# Metrc sandbox, or the workers refuse to boot rather than file staging
+# deliveries with the state. Unset means production.
 NODE_ENV = "production"
 ALLOW_PARTIAL_ENV = "0"
