@@ -18,7 +18,12 @@ import {
 } from '@dankdash/db';
 import { ExternalServiceError, PaymentError } from '@dankdash/types';
 import { describe, expect, it } from 'vitest';
-import { STALE_PENDING_MINUTES, runPayoutJob, type PayoutJobDeps } from './payout.job.js';
+import {
+  STALE_PENDING_MINUTES,
+  STALE_PENDING_PAGE_SIZE,
+  runPayoutJob,
+  type PayoutJobDeps,
+} from './payout.job.js';
 
 const NOW = new Date('2026-05-18T08:00:00.000Z'); // 03:00 CDT
 const DISP_A = '01935f3d-0000-7000-8000-0000000000a1';
@@ -41,6 +46,7 @@ function makePayout(overrides: Partial<Payout>): Payout {
     initiatedAt: null,
     completedAt: null,
     failureReason: null,
+    dispatchBankAccountRef: null,
     createdAt: NOW,
     updatedAt: NOW,
     ...overrides,
@@ -59,8 +65,31 @@ class FakePayouts {
   rows: Payout[] = [];
   released: Array<{ id: string; reason: string }> = [];
 
-  listStalePending = (createdBefore: Date): Promise<readonly Payout[]> =>
-    Promise.resolve(this.rows.filter((r) => r.status === 'pending' && r.createdAt < createdBefore));
+  listCalls = 0;
+
+  listStalePending = (
+    createdBefore: Date,
+    limit: number,
+    after: { readonly createdAt: Date; readonly id: string } | null = null,
+  ): Promise<readonly Payout[]> => {
+    this.listCalls += 1;
+    const key = (r: { readonly createdAt: Date; readonly id: string }): string =>
+      `${r.createdAt.toISOString()}|${r.id}`;
+    return Promise.resolve(
+      this.rows
+        .filter((r) => r.status === 'pending' && r.createdAt < createdBefore)
+        .sort((a, b) => key(a).localeCompare(key(b)))
+        .filter((r) => after === null || key(r) > key(after))
+        .slice(0, limit),
+    );
+  };
+
+  pinDispatchBankAccount = (id: string, bankAccountRef: string): Promise<Payout | null> => {
+    const row = this.rows.find((r) => r.id === id);
+    if (row?.status !== 'pending') return Promise.resolve(null);
+    row.dispatchBankAccountRef ??= bankAccountRef;
+    return Promise.resolve(row);
+  };
 
   transitionStatus = (
     id: string,
@@ -277,5 +306,97 @@ describe('runPayoutJob', () => {
 
     expect(summary.stalePending).toMatchObject({ scanned: 1, stillPending: 1, dispatched: 0 });
     expect(rig.aeropay.calls).toHaveLength(0);
+  });
+
+  it('retries a stale payout on the bank it was first sent to, not a re-linked one (M-26)', async () => {
+    const rig = build();
+    const stale = makePayout({
+      id: 'p-pinned',
+      dispatchBankAccountRef: 'ba_old_account',
+      createdAt: new Date(NOW.getTime() - 60 * 60_000),
+    });
+    rig.payouts.rows.push(stale);
+
+    const summary = await runPayoutJob({ now: NOW, deps: rig.deps });
+
+    expect(summary.stalePending).toMatchObject({ dispatched: 1 });
+    expect(rig.aeropay.calls[0]).toMatchObject({
+      bankAccountId: 'ba_old_account',
+      idempotencyKey: 'payout:p-pinned',
+    });
+  });
+
+  it('pins the bank on first dispatch so a later retry reuses it', async () => {
+    const rig = build();
+    rig.recipients.push({ recipientType: 'dispensary', recipientId: DISP_A });
+    const payout = makePayout({ id: 'p-first' });
+    rig.claims.set(DISP_A, { kind: 'created', payout, entryCount: 1 });
+    rig.aeropay.failWith = new ExternalServiceError('aeropay', 'timeout');
+
+    await runPayoutJob({ now: NOW, deps: rig.deps });
+
+    expect(payout.status).toBe('pending');
+    expect(payout.dispatchBankAccountRef).toBe('ba_disp_a');
+  });
+
+  it('treats a 422 on a retried key as indeterminate: no release, no re-pay (M-26)', async () => {
+    const rig = build();
+    const stale = makePayout({
+      id: 'p-conflict',
+      dispatchBankAccountRef: 'ba_disp_a',
+      createdAt: new Date(NOW.getTime() - 60 * 60_000),
+    });
+    rig.payouts.rows.push(stale);
+    rig.aeropay.failWith = new PaymentError(
+      'PAYMENT_DECLINED',
+      'Aeropay rejected the payment request',
+      { status: 422 },
+      402,
+    );
+
+    const summary = await runPayoutJob({ now: NOW, deps: rig.deps });
+
+    expect(summary.stalePending).toMatchObject({ stillPending: 1, failed: 0 });
+    expect(rig.payouts.released).toHaveLength(0);
+    expect(stale.status).toBe('pending');
+  });
+
+  it('still fails and releases a 422 on a payout that was never sent before', async () => {
+    const rig = build();
+    rig.payouts.rows.push(
+      makePayout({ id: 'p-new', createdAt: new Date(NOW.getTime() - 60 * 60_000) }),
+    );
+    rig.aeropay.failWith = new PaymentError('PAYMENT_DECLINED', 'bad', { status: 422 }, 402);
+
+    const summary = await runPayoutJob({ now: NOW, deps: rig.deps });
+
+    expect(summary.stalePending).toMatchObject({ failed: 1 });
+    expect(rig.payouts.released).toHaveLength(1);
+  });
+
+  it('walks every stale page so rows stuck without a bank cannot starve the rest (Workers L1)', async () => {
+    const rig = build();
+    const old = NOW.getTime() - 60 * 60_000;
+    for (let i = 0; i < STALE_PENDING_PAGE_SIZE; i += 1) {
+      rig.payouts.rows.push(
+        makePayout({
+          id: `p-nobank-${String(i).padStart(4, '0')}`,
+          recipientId: DISP_NO_BANK,
+          createdAt: new Date(old - 1_000),
+        }),
+      );
+    }
+    const behind = makePayout({ id: 'p-behind', createdAt: new Date(old) });
+    rig.payouts.rows.push(behind);
+
+    const summary = await runPayoutJob({ now: NOW, deps: rig.deps });
+
+    expect(rig.payouts.listCalls).toBe(2);
+    expect(summary.stalePending).toMatchObject({
+      scanned: STALE_PENDING_PAGE_SIZE + 1,
+      stillPending: STALE_PENDING_PAGE_SIZE,
+      dispatched: 1,
+    });
+    expect(behind.status).toBe('processing');
   });
 });

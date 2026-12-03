@@ -44,7 +44,17 @@
  * crash between `createPayout` succeeding and the status write is recovered
  * by Aeropay coalescing the retry onto the original payout. It also
  * dispatches driver cashouts created while the stub gateway was active and
- * recipients that have since linked a bank.
+ * recipients that have since linked a bank. The sweep walks every page of the
+ * stale list (keyset cursor, capped at {@link MAX_STALE_PAGES}), so rows that
+ * stay pending cannot starve the rows behind them (Workers L1).
+ *
+ * Same body on retry (M-26): before the first Aeropay call the bank account
+ * is pinned on the row (`dispatch_bank_account_ref`). Every later dispatch of
+ * that payout uses the pinned account, never the recipient's current one, so a
+ * re-linked bank cannot turn a retry into a different request under the same
+ * key. A payout that already carries a pinned account may have reached
+ * Aeropay before, so a 409/422 on it is treated as indeterminate (a possible
+ * idempotency conflict), not as a rejection that would fail and re-pay it.
  *
  * The job is a pure async function; the scheduler builds deps once and calls
  * runPayoutJob({ now: new Date(), deps }). Tests use in-memory fakes.
@@ -65,13 +75,16 @@ import {
 
 /** A `pending` payout older than this is considered abandoned and re-dispatched. */
 export const STALE_PENDING_MINUTES = 30;
+/** Page size and page cap for the stale-pending sweep. */
+export const STALE_PENDING_PAGE_SIZE = 200;
+export const MAX_STALE_PAGES = 50;
 
 export interface PayoutJobDeps {
   readonly dispensaries: Pick<DispensariesRepository, 'findById'>;
   readonly drivers: Pick<DriversRepository, 'findByUserId'>;
   readonly payouts: Pick<
     PayoutsRepository,
-    'listStalePending' | 'transitionStatus' | 'failAndRelease'
+    'listStalePending' | 'transitionStatus' | 'failAndRelease' | 'pinDispatchBankAccount'
   >;
   readonly ledger: Pick<LedgerEntriesRepository, 'listRecipientsWithUnpaidEntries'>;
   /** `claimUnpaidEntriesForPayout` bound to the pool (a transaction per call). */
@@ -237,10 +250,18 @@ async function dispatchPayout(
     recipientId: payout.recipientId,
     netCents: payout.netCents,
   };
+  // A pinned account means an earlier attempt may have sent this key.
+  const retriedKey = payout.dispatchBankAccountRef !== null;
+  const pinned = await deps.payouts.pinDispatchBankAccount(payout.id, bankAccountId);
+  if (pinned === null) {
+    log.warn(context, 'payout left pending before dispatch — another writer owns it');
+    return 'pendingRetry';
+  }
+  const pinnedBank = pinned.dispatchBankAccountRef ?? bankAccountId;
   let upstream: AeropayPayout;
   try {
     upstream = await deps.aeropay.createPayout({
-      bankAccountId,
+      bankAccountId: pinnedBank,
       amountCents: payout.netCents,
       recipientRef: `${payout.recipientType}:${payout.recipientId}`,
       ...payoutUpstreamWindow(payout),
@@ -248,13 +269,13 @@ async function dispatchPayout(
     });
   } catch (err) {
     const reason = err instanceof Error ? err.message : 'unknown Aeropay error';
-    if (isDefinitivePayoutRejection(err)) {
+    if (isDefinitivePayoutRejection(err, { retriedKey })) {
       await deps.payouts.failAndRelease(payout.id, ['pending'], reason);
       log.error({ ...context, error: reason }, 'aeropay rejected payout — failed and released');
       return 'failed';
     }
     log.warn(
-      { ...context, error: reason },
+      { ...context, error: reason, retriedKey },
       'aeropay createPayout indeterminate — left pending for the stale-pending sweep',
     );
     return 'pendingRetry';
@@ -281,31 +302,37 @@ async function sweepStalePending(
   log: Logger,
 ): Promise<PayoutJobSummary['stalePending']> {
   const cutoff = new Date(now.getTime() - STALE_PENDING_MINUTES * 60_000);
-  const rows = await deps.payouts.listStalePending(cutoff);
   const tally = { scanned: 0, dispatched: 0, failed: 0, stillPending: 0, errors: 0 };
-  for (const payout of rows) {
-    tally.scanned += 1;
-    try {
-      const bankAccountId = await resolveBankAccount(
-        deps,
-        payout.recipientType,
-        payout.recipientId,
-      );
-      if (bankAccountId === null) {
-        tally.stillPending += 1;
-        continue;
+  let after: Payout | null = null;
+  for (let page = 0; page < MAX_STALE_PAGES; page += 1) {
+    const rows = await deps.payouts.listStalePending(cutoff, STALE_PENDING_PAGE_SIZE, after);
+    for (const payout of rows) {
+      tally.scanned += 1;
+      try {
+        // A pinned account is what the first attempt used; reuse it even if
+        // the recipient has since re-linked or unlinked a bank.
+        const bankAccountId =
+          payout.dispatchBankAccountRef ??
+          (await resolveBankAccount(deps, payout.recipientType, payout.recipientId));
+        if (bankAccountId === null) {
+          tally.stillPending += 1;
+          continue;
+        }
+        const outcome = await dispatchPayout(deps, payout, bankAccountId, now, log);
+        if (outcome === 'dispatched') tally.dispatched += 1;
+        else if (outcome === 'failed') tally.failed += 1;
+        else tally.stillPending += 1;
+      } catch (err) {
+        tally.errors += 1;
+        log.error(
+          { payoutId: payout.id, err: err instanceof Error ? err.message : String(err) },
+          'stale pending payout re-dispatch failed',
+        );
       }
-      const outcome = await dispatchPayout(deps, payout, bankAccountId, now, log);
-      if (outcome === 'dispatched') tally.dispatched += 1;
-      else if (outcome === 'failed') tally.failed += 1;
-      else tally.stillPending += 1;
-    } catch (err) {
-      tally.errors += 1;
-      log.error(
-        { payoutId: payout.id, err: err instanceof Error ? err.message : String(err) },
-        'stale pending payout re-dispatch failed',
-      );
     }
+    const last = rows[rows.length - 1];
+    if (last === undefined || rows.length < STALE_PENDING_PAGE_SIZE) break;
+    after = last;
   }
   return tally;
 }

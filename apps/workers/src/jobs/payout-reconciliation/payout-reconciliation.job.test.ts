@@ -50,6 +50,7 @@ function makePayout(overrides: Partial<Payout> = {}): Payout {
     initiatedAt: OLD_INITIATED_AT,
     completedAt: null,
     failureReason: null,
+    dispatchBankAccountRef: null,
     createdAt: OLD_INITIATED_AT,
     updatedAt: OLD_INITIATED_AT,
     ...overrides,
@@ -80,6 +81,8 @@ interface UpdateCall {
 class FakePayoutsRepo {
   rows: Payout[] = [];
   updateCalls: UpdateCall[] = [];
+  /** Payouts failed through `failAndRelease` (entries returned to unpaid). */
+  releaseCalls: string[] = [];
   pageCalls = 0;
   /** Runs right before a CAS — lets a test simulate a webhook landing first. */
   beforeWrite: ((id: string) => void) | null = null;
@@ -129,7 +132,10 @@ class FakePayoutsRepo {
     id: string,
     from: readonly PayoutStatus[],
     failureReason: string,
-  ): Promise<Payout | null> => this.cas(id, from, 'failed', { failureReason });
+  ): Promise<Payout | null> => {
+    this.releaseCalls.push(id);
+    return this.cas(id, from, 'failed', { failureReason });
+  };
 }
 
 function makeLogger(): {
@@ -205,6 +211,7 @@ describe('runPayoutReconciliationJob', () => {
     expect(ctx.repo.updateCalls).toEqual([
       { id: PAYOUT_ID, status: 'failed', patch: { failureReason: 'reconciliation_failed' } },
     ]);
+    expect(ctx.repo.releaseCalls).toEqual([PAYOUT_ID]);
     expect(summary).toMatchObject({ failed: 1, completed: 0 });
   });
 
@@ -227,6 +234,8 @@ describe('runPayoutReconciliationJob', () => {
     expect(ctx.repo.updateCalls).toEqual([
       { id: PAYOUT_ID, status: 'failed', patch: { failureReason: 'reconciliation_orphan' } },
     ]);
+    // Not released: the entries stay allocated until ops confirm nothing was paid.
+    expect(ctx.repo.releaseCalls).toEqual([]);
     expect(summary).toMatchObject({ orphaned: 1, failed: 0 });
     expect(ctx.logger.error).toHaveBeenCalled();
   });

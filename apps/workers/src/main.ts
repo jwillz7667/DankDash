@@ -43,11 +43,13 @@ import {
   PartitionsRepository,
   PaymentTransactionsRepository,
   PayoutsRepository,
+  RefundsRepository,
   WebhookEventsProcessedRepository,
   assignHeldDriverEarnings,
   claimUnpaidEntriesForPayout,
   createEncryptionServiceFromBase64,
   createPoolFromEnv,
+  retryPendingRefund,
   reverseFailedOrderPayment,
 } from '@dankdash/db';
 import { DEFAULT_SCORING_PARAMS } from '@dankdash/dispatch';
@@ -190,12 +192,15 @@ async function main(): Promise<void> {
   const paymentReversalTask = schedulePaymentReversalJob(
     {
       payments: new PaymentTransactionsRepository(pool.db),
+      refunds: new RefundsRepository(pool.db),
       ledger,
       reverse: (paymentTransactionId, now) =>
         reverseFailedOrderPayment(
           { db: pool.db, gateway: aeropay },
           { paymentTransactionId, initiatedByUserId: null, now },
         ),
+      retryRefund: (refundId, now) =>
+        retryPendingRefund({ db: pool.db, gateway: aeropay }, refundId, now),
       assignHeld: (orderId, now) => assignHeldDriverEarnings(pool.db, orderId, now),
       logger,
     },

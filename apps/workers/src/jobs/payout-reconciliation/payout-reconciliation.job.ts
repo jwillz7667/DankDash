@@ -26,8 +26,13 @@
  *   - `pending` / `in_transit` → still moving; leave for a later tick
  *   - 404 (Aeropay has no such payout) → if the row has been processing
  *     longer than `orphanAfterHours` (default 24h), mark it failed with
- *     reason `reconciliation_orphan` and log loudly; otherwise leave it
- *     (Aeropay read-after-write lag).
+ *     reason `reconciliation_orphan` WITHOUT releasing its ledger entries,
+ *     and log an `ALERT payout.reconcile_orphan` line for ops review;
+ *     otherwise leave it (Aeropay read-after-write lag). The row carries an
+ *     upstream ref, so Aeropay accepted it once: a 404 is an anomaly, not
+ *     proof the money did not move, and auto-releasing the entries would let
+ *     the next run pay them again under a new key (M-26). Ops release the
+ *     entries by hand once they confirm nothing was paid.
  *
  * Per-row failures (transient Aeropay 5xx, an update that lost a race) are
  * caught, counted, and logged — one bad payout never aborts the run.
@@ -40,9 +45,10 @@
  * Writes (Workers L1): the terminal transition is a compare-and-set
  * (`WHERE status = 'processing'`) instead of read-then-write, so a webhook
  * landing between the read and the write cannot be clobbered. A failed payout
- * goes through `failAndRelease`, which also returns its ledger entries to the
- * recipient's unpaid balance (and reverses a failed cashout's debit) so the
- * next payout run pays them.
+ * that Aeropay reports `failed` goes through `failAndRelease`, which also
+ * returns its ledger entries to the recipient's unpaid balance (and reverses
+ * a failed cashout's debit) so the next payout run pays them. An orphan does
+ * not (see above).
  *
  * The job is a single pure async function. The scheduler builds deps once
  * and calls `runPayoutReconciliationJob({ now: new Date(), deps })` per
@@ -66,9 +72,9 @@ export const DEFAULT_STUCK_AFTER_MINUTES = 15;
  * How long a `processing` payout that Aeropay does not recognize (404)
  * must persist before we declare it an orphan and fail it. Absorbs
  * Aeropay's read-after-write lag on a freshly-created payout while still
- * bounding how long a genuinely-lost payout stays stuck. Failing an orphan
- * frees the recipient's earnings for the next payout run / instant cashout
- * (a `failed` payout is excluded from `sumOutstandingFor`).
+ * bounding how long a genuinely-lost payout stays stuck. An orphan is failed
+ * but keeps its ledger allocations, so its earnings are not re-paid until ops
+ * confirm the transfer never happened.
  */
 export const DEFAULT_ORPHAN_AFTER_HOURS = 24;
 
@@ -250,8 +256,10 @@ async function reconcileOne(
       // declared lost.
       const initiatedAt = payout.initiatedAt;
       if (initiatedAt !== null && initiatedAt <= orphanBefore) {
-        const applied = await applyTerminal(deps, payout, 'failed', now, 'reconciliation_orphan');
-        if (applied) {
+        const applied = await deps.payouts.transitionStatus(payout.id, ['processing'], 'failed', {
+          failureReason: 'reconciliation_orphan',
+        });
+        if (applied !== null) {
           log.error(
             {
               event: 'payout.reconcile.orphan',
@@ -259,7 +267,7 @@ async function reconcileOne(
               aeropayPayoutRef,
               initiatedAt: initiatedAt.toISOString(),
             },
-            'payout is unknown to Aeropay past the orphan threshold — marked failed',
+            'ALERT payout.reconcile_orphan: payout is unknown to Aeropay past the orphan threshold — marked failed, entries kept allocated for ops review',
           );
           return 'orphaned';
         }

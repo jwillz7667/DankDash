@@ -19,8 +19,10 @@ describe('schedulePaymentReversalJob', () => {
 
     schedulePaymentReversalJob({
       payments: {} as never,
+      refunds: {} as never,
       ledger: {} as never,
       reverse: (() => Promise.resolve({ kind: 'nothing_to_refund' })) as never,
+      retryRefund: (() => Promise.resolve({ kind: 'not_pending' })) as never,
       assignHeld: (() => Promise.resolve(0)) as never,
       logger: { error: vi.fn(), info: vi.fn(), warn: vi.fn(), child: () => ({}) } as never,
     });
