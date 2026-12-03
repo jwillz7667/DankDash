@@ -449,7 +449,7 @@ describe('runMetrcReportingJob — happy path', () => {
   });
 });
 
-describe('runMetrcReportingJob — failure taxonomy (audit C-3, M-10)', () => {
+describe('runMetrcReportingJob — failure taxonomy (audit C-3, M-27)', () => {
   it.each([
     ['connect', null],
     ['retryable_status', null],

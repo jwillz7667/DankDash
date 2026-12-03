@@ -1,5 +1,5 @@
 /**
- * Failure taxonomy + v2 list contract coverage (audit C-3, M-10, M-27).
+ * Failure taxonomy + v2 list contract coverage (audit C-3, M-27).
  *
  * The worker relies on `failureKind` to decide between "retry now",
  * "look the receipt up before re-POSTing" and "give up"; these tests pin

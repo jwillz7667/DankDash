@@ -1,6 +1,6 @@
 /**
  * Metrc reporting worker — Phase 11.3, hardened by the 2026-12-02 audit
- * (C-3, H-6, H-6b, H-9, M-10, L-6).
+ * (C-3, H-6, H-6b, H-9, M-27, L-6).
  *
  * Tick contract: up to `claimLimit` times, claim ONE due `pending` row
  * (`claimNextDue` stamps a fresh lease token and pushes `next_retry_at`
@@ -351,7 +351,7 @@ async function processOne(
 
   // A previous attempt may have landed in Metrc without us seeing the
   // answer. Look before re-POSTing: a second POST would create a second
-  // receipt and double-deduct the packages (audit C-3 / M-10).
+  // receipt and double-deduct the packages (audit C-3 / M-27).
   if (row.outcomeUnknownSince !== null) {
     let existing: MetrcReceipt | null;
     try {
