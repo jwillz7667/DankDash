@@ -183,6 +183,39 @@ Migration `0000_init.sql` is idempotent about these (`CREATE EXTENSION
 IF NOT EXISTS`), so re-running migrations against a fresh Postgres also
 works.
 
+## Database migrations
+
+Migrations are **not** run automatically by any deploy: no service has a
+`preDeployCommand`, and the API, workers and realtime containers never
+call the migration runner at boot. Every release that adds a file under
+`packages/db/src/migrations/` needs this manual step, run **before** the
+services that depend on the new schema go live (Railway's "Wait for CI"
+gate does not cover it):
+
+```bash
+# 1. Inspect: lists every journal entry as applied / pending / orphaned
+#    and exits 1 on content drift or on applied rows missing from the
+#    journal. Fix those before going further.
+railway run --service @dankdash/api -- pnpm --filter @dankdash/db migrate:status
+
+# 2. Apply pending migrations (advisory-locked; safe if two operators race).
+railway run --service @dankdash/api -- pnpm --filter @dankdash/db migrate
+```
+
+Run it with the owner-role connection string (`dankdash_owner`, see
+"Database roles" above), not the app role: the app role has DML only.
+
+The runner refuses a pending migration whose index sorts below one that
+is already applied (`MIGRATION_OUT_OF_ORDER`), which is what a late-merged
+branch with a stale number looks like. Renumber the file after the
+current head. Only when the migration is confirmed independent of
+everything applied after it, re-run with
+`DANKDASH_MIGRATIONS_ALLOW_OUT_OF_ORDER=1`.
+
+Rollback (`pnpm --filter @dankdash/db migrate:rollback`) undoes the most
+recently **applied** migration (by `applied_at`) using its `.down.sql`,
+one migration per invocation.
+
 ## Useful commands
 
 ```bash

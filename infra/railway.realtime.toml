@@ -22,13 +22,17 @@ watchPatterns = [
 ]
 
 [deploy]
-# Socket.io connections are sticky — Railway's TCP proxy handles
-# session affinity, so multi-replica is safe now that the Redis pub/sub
-# adapter is wired (apps/realtime/src/io/redis-adapter.ts). Kept at one
-# replica until there is load to justify scaling out (and note: >1
-# replica requires the Railway Pro plan — Hobby caps at a single
-# instance). The /health probe is dependency-free; /health/ready pings
-# Redis but is intentionally NOT the deploy gate.
+# Railway does NOT provide sticky sessions / session affinity (audit I-1
+# corrected an earlier claim that its TCP proxy did). Socket.io's HTTP
+# long-polling transport needs every request of a session to reach the
+# same replica, so this service runs exactly one replica. Scaling out is
+# only safe while every client connects websocket-only (the portal sets
+# `transports: ['websocket']`, the iOS client sets `.forceWebsockets(true)`)
+# and the server is restricted to the websocket transport too; the Redis
+# pub/sub adapter (apps/realtime/src/io/redis-adapter.ts) then fans
+# broadcasts out across replicas. >1 replica also needs the Railway Pro
+# plan (Hobby caps at one instance). The /health probe is dependency-free;
+# /health/ready pings Redis but is intentionally NOT the deploy gate.
 healthcheckPath = "/health"
 healthcheckTimeout = 30
 restartPolicyType = "ON_FAILURE"
