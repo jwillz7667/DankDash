@@ -19,11 +19,24 @@
  * `@CurrentUser()` is the only scope needed, identical to the cashout
  * controller.
  */
-import { Body, Controller, Get, HttpCode, HttpStatus, Post, UseGuards } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  HttpCode,
+  HttpStatus,
+  Inject,
+  Post,
+  UseGuards,
+} from '@nestjs/common';
 import { RateLimit } from '../../common/decorators/rate-limit.decorator.js';
 import { CurrentUser } from '../auth/decorators/current-user.decorator.js';
 import { Roles } from '../auth/decorators/roles.decorator.js';
 import { RolesGuard } from '../auth/guards/roles.guard.js';
+import {
+  BANK_LINK_RETURN_URL_POLICY,
+  type BankLinkReturnUrlPolicy,
+} from './bank-link-return-url.policy.js';
 import { DriverBankLinkService } from './driver-bank-link.service.js';
 import { StartDriverBankLinkRequestDto } from './dto/index.js';
 import type { DriverBankAccountStatusResponse, StartDriverBankLinkResponse } from './dto/index.js';
@@ -33,7 +46,10 @@ import type { AuthenticatedUser } from '../auth/guards/auth-types.js';
 @UseGuards(RolesGuard)
 @Roles('driver')
 export class DriverPayoutAccountController {
-  constructor(private readonly service: DriverBankLinkService) {}
+  constructor(
+    private readonly service: DriverBankLinkService,
+    @Inject(BANK_LINK_RETURN_URL_POLICY) private readonly returnUrls: BankLinkReturnUrlPolicy,
+  ) {}
 
   @Post('link')
   @HttpCode(HttpStatus.CREATED)
@@ -42,7 +58,9 @@ export class DriverPayoutAccountController {
     @CurrentUser() user: AuthenticatedUser,
     @Body() body: StartDriverBankLinkRequestDto,
   ): Promise<StartDriverBankLinkResponse> {
-    return this.service.startLink(user.userId, body.returnUrl);
+    // L-22: DankDasher returns to checkout-web's linked page, like the consumer app.
+    const returnUrl = this.returnUrls.checkoutReturnUrl(body.returnUrl);
+    return this.service.startLink(user.userId, returnUrl);
   }
 
   @Get()

@@ -98,6 +98,15 @@ Socket.io server reflects any request origin, so set it to the portal's
 production origin(s) before launch; the JWT handshake is the primary
 gate but the origin allow-list is defense in depth.
 
+The API also needs the public client origins it lets Aeropay redirect to
+after a hosted bank-link flow (audit L-22): `CHECKOUT_BASE_URL` (default
+`https://app.dankdash.com`; consumer and driver links must return to its
+`/payment-methods/linked` page) and `PORTAL_BASE_URL` (default
+`https://dankdash.business`; dispensary links must return to its `/payouts`
+page). Any other `returnUrl` is refused with 422 `VALIDATION_FAILED`.
+Production requires https on exactly these origins and refuses a localhost
+value at boot; other environments also accept localhost return URLs.
+
 ### Database roles (row-level security)
 
 The `${{postgis.DATABASE_URL}}` reference above connects as Railway's

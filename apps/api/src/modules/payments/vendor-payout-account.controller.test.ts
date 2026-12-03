@@ -4,7 +4,9 @@
  * @CurrentDispensary() VendorContext and the request body thread to the
  * service unmodified and the responses come back untouched.
  */
+import { ValidationError } from '@dankdash/types';
 import { describe, expect, it } from 'vitest';
+import { BankLinkReturnUrlPolicy } from './bank-link-return-url.policy.js';
 import { VendorPayoutAccountController } from './vendor-payout-account.controller.js';
 import type { DispensaryBankLinkService } from './dispensary-bank-link.service.js';
 import type {
@@ -19,6 +21,12 @@ const CTX: VendorContext = {
   staffRole: 'owner',
   staffMemberId: '01935f3d-0000-7000-8000-0000000000a1',
 };
+
+const RETURN_URLS = new BankLinkReturnUrlPolicy({
+  checkoutBaseUrl: 'https://app.dankdash.com',
+  portalBaseUrl: 'https://dankdash.business',
+  nodeEnv: 'production',
+});
 
 const START_RESPONSE: StartDispensaryBankLinkResponse = {
   link: {
@@ -49,16 +57,28 @@ describe('VendorPayoutAccountController', () => {
     const svc = new FakeDispensaryBankLinkService();
     const controller = new VendorPayoutAccountController(
       svc as unknown as DispensaryBankLinkService,
+      RETURN_URLS,
     );
 
     const res = await controller.startLink(CTX, {
-      returnUrl: 'https://portal.dankdash.com/payouts/bank/return',
+      returnUrl: 'https://dankdash.business/payouts',
     });
 
     expect(res).toBe(START_RESPONSE);
-    expect(svc.startCalls).toEqual([
-      { ctx: CTX, returnUrl: 'https://portal.dankdash.com/payouts/bank/return' },
-    ]);
+    expect(svc.startCalls).toEqual([{ ctx: CTX, returnUrl: 'https://dankdash.business/payouts' }]);
+  });
+
+  it('startLink refuses a returnUrl off the portal payouts page (L-22)', () => {
+    const svc = new FakeDispensaryBankLinkService();
+    const controller = new VendorPayoutAccountController(
+      svc as unknown as DispensaryBankLinkService,
+      RETURN_URLS,
+    );
+
+    expect(() =>
+      controller.startLink(CTX, { returnUrl: 'https://app.dankdash.com/payouts' }),
+    ).toThrow(ValidationError);
+    expect(svc.startCalls).toEqual([]);
   });
 
   it('getStatus forwards the vendor context and returns the status', async () => {
@@ -66,6 +86,7 @@ describe('VendorPayoutAccountController', () => {
     svc.nextStatus = { linked: true };
     const controller = new VendorPayoutAccountController(
       svc as unknown as DispensaryBankLinkService,
+      RETURN_URLS,
     );
 
     const res = await controller.getStatus(CTX);

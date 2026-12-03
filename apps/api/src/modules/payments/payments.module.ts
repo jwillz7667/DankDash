@@ -82,6 +82,10 @@ import { OrderTransitionService } from '../orders/order-transition.service.js';
 import { OrdersModule } from '../orders/orders.module.js';
 import { AdminRefundsController } from './admin-refunds.controller.js';
 import { AeropayWebhookController } from './aeropay-webhook.controller.js';
+import {
+  BANK_LINK_RETURN_URL_POLICY,
+  BankLinkReturnUrlPolicy,
+} from './bank-link-return-url.policy.js';
 import { DispensaryBankLinkService } from './dispensary-bank-link.service.js';
 import { DriverBankLinkService } from './driver-bank-link.service.js';
 import { DriverPayoutAccountController } from './driver-payout-account.controller.js';
@@ -337,7 +341,19 @@ const paymentReversalListenerProvider: FactoryProvider<PaymentReversalListener> 
   ): PaymentReversalListener => new PaymentReversalListener(db, payments, client, events),
 };
 
+const bankLinkReturnUrlPolicyProvider: FactoryProvider<BankLinkReturnUrlPolicy> = {
+  provide: BANK_LINK_RETURN_URL_POLICY,
+  inject: [ConfigService],
+  useFactory: (config: ConfigService): BankLinkReturnUrlPolicy =>
+    new BankLinkReturnUrlPolicy({
+      checkoutBaseUrl: config.getOrThrow<string>('CHECKOUT_BASE_URL'),
+      portalBaseUrl: config.getOrThrow<string>('PORTAL_BASE_URL'),
+      nodeEnv: config.getOrThrow<string>('NODE_ENV'),
+    }),
+};
+
 const providers: Provider[] = [
+  bankLinkReturnUrlPolicyProvider,
   tokenCacheProvider,
   httpClientProvider,
   authProvider,

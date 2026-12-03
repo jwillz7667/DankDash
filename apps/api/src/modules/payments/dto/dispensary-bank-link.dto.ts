@@ -19,9 +19,9 @@
  * not travel to the browser, mirroring how vendor settings surfaces
  * `hasAeropayAccount` rather than the ref itself.
  *
- * `returnUrl` is required and must be an absolute URL so a misconfigured
- * portal cannot ship a relative path into Aeropay's redirect handling —
- * same validation the consumer link DTO applies.
+ * `returnUrl` is required and must be an absolute URL. The controller then
+ * requires the portal's `/payouts` page on the PORTAL_BASE_URL origin
+ * (BankLinkReturnUrlPolicy, audit L-22) and answers 422 otherwise.
  */
 import { createZodDto } from 'nestjs-zod';
 import { z } from 'zod';

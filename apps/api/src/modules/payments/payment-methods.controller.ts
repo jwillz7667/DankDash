@@ -30,6 +30,7 @@ import {
   Get,
   HttpCode,
   HttpStatus,
+  Inject,
   Param,
   ParseUUIDPipe,
   Patch,
@@ -40,6 +41,10 @@ import { RateLimit } from '../../common/decorators/rate-limit.decorator.js';
 import { CurrentUser } from '../auth/decorators/current-user.decorator.js';
 import { Roles } from '../auth/decorators/roles.decorator.js';
 import { RolesGuard } from '../auth/guards/roles.guard.js';
+import {
+  BANK_LINK_RETURN_URL_POLICY,
+  type BankLinkReturnUrlPolicy,
+} from './bank-link-return-url.policy.js';
 import { LinkAeropayRequestDto, SetDefaultPaymentMethodRequestDto } from './dto/index.js';
 import { PaymentMethodsService } from './payment-methods.service.js';
 import type {
@@ -53,7 +58,10 @@ import type { AuthenticatedUser } from '../auth/guards/auth-types.js';
 @UseGuards(RolesGuard)
 @Roles('customer', 'admin', 'superadmin')
 export class PaymentMethodsController {
-  constructor(private readonly service: PaymentMethodsService) {}
+  constructor(
+    private readonly service: PaymentMethodsService,
+    @Inject(BANK_LINK_RETURN_URL_POLICY) private readonly returnUrls: BankLinkReturnUrlPolicy,
+  ) {}
 
   @Get()
   @RateLimit({ name: 'payment-methods-list', tracker: 'user', limit: 120, windowMs: 60_000 })
@@ -68,7 +76,9 @@ export class PaymentMethodsController {
     @CurrentUser() user: AuthenticatedUser,
     @Body() body: LinkAeropayRequestDto,
   ): Promise<LinkAeropayResponse> {
-    return this.service.linkAeropay(user.userId, body.returnUrl);
+    // L-22: only checkout-web's linked page on CHECKOUT_BASE_URL (422 otherwise).
+    const returnUrl = this.returnUrls.checkoutReturnUrl(body.returnUrl);
+    return this.service.linkAeropay(user.userId, returnUrl);
   }
 
   @Patch(':id')

@@ -50,6 +50,12 @@ export const EnvSchema = z
     // The handoff token is single-shot with a tight TTL; 5 minutes is the
     // Apple-spec-aligned default (one cold-start + one retry budget).
     CHECKOUT_BASE_URL: z.string().url().default('https://app.dankdash.com'),
+    // Public origin of the vendor portal (Vercel). The API only lets Aeropay
+    // send a dispensary bank link back to `${PORTAL_BASE_URL origin}/payouts`
+    // (audit L-22); consumer and driver links must return to
+    // `${CHECKOUT_BASE_URL origin}/payment-methods/linked`. Outside
+    // production, localhost return URLs are also accepted for local builds.
+    PORTAL_BASE_URL: z.string().url().default('https://dankdash.business'),
     CHECKOUT_HANDOFF_TTL_SECONDS: positiveInt.default(300),
     PASSWORD_PEPPER: z.string().min(32, 'PASSWORD_PEPPER must be at least 32 bytes'),
 

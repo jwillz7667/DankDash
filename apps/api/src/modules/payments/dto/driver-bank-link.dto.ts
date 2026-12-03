@@ -20,9 +20,10 @@
  * `aeropay_account_ref` is a Restricted bank reference (spec §8.1) and must
  * not leave the API, mirroring the dispensary status surface.
  *
- * `returnUrl` is required and must be an absolute URL so a misconfigured
- * client cannot ship a relative path into Aeropay's redirect handling — same
- * validation the consumer + dispensary link DTOs apply.
+ * `returnUrl` is required and must be an absolute URL. The controller then
+ * requires checkout-web's `/payment-methods/linked` page on the
+ * CHECKOUT_BASE_URL origin, like the consumer link (BankLinkReturnUrlPolicy,
+ * audit L-22), and answers 422 otherwise.
  */
 import { createZodDto } from 'nestjs-zod';
 import { z } from 'zod';

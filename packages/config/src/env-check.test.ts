@@ -73,13 +73,15 @@ describe('checkProductionStrict', () => {
     expect(findIssue(issues, 'NODE_ENV')).toBeDefined();
   });
 
-  it('flags localhost DATABASE_URL / REDIS_URL / CHECKOUT_BASE_URL', () => {
+  it('flags localhost DATABASE_URL / REDIS_URL / CHECKOUT_BASE_URL / PORTAL_BASE_URL', () => {
     const issues = checkProductionStrict({
       ...VALID_PROD_BASE,
       DATABASE_URL: 'postgres://localhost:5432/dankdash',
       REDIS_URL: 'redis://127.0.0.1:6379',
       CHECKOUT_BASE_URL: 'http://localhost:3000',
+      PORTAL_BASE_URL: 'http://localhost:3000',
     });
+    expect(findIssue(issues, 'PORTAL_BASE_URL')).toBeDefined();
     expect(findIssue(issues, 'DATABASE_URL')).toBeDefined();
     expect(findIssue(issues, 'REDIS_URL')).toBeDefined();
     expect(findIssue(issues, 'CHECKOUT_BASE_URL')).toBeDefined();

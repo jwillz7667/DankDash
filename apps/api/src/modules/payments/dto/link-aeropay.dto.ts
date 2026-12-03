@@ -11,11 +11,10 @@
  * `payment_methods` row from `pending` to `active` once Aeropay confirms
  * the link (`bank_account.linked`).
  *
- * `returnUrl` is required and must be an absolute URL — letting the client
- * choose it keeps the API agnostic about the consumer surface (iOS deep
- * link, web checkout page, vendor portal admin tool). Validation here
- * rejects relative URLs and protocol-relative paths so a misconfigured
- * client can't ship a 4xx into Aeropay.
+ * `returnUrl` is required and must be an absolute URL. The schema only
+ * checks the shape; the controller then requires checkout-web's
+ * `/payment-methods/linked` page on the CHECKOUT_BASE_URL origin
+ * (BankLinkReturnUrlPolicy, audit L-22) and answers 422 otherwise.
  *
  * Only one Aeropay link can be in flight per user at a time — the service
  * surfaces a 409 if the user already has an `aeropay_ach` row in `pending`

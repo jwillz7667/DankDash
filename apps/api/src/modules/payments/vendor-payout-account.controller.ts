@@ -23,12 +23,25 @@
  * `vendor/payouts/:id` param route on VendorPayoutsController; Fastify's
  * router resolves the static segments first, so there is no collision.
  */
-import { Body, Controller, Get, HttpCode, HttpStatus, Post, UseGuards } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  HttpCode,
+  HttpStatus,
+  Inject,
+  Post,
+  UseGuards,
+} from '@nestjs/common';
 import { RateLimit } from '../../common/decorators/rate-limit.decorator.js';
 import { Roles } from '../auth/decorators/roles.decorator.js';
 import { RolesGuard } from '../auth/guards/roles.guard.js';
 import { CurrentDispensary } from '../listings/vendor/current-dispensary.decorator.js';
 import { VendorContextGuard } from '../listings/vendor/vendor-context.guard.js';
+import {
+  BANK_LINK_RETURN_URL_POLICY,
+  type BankLinkReturnUrlPolicy,
+} from './bank-link-return-url.policy.js';
 import { DispensaryBankLinkService } from './dispensary-bank-link.service.js';
 import { StartDispensaryBankLinkRequestDto } from './dto/index.js';
 import type {
@@ -41,7 +54,10 @@ import type { VendorContext } from '../listings/vendor/vendor-context.types.js';
 @UseGuards(VendorContextGuard, RolesGuard)
 @Roles('manager', 'owner', 'admin', 'superadmin')
 export class VendorPayoutAccountController {
-  constructor(private readonly service: DispensaryBankLinkService) {}
+  constructor(
+    private readonly service: DispensaryBankLinkService,
+    @Inject(BANK_LINK_RETURN_URL_POLICY) private readonly returnUrls: BankLinkReturnUrlPolicy,
+  ) {}
 
   @Post('link')
   @HttpCode(HttpStatus.CREATED)
@@ -50,7 +66,9 @@ export class VendorPayoutAccountController {
     @CurrentDispensary() ctx: VendorContext,
     @Body() body: StartDispensaryBankLinkRequestDto,
   ): Promise<StartDispensaryBankLinkResponse> {
-    return this.service.startLink(ctx, body.returnUrl);
+    // L-22: only the portal's payouts page on PORTAL_BASE_URL (422 otherwise).
+    const returnUrl = this.returnUrls.portalReturnUrl(body.returnUrl);
+    return this.service.startLink(ctx, returnUrl);
   }
 
   @Get()

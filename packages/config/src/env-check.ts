@@ -115,6 +115,15 @@ export function checkProductionStrict(env: Readonly<Record<string, unknown>>): r
     });
   }
 
+  const portalBaseUrl = readString(env, 'PORTAL_BASE_URL');
+  if (portalBaseUrl !== undefined && isBannedHost(portalBaseUrl)) {
+    issues.push({
+      path: 'PORTAL_BASE_URL',
+      message:
+        'must not point at localhost in production; dispensary bank links return to this origin',
+    });
+  }
+
   const logLevel = readString(env, 'LOG_LEVEL') ?? 'info';
   if (PROD_BANNED_LOG_LEVELS.includes(logLevel)) {
     issues.push({

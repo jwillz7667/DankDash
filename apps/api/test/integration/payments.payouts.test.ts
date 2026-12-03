@@ -181,12 +181,12 @@ describe('dispensary payouts — bank linking + completion webhooks', () => {
       method: 'POST',
       url: '/v1/vendor/payouts/bank-account/link',
       headers,
-      payload: { returnUrl: 'https://portal.dankdash.com/payouts' },
+      payload: { returnUrl: 'https://dankdash.business/payouts' },
     });
     expect(start.statusCode, start.body).toBe(201);
     expect(start.json<StartBody>().link.hostedUrl).toBe('https://link.aeropay.com/session/int_1');
     expect(aeropay.linkCalls).toEqual([
-      { customerRef: `dispensary:${MPLS}`, returnUrl: 'https://portal.dankdash.com/payouts' },
+      { customerRef: `dispensary:${MPLS}`, returnUrl: 'https://dankdash.business/payouts' },
     ]);
 
     // Aeropay confirms the link via webhook; getBankAccount echoes the ns ref.
@@ -212,6 +212,30 @@ describe('dispensary payouts — bank linking + completion webhooks', () => {
       headers,
     });
     expect(after.json<StatusBody>().linked).toBe(true);
+  });
+
+  it('refuses a dispensary bank link that would return off the portal payouts page (L-22)', async () => {
+    const ownerToken = signTokenFor(app, { userId: SEED_IDS.user.mplsOwner, role: 'owner' });
+    const headers = {
+      ...bearer(ownerToken),
+      'x-dispensary-id': MPLS,
+      'content-type': 'application/json',
+    };
+    for (const returnUrl of [
+      'https://evil.example/payouts',
+      'https://dankdash.business/settings',
+      'http://dankdash.business/payouts',
+    ]) {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/v1/vendor/payouts/bank-account/link',
+        headers,
+        payload: { returnUrl },
+      });
+      expect(res.statusCode, returnUrl).toBe(422);
+      expect(res.json<{ error: { code: string } }>().error.code).toBe('VALIDATION_FAILED');
+    }
+    expect(aeropay.linkCalls).toEqual([]);
   });
 
   it('rejects a budtender from the bank-account surface (role gate)', async () => {

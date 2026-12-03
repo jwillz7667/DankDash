@@ -4,7 +4,9 @@
  * @CurrentUser claim's userId reaches the service and the DTO body
  * threads through unmodified.
  */
+import { ValidationError } from '@dankdash/types';
 import { describe, expect, it } from 'vitest';
+import { BankLinkReturnUrlPolicy } from './bank-link-return-url.policy.js';
 import { PaymentMethodsController } from './payment-methods.controller.js';
 import type {
   LinkAeropayResponse,
@@ -19,6 +21,12 @@ const USER: AuthenticatedUser = {
   sessionId: '01935f3d-0000-7000-8000-000000000099',
   role: 'customer',
 };
+
+const RETURN_URLS = new BankLinkReturnUrlPolicy({
+  checkoutBaseUrl: 'https://app.dankdash.com',
+  portalBaseUrl: 'https://dankdash.business',
+  nodeEnv: 'production',
+});
 
 const LIST_RESPONSE: ListPaymentMethodsResponse = { paymentMethods: [] };
 const LINK_RESPONSE: LinkAeropayResponse = {
@@ -89,7 +97,10 @@ class FakePaymentMethodsService {
 describe('PaymentMethodsController', () => {
   it('list threads userId from @CurrentUser to the service', async () => {
     const svc = new FakePaymentMethodsService();
-    const controller = new PaymentMethodsController(svc as unknown as PaymentMethodsService);
+    const controller = new PaymentMethodsController(
+      svc as unknown as PaymentMethodsService,
+      RETURN_URLS,
+    );
 
     const res = await controller.list(USER);
 
@@ -99,21 +110,40 @@ describe('PaymentMethodsController', () => {
 
   it('link forwards body.returnUrl and userId to the service', async () => {
     const svc = new FakePaymentMethodsService();
-    const controller = new PaymentMethodsController(svc as unknown as PaymentMethodsService);
+    const controller = new PaymentMethodsController(
+      svc as unknown as PaymentMethodsService,
+      RETURN_URLS,
+    );
 
     const res = await controller.link(USER, {
-      returnUrl: 'https://app.dankdash.com/link/return',
+      returnUrl: 'https://app.dankdash.com/payment-methods/linked',
     });
 
     expect(res).toBe(LINK_RESPONSE);
     expect(svc.calls.link).toEqual([
-      { userId: USER.userId, returnUrl: 'https://app.dankdash.com/link/return' },
+      { userId: USER.userId, returnUrl: 'https://app.dankdash.com/payment-methods/linked' },
     ]);
+  });
+
+  it('link refuses an off-origin returnUrl before calling the service (L-22)', () => {
+    const svc = new FakePaymentMethodsService();
+    const controller = new PaymentMethodsController(
+      svc as unknown as PaymentMethodsService,
+      RETURN_URLS,
+    );
+
+    expect(() =>
+      controller.link(USER, { returnUrl: 'https://evil.example/payment-methods/linked' }),
+    ).toThrow(ValidationError);
+    expect(svc.calls.link).toEqual([]);
   });
 
   it('delete forwards the path param and userId to the service', async () => {
     const svc = new FakePaymentMethodsService();
-    const controller = new PaymentMethodsController(svc as unknown as PaymentMethodsService);
+    const controller = new PaymentMethodsController(
+      svc as unknown as PaymentMethodsService,
+      RETURN_URLS,
+    );
 
     await controller.delete(USER, '01935f3d-0000-7000-8000-000000000aaa');
 
@@ -124,7 +154,10 @@ describe('PaymentMethodsController', () => {
 
   it('setDefault forwards the path param and userId, returning the envelope', async () => {
     const svc = new FakePaymentMethodsService();
-    const controller = new PaymentMethodsController(svc as unknown as PaymentMethodsService);
+    const controller = new PaymentMethodsController(
+      svc as unknown as PaymentMethodsService,
+      RETURN_URLS,
+    );
 
     const res = await controller.setDefault(USER, '01935f3d-0000-7000-8000-000000000aaa', {
       isDefault: true,

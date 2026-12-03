@@ -4,7 +4,9 @@
  * @CurrentUser() principal's userId and the request body thread to the
  * service unmodified and the responses come back untouched.
  */
+import { ValidationError } from '@dankdash/types';
 import { describe, expect, it } from 'vitest';
+import { BankLinkReturnUrlPolicy } from './bank-link-return-url.policy.js';
 import { DriverPayoutAccountController } from './driver-payout-account.controller.js';
 import type { DriverBankLinkService } from './driver-bank-link.service.js';
 import type { DriverBankAccountStatusResponse, StartDriverBankLinkResponse } from './dto/index.js';
@@ -16,6 +18,12 @@ const PRINCIPAL: AuthenticatedUser = {
   sessionId: '01935f3d-0000-7000-8000-000000000802',
   role: 'driver',
 };
+
+const RETURN_URLS = new BankLinkReturnUrlPolicy({
+  checkoutBaseUrl: 'https://app.dankdash.com',
+  portalBaseUrl: 'https://dankdash.business',
+  nodeEnv: 'production',
+});
 
 const START_RESPONSE: StartDriverBankLinkResponse = {
   link: {
@@ -44,25 +52,44 @@ class FakeDriverBankLinkService {
 describe('DriverPayoutAccountController', () => {
   it('startLink forwards the principal userId + returnUrl and returns the session', async () => {
     const svc = new FakeDriverBankLinkService();
-    const controller = new DriverPayoutAccountController(svc as unknown as DriverBankLinkService);
+    const controller = new DriverPayoutAccountController(
+      svc as unknown as DriverBankLinkService,
+      RETURN_URLS,
+    );
 
     const res = await controller.startLink(PRINCIPAL, {
-      returnUrl: 'https://dasher.dankdash.com/payouts/bank/return',
+      returnUrl: 'https://app.dankdash.com/payment-methods/linked',
     });
 
     expect(res).toBe(START_RESPONSE);
     expect(svc.startCalls).toEqual([
       {
         driverUserId: DRIVER_USER_ID,
-        returnUrl: 'https://dasher.dankdash.com/payouts/bank/return',
+        returnUrl: 'https://app.dankdash.com/payment-methods/linked',
       },
     ]);
+  });
+
+  it('startLink refuses a returnUrl off the checkout linked page (L-22)', () => {
+    const svc = new FakeDriverBankLinkService();
+    const controller = new DriverPayoutAccountController(
+      svc as unknown as DriverBankLinkService,
+      RETURN_URLS,
+    );
+
+    expect(() =>
+      controller.startLink(PRINCIPAL, { returnUrl: 'https://dasher.dankdash.com/payouts' }),
+    ).toThrow(ValidationError);
+    expect(svc.startCalls).toEqual([]);
   });
 
   it('getStatus forwards the principal userId and returns the status', async () => {
     const svc = new FakeDriverBankLinkService();
     svc.nextStatus = { linked: true };
-    const controller = new DriverPayoutAccountController(svc as unknown as DriverBankLinkService);
+    const controller = new DriverPayoutAccountController(
+      svc as unknown as DriverBankLinkService,
+      RETURN_URLS,
+    );
 
     const res = await controller.getStatus(PRINCIPAL);
 
