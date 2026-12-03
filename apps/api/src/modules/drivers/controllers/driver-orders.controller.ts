@@ -42,6 +42,7 @@ import {
   DriverDeliveryConfirmRequestDto,
   DriverDepartRequestDto,
   DriverPickupConfirmRequestDto,
+  DriverReturnToStoreRequestDto,
   type DriverCancelDeliveryResponse,
   type DriverOrderDetailResponse,
 } from '../dto/index.js';
@@ -121,6 +122,21 @@ export class DriverOrdersController {
     @Body() body: DriverDeliveryConfirmRequestDto,
   ): Promise<DriverOrderDetailResponse> {
     return this.driverOrders.confirmDelivery(user.userId, id, body);
+  }
+
+  /**
+   * Return the product to the dispensary (audit H-12): `DRIVER_RETURNED`
+   * → `returned_to_store`. The exit for a failed / exhausted ID scan or a
+   * handoff the sale window closed on. Frees the driver and restocks.
+   */
+  @Post(':id/return')
+  @RateLimit({ name: 'driver-return', tracker: 'user', limit: 30, windowMs: 60_000 })
+  returnToStore(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id', new ParseUUIDPipe()) id: string,
+    @Body() body: DriverReturnToStoreRequestDto,
+  ): Promise<DriverOrderDetailResponse> {
+    return this.driverOrders.returnToStore(user.userId, id, body);
   }
 
   /**

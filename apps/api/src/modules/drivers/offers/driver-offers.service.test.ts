@@ -104,6 +104,8 @@ function makeDriver(overrides: Partial<Driver> = {}): Driver {
     vehiclePlate: null,
     vehicleColor: null,
     insuranceDocKey: null,
+    licenseDocKey: null,
+    registrationDocKey: null,
     insuranceExpiresAt: '2026-12-31',
     backgroundCheckPassedAt: '2026-01-01',
     backgroundCheckProviderRef: null,
@@ -511,6 +513,18 @@ describe('DriverOffersService.accept', () => {
     expect(err).toBeInstanceOf(DriverError);
     expect((err as DriverError).code).toBe('DRIVER_NOT_ONLINE');
     expect((err as DriverError).statusCode).toBe(422);
+    expect(transitions.transitionWithinTx).not.toHaveBeenCalled();
+  });
+
+  it.each<{ insuranceExpiresAt: string | null; code: string }>([
+    { insuranceExpiresAt: '2026-05-18', code: 'DRIVER_INSURANCE_EXPIRED' },
+    { insuranceExpiresAt: null, code: 'DRIVER_INSURANCE_MISSING' },
+  ])('re-checks insurance at accept (audit L-2): $code', async ({ insuranceExpiresAt, code }) => {
+    const offer = makeOffer();
+    const driver = makeDriver({ insuranceExpiresAt });
+    const { service, transitions } = makeService({ offer, driver });
+
+    await expect(service.accept(makeContext(), OFFER_ID, NOW)).rejects.toMatchObject({ code });
     expect(transitions.transitionWithinTx).not.toHaveBeenCalled();
   });
 

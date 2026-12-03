@@ -60,6 +60,7 @@ import {
   DriverShiftsRepository,
   DriversRepository,
   OrderEventsRepository,
+  OrderInventoryRestorationsRepository,
   OrderItemsRepository,
   OrdersRepository,
   PayoutsRepository,
@@ -67,6 +68,7 @@ import {
   type Database,
   type DocumentHasher,
 } from '@dankdash/db';
+import { type R2Storage } from '@dankdash/storage';
 import { Module, type FactoryProvider, type Provider } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { EventEmitter2 } from '@nestjs/event-emitter';
@@ -79,6 +81,7 @@ import { OrderTransitionService } from '../orders/order-transition.service.js';
 import { OrdersModule } from '../orders/orders.module.js';
 import { PaymentsModule } from '../payments/payments.module.js';
 import { AEROPAY_CLIENT, type AeropayClientLike } from '../payments/tokens.js';
+import { PRIVATE_R2_STORAGE, StorageModule } from '../storage/storage.module.js';
 import { AdminDriversController } from './admin/admin-drivers.controller.js';
 import {
   AdminDriversService,
@@ -104,6 +107,7 @@ import {
   type DriverOffersScopedRepos,
   type DriverOffersScopedReposFactory,
 } from './offers/driver-offers.service.js';
+import { DriverDocumentsService } from './onboarding/driver-documents.service.js';
 import { DriverOnboardingController } from './onboarding/driver-onboarding.controller.js';
 import {
   DriverOnboardingService,
@@ -176,6 +180,8 @@ const adminDriverReposFor: AdminDriverScopedReposFactory = (
 ): AdminDriverScopedRepos => ({
   drivers: new DriversRepository(db),
   users: new UsersRepository(db),
+  orders: new OrdersRepository(db),
+  shifts: new DriverShiftsRepository(db),
 });
 
 const adminDriversServiceProvider: FactoryProvider<AdminDriversService> = {
@@ -199,14 +205,22 @@ const driverOnboardingReposFor: DriverOnboardingScopedReposFactory = (
 
 const driverOnboardingServiceProvider: FactoryProvider<DriverOnboardingService> = {
   provide: DriverOnboardingService,
-  inject: [DriversRepository, UsersRepository, DRIZZLE_DB, DOCUMENT_HASHER],
+  inject: [DriversRepository, UsersRepository, DRIZZLE_DB, DOCUMENT_HASHER, PRIVATE_R2_STORAGE],
   useFactory: (
     drivers: DriversRepository,
     users: UsersRepository,
     db: Database,
     hasher: DocumentHasher,
+    privateStorage: R2Storage | null,
   ): DriverOnboardingService =>
-    new DriverOnboardingService(drivers, users, db, driverOnboardingReposFor, hasher),
+    new DriverOnboardingService(
+      drivers,
+      users,
+      db,
+      driverOnboardingReposFor,
+      hasher,
+      new DriverDocumentsService(privateStorage),
+    ),
 };
 
 const driverShiftReposFor: DriverShiftScopedReposFactory = (
@@ -304,6 +318,7 @@ const driverOrdersServiceProvider: FactoryProvider<DriverOrdersService> = {
         dispensaries: new DispensariesRepository(scopedDb),
         drivers: new DriversRepository(scopedDb),
         dispatchOffers: new DispatchOffersRepository(scopedDb),
+        inventory: new OrderInventoryRestorationsRepository(scopedDb),
       }),
       orderTransitions,
     ),
@@ -324,6 +339,7 @@ const driverIdScanServiceProvider: FactoryProvider<DriverIdScanService> = {
         orders: new OrdersRepository(scopedDb),
         users: new UsersRepository(scopedDb),
         ageVerifications: new AgeVerificationsRepository(scopedDb),
+        dispensaries: new DispensariesRepository(scopedDb),
       }),
       veriff,
       orderTransitions,
@@ -417,6 +433,7 @@ const providers: Provider[] = [
     OrdersModule,
     IdentityVerificationModule,
     PaymentsModule,
+    StorageModule,
   ],
   controllers: [
     AdminDriversController,

@@ -390,6 +390,29 @@ export class AgeVerificationsRepository extends BaseRepository {
   }
 
   /**
+   * Failed verification attempts recorded against one order in one
+   * context. Each provider session leaves exactly one row (unique on the
+   * provider session id) holding its latest outcome: a `resubmission` /
+   * `expired` row is rewritten by that session's final decision (see
+   * `recordDecision`), so a session that ends approved stops counting. The
+   * door ID-scan attempt cap (audit M-24) reads this count server-side;
+   * served by `age_verifications_order_idx`.
+   */
+  async countFailedForOrder(orderId: string, context: VerificationContext): Promise<number> {
+    const [row] = await this.db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(ageVerifications)
+      .where(
+        and(
+          eq(ageVerifications.orderId, orderId),
+          eq(ageVerifications.context, context),
+          eq(ageVerifications.passed, false),
+        ),
+      );
+    return row?.count ?? 0;
+  }
+
+  /**
    * Idempotent variant for webhook receivers. Veriff retries on 5xx and
    * may deliver the same verification outcome more than once; the unique
    * constraint on (provider, provider_session_id) makes the second
@@ -407,6 +430,52 @@ export class AgeVerificationsRepository extends BaseRepository {
       })
       .returning();
     if (inserted !== undefined) return inserted;
+    const existing = await this.findByProviderSessionId(input.provider, input.providerSessionId);
+    if (existing === null) {
+      throw new RepositoryError(
+        'age_verifications conflict resolved to no row — schema invariant violated',
+      );
+    }
+    return existing;
+  }
+
+  /**
+   * Record one provider decision for a verification session (audit C-4).
+   *
+   * Same idempotency key as `recordIdempotent` (provider, provider session
+   * id), with one difference: a row written by a non-final decision
+   * (`decisionFinal = false`: Veriff `resubmission` / `expired`, which keep
+   * the verification id open) is overwritten by the next decision for that
+   * session, so the session's final outcome, its `passed_at` and the
+   * document DOB land on the row. A final row is never rewritten: a repeat
+   * or contradicting delivery after a final decision leaves it as it is.
+   * The conditional `ON CONFLICT ... DO UPDATE ... WHERE` is atomic, so two
+   * concurrent deliveries for one session cannot both rewrite it.
+   *
+   * Returns the row as it stands after the call.
+   */
+  async recordDecision(
+    input: Omit<NewAgeVerification, 'id' | 'decisionFinal'> & {
+      readonly id?: string;
+      readonly decisionFinal: boolean;
+    },
+  ): Promise<AgeVerification> {
+    const [written] = await this.db
+      .insert(ageVerifications)
+      .values({ ...input, id: input.id ?? newId() })
+      .onConflictDoUpdate({
+        target: [ageVerifications.provider, ageVerifications.providerSessionId],
+        set: {
+          passed: input.passed,
+          passedAt: input.passedAt ?? null,
+          failureReason: input.failureReason ?? null,
+          documentDobValue: input.documentDobValue ?? null,
+          decisionFinal: input.decisionFinal,
+        },
+        where: eq(ageVerifications.decisionFinal, false),
+      })
+      .returning();
+    if (written !== undefined) return written;
     const existing = await this.findByProviderSessionId(input.provider, input.providerSessionId);
     if (existing === null) {
       throw new RepositoryError(

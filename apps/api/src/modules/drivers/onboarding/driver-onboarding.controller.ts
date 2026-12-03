@@ -4,8 +4,11 @@
  *   GET  /v1/driver/me             — driver self-projection (404 when
  *                                    the principal has no drivers row)
  *   POST /v1/driver/applications   — submit a driver application: create
- *                                    a pending drivers row + promote the
- *                                    principal to role=driver
+ *                                    a pending drivers row (the role stays
+ *                                    customer until admin activation)
+ *   POST /v1/driver/applications/document-uploads
+ *                                  — presigned PUT for one onboarding
+ *                                    document into the private bucket
  *
  * Auth: the global JwtAuthGuard authenticates the principal and attaches
  * `@CurrentUser()`. These routes deliberately do NOT use
@@ -31,8 +34,8 @@ import { Body, Controller, Get, HttpCode, HttpStatus, Post } from '@nestjs/commo
 import { RateLimit } from '../../../common/decorators/rate-limit.decorator.js';
 import { CurrentUser } from '../../auth/decorators/current-user.decorator.js';
 import { DriverOnboardingService } from './driver-onboarding.service.js';
-import { DriverApplicationRequestDto } from './dto/index.js';
-import type { DriverApplicationResponse } from './dto/index.js';
+import { DocumentUploadRequestDto, DriverApplicationRequestDto } from './dto/index.js';
+import type { DocumentUploadResponse, DriverApplicationResponse } from './dto/index.js';
 import type { AuthenticatedUser } from '../../auth/guards/auth-types.js';
 import type { DriverResponse } from '../dto/index.js';
 
@@ -55,5 +58,15 @@ export class DriverOnboardingController {
     @Body() body: DriverApplicationRequestDto,
   ): Promise<DriverApplicationResponse> {
     return this.onboarding.apply(user.userId, body);
+  }
+
+  @Post('applications/document-uploads')
+  @HttpCode(HttpStatus.OK)
+  @RateLimit({ name: 'driver-document-upload', tracker: 'user', limit: 20, windowMs: 60_000 })
+  presignDocumentUpload(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: DocumentUploadRequestDto,
+  ): Promise<DocumentUploadResponse> {
+    return this.onboarding.presignDocumentUpload(user.userId, body);
   }
 }

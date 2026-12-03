@@ -18,7 +18,7 @@ import { describe, expect, it } from 'vitest';
 import { DriverContextGuard } from './driver-context.guard.js';
 import { DRIVER_CONTEXT_REQUEST_KEY, type DriverContext } from './driver-context.types.js';
 import type { AuthenticatedUser } from '../../auth/guards/auth-types.js';
-import type { Driver, DriversRepository } from '@dankdash/db';
+import type { Driver, DriversRepository, User, UsersRepository } from '@dankdash/db';
 import type { ExecutionContext } from '@nestjs/common';
 
 const USER_ID = '01935f3d-0000-7000-8000-0000000000a1';
@@ -68,6 +68,8 @@ function makeDriver(overrides: Partial<Driver> = {}): Driver {
     vehiclePlate: null,
     vehicleColor: null,
     insuranceDocKey: null,
+    licenseDocKey: null,
+    registrationDocKey: null,
     insuranceExpiresAt: null,
     backgroundCheckPassedAt: null,
     backgroundCheckProviderRef: null,
@@ -96,10 +98,24 @@ class FakeDriversRepo {
   };
 }
 
-function buildGuard(): { guard: DriverContextGuard; drivers: FakeDriversRepo } {
+class FakeUsersRepo {
+  public role: User['role'] | null = null;
+  findById = (id: string): Promise<User | null> =>
+    Promise.resolve(this.role === null ? null : ({ id, role: this.role } as User));
+}
+
+function buildGuard(): {
+  guard: DriverContextGuard;
+  drivers: FakeDriversRepo;
+  users: FakeUsersRepo;
+} {
   const drivers = new FakeDriversRepo();
-  const guard = new DriverContextGuard(drivers as unknown as DriversRepository);
-  return { guard, drivers };
+  const users = new FakeUsersRepo();
+  const guard = new DriverContextGuard(
+    drivers as unknown as DriversRepository,
+    users as unknown as UsersRepository,
+  );
+  return { guard, drivers, users };
 }
 
 describe('DriverContextGuard', () => {
@@ -112,6 +128,38 @@ describe('DriverContextGuard', () => {
 
   it('throws ForbiddenError when the principal is not a driver', async () => {
     const { guard } = buildGuard();
+    const req: FakeRequest = { headers: {}, user: makeAuthenticatedUser('customer') };
+
+    const err = await guard.canActivate(makeContext(req)).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ForbiddenError);
+  });
+
+  it('answers 403 DRIVER_ROLE_CHANGED to an approved driver still holding a customer token (L-3)', async () => {
+    const { guard, drivers, users } = buildGuard();
+    drivers.next = makeDriver({ backgroundCheckPassedAt: '2026-05-01' });
+    users.role = 'driver';
+    const req: FakeRequest = { headers: {}, user: makeAuthenticatedUser('customer') };
+
+    await expect(guard.canActivate(makeContext(req))).rejects.toMatchObject({
+      code: 'DRIVER_ROLE_CHANGED',
+      statusCode: 403,
+    });
+  });
+
+  it('keeps the generic 403 for a pending applicant (not yet promoted)', async () => {
+    const { guard, drivers, users } = buildGuard();
+    drivers.next = makeDriver({ backgroundCheckPassedAt: null });
+    users.role = 'customer';
+    const req: FakeRequest = { headers: {}, user: makeAuthenticatedUser('customer') };
+
+    const err = await guard.canActivate(makeContext(req)).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ForbiddenError);
+  });
+
+  it('keeps the generic 403 when the user row was not promoted', async () => {
+    const { guard, drivers, users } = buildGuard();
+    drivers.next = makeDriver({ backgroundCheckPassedAt: '2026-05-01' });
+    users.role = 'owner';
     const req: FakeRequest = { headers: {}, user: makeAuthenticatedUser('customer') };
 
     const err = await guard.canActivate(makeContext(req)).catch((e: unknown) => e);

@@ -38,6 +38,8 @@ export {
   DriverLocationFixSchema,
   DriverPickupConfirmRequestDto,
   DriverPickupConfirmRequestSchema,
+  DriverReturnToStoreRequestDto,
+  DriverReturnToStoreRequestSchema,
   type DriverArriveRequest,
   type DriverCancelDeliveryRequest,
   type DriverCancelDeliveryResponse,
@@ -45,6 +47,7 @@ export {
   type DriverDeliveryConfirmRequest,
   type DriverLocationFix,
   type DriverPickupConfirmRequest,
+  type DriverReturnToStoreRequest,
 } from './driver-confirm.dto.js';
 export {
   DriverEarningsQueryDto,

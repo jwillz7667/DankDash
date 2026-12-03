@@ -9,6 +9,17 @@ import type { PublishRealtimeEventInput } from '@dankdash/realtime-events';
 const DROPOFF_LOCATION = { type: 'Point' as const, coordinates: [-93.26528, 44.97798] as const };
 const DRIVER_A = '01900000-0000-7000-8000-00000000000a';
 const DRIVER_B = '01900000-0000-7000-8000-00000000000b';
+// `orders.driver_id` holds the driver's users.id; pings carry drivers.id
+// (audit M-15). The two never coincide, as in production.
+const USER_A = '01900000-0000-7000-8000-00000000010a';
+const USER_B = '01900000-0000-7000-8000-00000000010b';
+const USER_BY_DRIVER: Readonly<Record<string, string>> = { [DRIVER_A]: USER_A, [DRIVER_B]: USER_B };
+const DRIVERS = {
+  findById: (id: string): Promise<{ readonly userId: string } | null> => {
+    const userId = USER_BY_DRIVER[id];
+    return Promise.resolve(userId === undefined ? null : { userId });
+  },
+};
 const CUSTOMER_ID = '01900000-0000-7000-8000-00000000000c';
 const ORDER_ID = '01900000-0000-7000-8000-0000000000aa';
 const EVENT_ID = '01900000-0000-7000-8000-0000000000e1';
@@ -73,7 +84,7 @@ function orderRow(overrides: Partial<Order> = {}): Order {
     shortCode: 'AB12CD',
     userId: CUSTOMER_ID,
     dispensaryId: '01900000-0000-7000-8000-0000000000d1',
-    driverId: DRIVER_A,
+    driverId: USER_A,
     deliveryAddressId: '01900000-0000-7000-8000-0000000000e1',
     status: 'en_route_dropoff',
     statusChangedAt: new Date('2026-05-19T11:59:00.000Z'),
@@ -200,6 +211,7 @@ describe('createEtaObserver', () => {
 
     const observer = createEtaObserver({
       orders,
+      drivers: DRIVERS,
       eta,
       publish,
       logger,
@@ -221,6 +233,7 @@ describe('createEtaObserver', () => {
 
     const observer = createEtaObserver({
       orders,
+      drivers: DRIVERS,
       eta,
       publish,
       logger,
@@ -241,6 +254,7 @@ describe('createEtaObserver', () => {
 
     const observer = createEtaObserver({
       orders,
+      drivers: DRIVERS,
       eta,
       publish,
       logger,
@@ -261,6 +275,7 @@ describe('createEtaObserver', () => {
 
     const observer = createEtaObserver({
       orders,
+      drivers: DRIVERS,
       eta,
       publish,
       logger,
@@ -274,13 +289,14 @@ describe('createEtaObserver', () => {
 
   it('warns + skips when the payload driverId no longer matches the order row driverId', async () => {
     const { logger, logs } = makeLogger();
-    const findById = vi.fn().mockResolvedValue(orderRow({ driverId: DRIVER_B }));
+    const findById = vi.fn().mockResolvedValue(orderRow({ driverId: USER_B }));
     const { orders } = buildRepo({ findById });
     const { eta, computeEta } = makeEta();
     const { publish, calls } = makePublish();
 
     const observer = createEtaObserver({
       orders,
+      drivers: DRIVERS,
       eta,
       publish,
       logger,
@@ -304,6 +320,7 @@ describe('createEtaObserver', () => {
 
     const observer = createEtaObserver({
       orders,
+      drivers: DRIVERS,
       eta,
       publish,
       logger,
@@ -330,6 +347,7 @@ describe('createEtaObserver', () => {
 
     const observer = createEtaObserver({
       orders,
+      drivers: DRIVERS,
       eta,
       publish,
       logger,
@@ -376,6 +394,7 @@ describe('createEtaObserver', () => {
 
     const observer = createEtaObserver({
       orders,
+      drivers: DRIVERS,
       eta,
       publish,
       logger,
@@ -401,6 +420,7 @@ describe('createEtaObserver', () => {
 
     const observer = createEtaObserver({
       orders,
+      drivers: DRIVERS,
       eta,
       publish,
       logger,
@@ -426,6 +446,7 @@ describe('createEtaObserver', () => {
 
     const observer = createEtaObserver({
       orders,
+      drivers: DRIVERS,
       eta,
       publish,
       logger,
@@ -446,6 +467,7 @@ describe('createEtaObserver', () => {
 
     const observer = createEtaObserver({
       orders,
+      drivers: DRIVERS,
       eta,
       publish,
       logger,
@@ -468,6 +490,7 @@ describe('createEtaObserver', () => {
 
     const observer = createEtaObserver({
       orders,
+      drivers: DRIVERS,
       eta,
       publish: publisher.publish,
       logger,
@@ -489,6 +512,7 @@ describe('createEtaObserver', () => {
 
     const observer = createEtaObserver({
       orders,
+      drivers: DRIVERS,
       eta,
       publish,
       logger,

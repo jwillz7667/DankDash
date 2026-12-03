@@ -129,14 +129,75 @@ Privileged roles = `manager`, `owner`, `admin`, `superadmin` (budtender, custome
   **private** bucket (`R2_PRIVATE_BUCKET_NAME`), max 10 MiB, presigned PUT with signed length.
 - `POST /v1/driver/applications` document entries take `storageKey` = that `key`. The server
   verifies prefix, existence and size, and persists it.
+  - Keys are `drivers/<userId>/documents/<kind>/<uuidv7>.<jpg|png|pdf>`. The presigned PUT
+    signs both `Content-Type` and the exact `Content-Length` (`contentLength` from the request);
+    the client must PUT exactly that many bytes with that content type. URL TTL 300 s.
+  - Each application entry is verified: key under the caller's own prefix AND the matching
+    upload kind (`drivers_license` → `license`, `vehicle_insurance` → `insurance`,
+    `vehicle_registration` → `registration`), object exists, 1 B ≤ size ≤ 10 MiB, stored
+    content type allowed and equal to the entry's `mimeType`, exactly one entry per kind: all
+    three kinds are required.
+    Failure: `422 DRIVER_DOCUMENT_INVALID` with `details.kind` and `details.reason` in
+    `foreign_key | missing_kind | not_uploaded | size | content_type | duplicate_kind`. Persisted on
+    `drivers.license_doc_key` / `insurance_doc_key` / `registration_doc_key`.
+  - Without `R2_PRIVATE_BUCKET_NAME` both endpoints answer `503 FEATURE_DISABLED` (no fallback
+    to the public bucket). The upload endpoint has the same caller rule as the application
+    (customer, or a user with an existing application).
+- Release dependency (H-21). Builds of the driver app that predate the upload flow send a local
+  filename as `storageKey` and fail every application with `foreign_key` (and a missing kind).
+  There is no transition mode: accepting unverified keys would let an applicant point the
+  application at any object. So the iOS upload flow (`fix/ios`, `DriverDocumentUploadClient`,
+  which always sends all three kinds) must be in the store build that drivers are told to use
+  before this API ships, and `R2_PRIVATE_BUCKET_NAME` must be set in every environment first,
+  otherwise both endpoints answer 503.
+- `POST /v1/driver/applications` is for `customer` accounts only: any other role gets
+  `403 DRIVER_APPLICATION_FORBIDDEN` (an existing application of the same user is still
+  idempotent). The role is NOT changed at apply time; the applicant stays `customer` until an
+  admin activation (`PATCH /v1/admin/drivers/:id` setting `backgroundCheckPassedAt`) promotes
+  `customer` → `driver` in the same transaction. `GET /v1/driver/me` works for the pending
+  `customer` applicant.
+- Stale role after activation: a driver route reached with a pre-promotion (customer) access
+  token answers `403 { code: 'DRIVER_ROLE_CHANGED' }`. The client refreshes its session
+  (`POST /v1/auth/refresh` re-reads the role) and retries the request once.
 
 ## Driver order exits (owner: driver-lifecycle; consumers: ios, portal)
 
 - `POST /v1/driver/orders/:id/return` body `{ reason }` fires `DRIVER_RETURNED` from
   `id_scan_failed` (and the other states the machine allows), frees the driver, restocks.
+  - `reason` is required (1–280 chars); an optional `location` fix (same shape as `depart`) may
+    be sent. 201 with the `DriverOrderDetailResponse` (status `returned_to_store`), like the
+    other driver order transitions.
+  - The machine allows it from `id_scan_failed` and `id_scan_passed` (the latter for a handoff
+    the sale window closed on, see below).
 - `POST /v1/vendor/orders/:id/cancel` body `{ reason }` fires `STORE_CANCEL`.
+  - Legal from `accepted`, `prepping`, `ready_for_pickup`, `awaiting_driver`. 200 with the same
+    `{ id, status, statusChangedAt }` shape as the other vendor transitions. Expires live dispatch
+    offers, records `canceledBy` / `cancelReason`, restocks.
 - `POST /v1/driver/orders/:id/id-scan-session` returns `409 ID_SCAN_ATTEMPTS_EXHAUSTED` after 3
   failed attempts per order; the client then offers only "Return to dispensary".
+  - "Failed attempt" = one `age_verifications` row with `passed = false` for the order
+    (Veriff declined / resubmission / expired, or the server-side age/name check refused).
+    One row per Veriff session: a resubmission / expired row is rewritten by that session's
+    final decision, so a session that ends approved stops counting.
+  - Resubmission / expired leave the order in `id_scan_pending`, where `DRIVER_RETURNED` is
+    illegal. When the cap is reached on such an order (by the decision itself, or by an
+    `id-scan-session` request against it), the server first fires `ID_SCAN_FAILED` with event
+    payload `reason: 'attempts_exhausted'`, so the order is in `id_scan_failed` and the return
+    route works. The 409 is still returned to the session request.
+- Delivery-time sale hours (H-4): `POST /v1/driver/orders/:id/delivery-confirm` returns
+  `422 COMPLIANCE_HOURS_VIOLATION` outside the dispensary's effective sale window. An approved
+  scan outside the window lands in `id_scan_failed` with event payload
+  `reason: 'outside_sale_hours'`. Either way the client offers "Return to dispensary".
+- Door ID checks (C-4): an approved Veriff decision whose document holder is under 21 or whose
+  name does not match the order's customer lands in `id_scan_failed` with event payload
+  `reason: 'handoff_<underage|name_mismatch|person_missing|dob_missing|dob_invalid|document_name_missing|recipient_name_missing>'`.
+- Driver custody: `depart` sets the driver status to `en_route_dropoff`; `delivery-confirm`,
+  `return` and `cancel` release the driver (`current_order_id = null`, status `online`) in the
+  same transaction as the order transition.
+- `POST /v1/admin/drivers/:id/release` (admin/superadmin) body `{ reason }` recovers a driver
+  wedged on a finished order: clears `current_order_id` and sets status `online` (open shift) or
+  `offline`. `409 DRIVER_BUSY_WITH_ORDER` while the held order is still active (product in the
+  car).
 
 ## Order events (owner: order-events)
 
@@ -179,3 +240,22 @@ NULL`, `to_status order_status NOT NULL`, `restored_at timestamptz NOT NULL DEFA
   when unused. Rollback runs in reverse idx order as usual.
 - Restocking writers lock the affected listings in `ORDER BY id` before updating them (see
   "Order events").
+- There is exactly one Drizzle definition, `orderInventoryRestorations` in
+  `packages/db/src/schema/orders.ts`, owned by order-events. driver-lifecycle's
+  `OrderInventoryRestorationsRepository` uses raw SQL and declares no table, so the two branches
+  merge without a duplicate definition.
+- Merge gate: before `fix/driver-lifecycle` merges, confirm on the `fix/order-events` head that
+  0029 still says `CREATE TABLE IF NOT EXISTS "order_inventory_restorations"` and that
+  `0029_order_transition_outbox.down.sql` does not drop it (both true at `ed63d64`). Merging
+  `fix/order-events` first removes the ordering risk entirely.
+
+## Merge prerequisites for driver-lifecycle
+
+- `fix/data-protection` (0034) merges first, or in the same release. The door scan writes the
+  document DOB (Restricted) to `age_verifications.document_dob_value`; only 0034 plus its
+  repository-level sealing keeps it out of plaintext. When the two meet, the sealing must also
+  cover `AgeVerificationsRepository.recordDecision` (added by driver-lifecycle): both the
+  inserted values and the `ON CONFLICT … DO UPDATE SET` clause write `document_dob_value = NULL`
+  and the sealed `document_dob_value_enc`.
+- `fix/order-events` before or with driver-lifecycle (ledger above).
+- The iOS upload flow and `R2_PRIVATE_BUCKET_NAME` (driver documents above).

@@ -98,6 +98,20 @@ export interface PresignUploadOptions {
   readonly contentLengthMax: number;
   /** Lifetime of the presigned URL. Defaults to 300 (5 minutes). */
   readonly expiresInSec?: number;
+  /**
+   * Exact body size in bytes the client declared. When present it must be a
+   * positive integer no larger than `contentLengthMax`, and it is signed into
+   * the URL: R2 rejects a PUT whose `Content-Length` differs (403
+   * SignatureDoesNotMatch). Use it for uploads whose size must be enforced
+   * server-side (Restricted documents).
+   */
+  readonly contentLength?: number;
+}
+
+/** Metadata of a stored object, from a HEAD request. */
+export interface ObjectHead {
+  readonly contentLength: number | null;
+  readonly contentType: string | null;
 }
 
 const DEFAULT_PRESIGN_TTL_SEC = 300;
@@ -133,6 +147,20 @@ export class R2Storage {
         contentLengthMax: opts.contentLengthMax,
       });
     }
+    if (
+      opts.contentLength !== undefined &&
+      (!Number.isInteger(opts.contentLength) ||
+        opts.contentLength <= 0 ||
+        opts.contentLength > opts.contentLengthMax)
+    ) {
+      throw new ValidationError(
+        'contentLength must be a positive integer within contentLengthMax',
+        {
+          contentLength: opts.contentLength,
+          contentLengthMax: opts.contentLengthMax,
+        },
+      );
+    }
     const expiresInSec = opts.expiresInSec ?? DEFAULT_PRESIGN_TTL_SEC;
     const expiresAt = new Date(Date.now() + expiresInSec * 1000);
 
@@ -140,19 +168,25 @@ export class R2Storage {
       // Presigned PUT — the only browser-direct upload R2 supports. Signing
       // ContentType binds the header into the signature, so the client must
       // PUT with exactly this Content-Type or R2 rejects with 403.
+      const sized = opts.contentLength !== undefined;
       const url = await getSignedUrl(
         this.client,
         new PutObjectCommand({
           Bucket: this.bucket,
           Key: opts.key,
           ContentType: opts.contentType,
+          ...(sized ? { ContentLength: opts.contentLength } : {}),
         }),
-        { expiresIn: expiresInSec },
+        sized
+          ? { expiresIn: expiresInSec, signableHeaders: new Set(['content-length']) }
+          : { expiresIn: expiresInSec },
       );
       return {
         url,
         method: 'PUT',
-        headers: { 'Content-Type': opts.contentType },
+        headers: sized
+          ? { 'Content-Type': opts.contentType, 'Content-Length': String(opts.contentLength) }
+          : { 'Content-Type': opts.contentType },
         expiresAt,
       };
     } catch (cause) {
@@ -323,6 +357,24 @@ export class R2Storage {
         { key },
         err,
       );
+    }
+  }
+
+  /**
+   * HEAD an object: its size and content type, or `null` when it does not
+   * exist. Used to verify a client-uploaded object before persisting its key.
+   */
+  async headObject(key: string): Promise<ObjectHead | null> {
+    this.assertKey(key);
+    try {
+      const head = await this.client.send(new HeadObjectCommand({ Bucket: this.bucket, Key: key }));
+      return {
+        contentLength: head.ContentLength ?? null,
+        contentType: head.ContentType ?? null,
+      };
+    } catch (err) {
+      if (isNotFoundError(err)) return null;
+      throw new ExternalServiceError(SERVICE_NAME, 'failed to read object metadata', { key }, err);
     }
   }
 

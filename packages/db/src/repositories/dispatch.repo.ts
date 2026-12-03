@@ -23,6 +23,13 @@ import { orders } from '../schema/orders.js';
 import { BaseRepository, newId } from './base.js';
 
 /**
+ * Business time zone for calendar-date comparisons done in SQL. Mirrors
+ * `MN_DEFAULT_TIMEZONE` in @dankdash/compliance, which this package does not
+ * depend on.
+ */
+const BUSINESS_TIME_ZONE = 'America/Chicago';
+
+/**
  * Row shape returned by the dispatch-candidate query — exactly the
  * fields `@dankdash/dispatch` needs for its `DispatchCandidate`
  * interface, plus the raw distance from the dispensary so the
@@ -176,6 +183,8 @@ const DRIVER_COLUMNS = {
   vehiclePlate: drivers.vehiclePlate,
   vehicleColor: drivers.vehicleColor,
   insuranceDocKey: drivers.insuranceDocKey,
+  licenseDocKey: drivers.licenseDocKey,
+  registrationDocKey: drivers.registrationDocKey,
   insuranceExpiresAt: drivers.insuranceExpiresAt,
   backgroundCheckPassedAt: drivers.backgroundCheckPassedAt,
   backgroundCheckProviderRef: drivers.backgroundCheckProviderRef,
@@ -308,6 +317,66 @@ export class DriversRepository extends BaseRepository {
   }
 
   /**
+   * Release a driver from `orderId`: clear `current_order_id` and set the
+   * driver's status (`online` by default — back on shift and dispatchable)
+   * in ONE conditional UPDATE. Matches only while the driver still holds
+   * exactly that order, so a stale caller can never clear an assignment the
+   * driver picked up since. Returns whether a row was released.
+   *
+   * Callers run this in the same transaction as the order transition that
+   * ends the driver's custody (DRIVER_DELIVERED, DRIVER_RETURNED,
+   * DRIVER_CANCELED), so "order finished" and "driver free" commit together.
+   */
+  async releaseFromOrder(
+    id: string,
+    orderId: string,
+    nextStatus: DriverStatus = 'online',
+  ): Promise<boolean> {
+    const now = new Date();
+    const released = await this.db
+      .update(drivers)
+      .set({
+        currentOrderId: null,
+        currentStatus: nextStatus,
+        lastStatusChangeAt: now,
+        updatedAt: now,
+      })
+      .where(and(eq(drivers.id, id), eq(drivers.currentOrderId, orderId)))
+      .returning({ id: drivers.id });
+    return released.length > 0;
+  }
+
+  /**
+   * Proximity facts for an open-pool claim, evaluated in SQL against the
+   * driver's stored position and the order's dispensary: whether the
+   * driver is within `maxRadiusMeters` of the pickup (`ST_DWithin` on
+   * geography, meters) and when that position was last reported. A driver
+   * with no stored position is never within range. Returns `null` when the
+   * driver or the order does not exist.
+   */
+  async claimProximity(
+    id: string,
+    orderId: string,
+    maxRadiusMeters: number,
+  ): Promise<{
+    readonly withinRadius: boolean;
+    readonly locationUpdatedAt: Date | null;
+  } | null> {
+    const [row] = await this.db
+      .select({
+        withinRadius: sql<boolean>`COALESCE(ST_DWithin(${drivers.currentLocation}, ${dispensaries.location}, ${maxRadiusMeters}), false)`,
+        locationUpdatedAt: drivers.currentLocationUpdatedAt,
+      })
+      .from(drivers)
+      .innerJoin(orders, eq(orders.id, orderId))
+      .innerJoin(dispensaries, eq(dispensaries.id, orders.dispensaryId))
+      .where(eq(drivers.id, id))
+      .limit(1);
+    if (row === undefined) return null;
+    return { withinRadius: row.withinRadius, locationUpdatedAt: row.locationUpdatedAt };
+  }
+
+  /**
    * Patch `currentLocation` + `currentLocationUpdatedAt` for one driver.
    *
    * `recordedAt` is the timestamp the *event* claims — when omitted, the
@@ -386,6 +455,13 @@ export class DriversRepository extends BaseRepository {
    *   - `current_status = 'online'` (not offline, on_break, unavailable)
    *   - `current_order_id IS NULL` (not already mid-delivery)
    *   - has a `current_location` set (cannot route a driver we cannot find)
+   *   - insurance on file and not lapsed (audit L-2): `insurance_expires_at`
+   *     is a policy calendar date, in force through the end of that day in
+   *     America/Chicago, so it is compared with `now`'s Chicago date, the
+   *     same rule `assertInsuranceCurrent` applies at shift start, accept
+   *     and claim. Without this, a driver whose policy lapsed mid-shift kept
+   *     receiving offers that accept then always refused, burning attempts
+   *     toward `dispatch_failed`.
    *
    * Distance uses `ST_Distance` on the geography type — returned in
    * meters, no projection conversion needed. The radius filter is
@@ -402,6 +478,7 @@ export class DriversRepository extends BaseRepository {
   async findDispatchCandidatesNearDispensary(
     dispensaryId: string,
     maxRadiusMeters: number,
+    now: Date = new Date(),
   ): Promise<readonly DispatchCandidateRow[]> {
     const distanceSql = sql<string>`ST_Distance(${drivers.currentLocation}, ${dispensaries.location})`;
     const lastDeliveryAtSql = sql<Date | null>`(SELECT MAX(${orders.deliveredAt}) FROM ${orders} WHERE ${orders.driverId} = ${drivers.userId})`;
@@ -422,6 +499,8 @@ export class DriversRepository extends BaseRepository {
           isNull(drivers.currentOrderId),
           sql`${drivers.currentLocation} IS NOT NULL`,
           sql`ST_DWithin(${drivers.currentLocation}, ${dispensaries.location}, ${maxRadiusMeters})`,
+          sql`${drivers.insuranceExpiresAt} IS NOT NULL`,
+          sql`${drivers.insuranceExpiresAt} >= (${now.toISOString()}::timestamptz AT TIME ZONE ${BUSINESS_TIME_ZONE})::date`,
         ),
       );
 

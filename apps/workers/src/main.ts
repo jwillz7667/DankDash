@@ -315,9 +315,10 @@ async function main(): Promise<void> {
   const mapbox = new MapboxClient({ accessToken: env.MAPBOX_ACCESS_TOKEN });
   const etaService = new EtaService({ redis: etaCacheRedis, mapbox, logger });
 
-  const geofenceObserver = createGeofenceObserver({ orders, logger });
+  const geofenceObserver = createGeofenceObserver({ orders, drivers, logger });
   const etaObserver = createEtaObserver({
     orders,
+    drivers,
     eta: etaService,
     publish: publishRealtime,
     logger,

@@ -32,6 +32,11 @@ export const drivers = pgTable(
     vehiclePlate: text('vehicle_plate'),
     vehicleColor: text('vehicle_color'),
     insuranceDocKey: text('insurance_doc_key'),
+    // Private-bucket object keys for the onboarding license + registration
+    // scans (migration 0030). Restricted: keys only, the bytes never leave
+    // the private bucket except through short-lived presigned GETs.
+    licenseDocKey: text('license_doc_key'),
+    registrationDocKey: text('registration_doc_key'),
     insuranceExpiresAt: date('insurance_expires_at'),
     backgroundCheckPassedAt: date('background_check_passed_at'),
     backgroundCheckProviderRef: text('background_check_provider_ref'),

@@ -331,7 +331,13 @@ export type DriverErrorCode =
   | 'DRIVER_DELIVERY_ALREADY_CLAIMED'
   | 'DRIVER_BACKGROUND_INCOMPLETE'
   | 'DRIVER_INSURANCE_EXPIRED'
-  | 'DRIVER_NOT_ONLINE';
+  | 'DRIVER_INSURANCE_MISSING'
+  | 'DRIVER_NOT_ONLINE'
+  | 'DRIVER_OUT_OF_RANGE'
+  | 'DRIVER_LOCATION_STALE'
+  | 'DRIVER_APPLICATION_FORBIDDEN'
+  | 'DRIVER_ROLE_CHANGED'
+  | 'DRIVER_DOCUMENT_INVALID';
 
 const DRIVER_STATUS_CODES: Readonly<Record<DriverErrorCode, number>> = {
   DRIVER_NOT_FOUND: 404,
@@ -353,7 +359,22 @@ const DRIVER_STATUS_CODES: Readonly<Record<DriverErrorCode, number>> = {
   DRIVER_DELIVERY_ALREADY_CLAIMED: 409,
   DRIVER_BACKGROUND_INCOMPLETE: 422,
   DRIVER_INSURANCE_EXPIRED: 422,
+  DRIVER_INSURANCE_MISSING: 422,
   DRIVER_NOT_ONLINE: 422,
+  // Open-pool claim re-checks (audit L-1): the pickup is outside the
+  // dispatch radius of the driver's stored position, or that position is
+  // too old to trust.
+  DRIVER_OUT_OF_RANGE: 422,
+  DRIVER_LOCATION_STALE: 422,
+  // Driver applications are for customer accounts only (audit L-3).
+  DRIVER_APPLICATION_FORBIDDEN: 403,
+  // The access token's role predates a role change (e.g. an approved driver
+  // still holding a customer token). The client refreshes its session and
+  // retries once.
+  DRIVER_ROLE_CHANGED: 403,
+  // A driver-application document key failed server verification (wrong
+  // prefix, missing object, oversize, wrong type).
+  DRIVER_DOCUMENT_INVALID: 422,
 };
 
 /**

@@ -43,6 +43,7 @@ const FORWARD_TRANSITIONS: ReadonlyArray<{
   { from: 'id_scan_pending', event: 'ID_SCAN_PASSED', to: 'id_scan_passed' },
   { from: 'id_scan_pending', event: 'ID_SCAN_FAILED', to: 'id_scan_failed' },
   { from: 'id_scan_passed', event: 'DRIVER_DELIVERED', to: 'delivered' },
+  { from: 'id_scan_passed', event: 'DRIVER_RETURNED', to: 'returned_to_store' },
   { from: 'id_scan_failed', event: 'DRIVER_ID_SCAN_RETRY', to: 'id_scan_pending' },
   { from: 'id_scan_failed', event: 'DRIVER_RETURNED', to: 'returned_to_store' },
   { from: 'delivered', event: 'DISPUTE_OPENED', to: 'disputed' },

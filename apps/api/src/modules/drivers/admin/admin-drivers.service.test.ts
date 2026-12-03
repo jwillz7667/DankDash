@@ -26,7 +26,12 @@ import type {
   Database,
   DocumentHasher,
   Driver,
+  DriverShift,
+  DriverShiftsRepository,
+  DriverStatus,
   DriversRepository,
+  Order,
+  OrdersRepository,
   NewDriver,
   NewUser,
   User,
@@ -77,6 +82,8 @@ function makeDriver(overrides: Partial<Driver> = {}): Driver {
     vehiclePlate: null,
     vehicleColor: null,
     insuranceDocKey: null,
+    licenseDocKey: null,
+    registrationDocKey: null,
     insuranceExpiresAt: null,
     backgroundCheckPassedAt: null,
     backgroundCheckProviderRef: null,
@@ -133,8 +140,33 @@ type DriverPatchInput = Parameters<DriversRepository['update']>[1];
 
 class FakeDriversRepo implements Pick<
   DriversRepository,
-  'findById' | 'findByUserId' | 'create' | 'update'
+  | 'findById'
+  | 'findByUserId'
+  | 'create'
+  | 'update'
+  | 'findByIdForUpdate'
+  | 'setCurrentOrder'
+  | 'setStatus'
 > {
+  public statusWrites: { id: string; status: DriverStatus }[] = [];
+
+  findByIdForUpdate(id: string): Promise<Driver | null> {
+    return Promise.resolve(this.byId.get(id) ?? null);
+  }
+
+  setCurrentOrder(id: string, orderId: string | null): Promise<void> {
+    const existing = this.byId.get(id);
+    if (existing !== undefined) this.seed({ ...existing, currentOrderId: orderId });
+    return Promise.resolve();
+  }
+
+  setStatus(id: string, status: DriverStatus): Promise<void> {
+    this.statusWrites.push({ id, status });
+    const existing = this.byId.get(id);
+    if (existing !== undefined) this.seed({ ...existing, currentStatus: status });
+    return Promise.resolve();
+  }
+
   public byId = new Map<string, Driver>();
   public byUserId = new Map<string, Driver>();
   public createCalls: (Omit<NewDriver, 'id'> & { readonly id?: string })[] = [];
@@ -173,6 +205,8 @@ class FakeDriversRepo implements Pick<
       vehiclePlate: input.vehiclePlate ?? null,
       vehicleColor: input.vehicleColor ?? null,
       insuranceDocKey: input.insuranceDocKey ?? null,
+      licenseDocKey: input.licenseDocKey ?? null,
+      registrationDocKey: input.registrationDocKey ?? null,
       insuranceExpiresAt: input.insuranceExpiresAt ?? null,
       backgroundCheckPassedAt: input.backgroundCheckPassedAt ?? null,
       backgroundCheckProviderRef: input.backgroundCheckProviderRef ?? null,
@@ -217,9 +251,26 @@ class FakeHasher implements DocumentHasher {
   }
 }
 
+class FakeOrdersRepo implements Pick<OrdersRepository, 'findById'> {
+  public statusById = new Map<string, Order['status']>();
+  findById(id: string): Promise<Order | null> {
+    const status = this.statusById.get(id);
+    return Promise.resolve(status === undefined ? null : ({ id, status } as Order));
+  }
+}
+
+class FakeShiftsRepo implements Pick<DriverShiftsRepository, 'findActiveForDriver'> {
+  public open = false;
+  findActiveForDriver(driverId: string): Promise<DriverShift | null> {
+    return Promise.resolve(this.open ? ({ id: 'shift-1', driverId } as DriverShift) : null);
+  }
+}
+
 interface Rig {
   readonly service: AdminDriversService;
   readonly drivers: FakeDriversRepo;
+  readonly orders: FakeOrdersRepo;
+  readonly shifts: FakeShiftsRepo;
   readonly users: FakeUsersRepo;
   readonly hasher: FakeHasher;
   /** True iff `db.transaction(...)` was called. */
@@ -229,6 +280,8 @@ interface Rig {
 function makeRig(): Rig {
   const drivers = new FakeDriversRepo();
   const users = new FakeUsersRepo();
+  const orders = new FakeOrdersRepo();
+  const shifts = new FakeShiftsRepo();
   const hasher = new FakeHasher();
   let txCalled = false;
   const fakeDb = {
@@ -244,6 +297,8 @@ function makeRig(): Rig {
   const scopedReposFor = (): AdminDriverScopedRepos => ({
     drivers: drivers as unknown as DriversRepository,
     users: users as unknown as UsersRepository,
+    orders: orders as unknown as OrdersRepository,
+    shifts: shifts as unknown as DriverShiftsRepository,
   });
   const service = new AdminDriversService(
     drivers as unknown as DriversRepository,
@@ -255,6 +310,8 @@ function makeRig(): Rig {
   return {
     service,
     drivers,
+    orders,
+    shifts,
     users,
     hasher,
     txCalled: (): boolean => txCalled,
@@ -510,5 +567,115 @@ describe('AdminDriversService.create — tx rollback', () => {
     rig.users.update = (): Promise<User | null> => Promise.resolve(null);
 
     await expect(rig.service.create(makeCreateBody(), NOW)).rejects.toBeInstanceOf(RepositoryError);
+  });
+});
+
+describe('AdminDriversService.release (audit C-1 recovery)', () => {
+  const ADMIN = '01935f3d-0000-7000-8000-0000000000ad';
+  const WEDGED_ORDER = '01935f3d-0000-7000-8000-0000000000e1';
+
+  it('releases a driver wedged on a delivered order back to online during an open shift', async () => {
+    const rig = makeRig();
+    const driver = makeDriver({ currentOrderId: WEDGED_ORDER, currentStatus: 'en_route_pickup' });
+    rig.drivers.seed(driver);
+    rig.orders.statusById.set(WEDGED_ORDER, 'delivered');
+    rig.shifts.open = true;
+
+    const out = await rig.service.release(driver.id, { reason: 'stuck after delivery' }, ADMIN);
+
+    expect(out.currentOrderId).toBeNull();
+    expect(out.currentStatus).toBe('online');
+    expect(rig.txCalled()).toBe(true);
+  });
+
+  it('releases to offline when the driver has no open shift', async () => {
+    const rig = makeRig();
+    const driver = makeDriver({ currentOrderId: WEDGED_ORDER, currentStatus: 'en_route_dropoff' });
+    rig.drivers.seed(driver);
+    rig.orders.statusById.set(WEDGED_ORDER, 'returned_to_store');
+
+    const out = await rig.service.release(driver.id, { reason: 'x' }, ADMIN);
+
+    expect(out.currentStatus).toBe('offline');
+  });
+
+  it('releases a driver stuck en_route with no order at all', async () => {
+    const rig = makeRig();
+    const driver = makeDriver({ currentOrderId: null, currentStatus: 'en_route_pickup' });
+    rig.drivers.seed(driver);
+
+    const out = await rig.service.release(driver.id, { reason: 'x' }, ADMIN);
+
+    expect(out.currentStatus).toBe('offline');
+  });
+
+  it('refuses while the held order is still active (product may be in the car)', async () => {
+    const rig = makeRig();
+    const driver = makeDriver({ currentOrderId: WEDGED_ORDER, currentStatus: 'en_route_dropoff' });
+    rig.drivers.seed(driver);
+    rig.orders.statusById.set(WEDGED_ORDER, 'en_route_dropoff');
+
+    await expect(rig.service.release(driver.id, { reason: 'x' }, ADMIN)).rejects.toMatchObject({
+      code: 'DRIVER_BUSY_WITH_ORDER',
+      statusCode: 409,
+    });
+    expect(rig.drivers.statusWrites).toHaveLength(0);
+  });
+
+  it('is a no-op for a driver that is not wedged', async () => {
+    const rig = makeRig();
+    const driver = makeDriver({ currentOrderId: null, currentStatus: 'online' });
+    rig.drivers.seed(driver);
+
+    const out = await rig.service.release(driver.id, { reason: 'x' }, ADMIN);
+
+    expect(out.currentStatus).toBe('online');
+    expect(rig.drivers.statusWrites).toHaveLength(0);
+  });
+
+  it('404s an unknown driver', async () => {
+    const rig = makeRig();
+    await expect(
+      rig.service.release('01935f3d-0000-7000-8000-0000000000ff', { reason: 'x' }, ADMIN),
+    ).rejects.toBeInstanceOf(NotFoundError);
+  });
+});
+
+describe('AdminDriversService.patch activation (audit L-3)', () => {
+  it('promotes a customer applicant to driver in the same tx as the activation', async () => {
+    const rig = makeRig();
+    rig.users.seed(makeUser({ role: 'customer' }));
+    const driver = makeDriver({ backgroundCheckPassedAt: null });
+    rig.drivers.seed(driver);
+
+    const out = await rig.service.patch(driver.id, { backgroundCheckPassedAt: '2026-05-01' }, NOW);
+
+    expect(out.backgroundCheckPassedAt).toBe('2026-05-01');
+    expect(rig.txCalled()).toBe(true);
+    expect(rig.users.updateCalls).toEqual([{ id: driver.userId, patch: { role: 'driver' } }]);
+  });
+
+  it('never changes a non-customer role on activation', async () => {
+    const rig = makeRig();
+    rig.users.seed(makeUser({ role: 'owner' }));
+    const driver = makeDriver({ backgroundCheckPassedAt: null });
+    rig.drivers.seed(driver);
+
+    await rig.service.patch(driver.id, { backgroundCheckPassedAt: '2026-05-01' }, NOW);
+
+    expect(rig.users.updateCalls).toEqual([]);
+  });
+
+  it('does not touch the role for patches that are not an activation', async () => {
+    const rig = makeRig();
+    rig.users.seed(makeUser({ role: 'customer' }));
+    const driver = makeDriver({ backgroundCheckPassedAt: '2026-04-01' });
+    rig.drivers.seed(driver);
+
+    await rig.service.patch(driver.id, { backgroundCheckPassedAt: '2026-05-01' }, NOW);
+    await rig.service.patch(driver.id, { vehicleColor: 'red' }, NOW);
+
+    expect(rig.users.updateCalls).toEqual([]);
+    expect(rig.txCalled()).toBe(false);
   });
 });

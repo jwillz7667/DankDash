@@ -97,6 +97,48 @@ describe('R2Storage', () => {
       expect(presigned.url).toContain('X-Amz-Signature=');
     });
 
+    it('signs an exact contentLength into the URL and surfaces it as a required header', async () => {
+      const storage = new R2Storage(baseConfig);
+      const presigned = await storage.presignUpload({
+        key: 'drivers/u1/documents/license/a.jpg',
+        contentType: 'image/jpeg',
+        contentLengthMax: 10 * 1024 * 1024,
+        contentLength: 123_456,
+      });
+      const signedHeaders = new URL(presigned.url).searchParams.get('X-Amz-SignedHeaders');
+      expect(signedHeaders?.split(';')).toContain('content-length');
+      expect(presigned.headers).toEqual({
+        'Content-Type': 'image/jpeg',
+        'Content-Length': '123456',
+      });
+    });
+
+    it('leaves content-length unsigned when no exact length is given', async () => {
+      const storage = new R2Storage(baseConfig);
+      const presigned = await storage.presignUpload({
+        key: 'uploads/abc.jpg',
+        contentType: 'image/jpeg',
+        contentLengthMax: 1024,
+      });
+      const signedHeaders = new URL(presigned.url).searchParams.get('X-Amz-SignedHeaders');
+      expect(signedHeaders?.split(';')).not.toContain('content-length');
+    });
+
+    it.each([0, -1, 1.5, 2048])(
+      'rejects contentLength %s outside (0, contentLengthMax]',
+      async (n) => {
+        const storage = new R2Storage(baseConfig);
+        await expect(
+          storage.presignUpload({
+            key: 'uploads/abc.jpg',
+            contentType: 'image/jpeg',
+            contentLengthMax: 1024,
+            contentLength: n,
+          }),
+        ).rejects.toBeInstanceOf(ValidationError);
+      },
+    );
+
     it('rejects an empty key with ValidationError', async () => {
       const storage = new R2Storage(baseConfig);
       await expect(
@@ -337,6 +379,45 @@ describe('R2Storage', () => {
     it('rejects an empty key with ValidationError', async () => {
       const storage = new R2Storage(baseConfig);
       await expect(storage.objectExists('')).rejects.toBeInstanceOf(ValidationError);
+    });
+  });
+
+  describe('headObject', () => {
+    it('returns size and content type', async () => {
+      s3Mock.on(HeadObjectCommand).resolves({ ContentLength: 1234, ContentType: 'image/png' });
+      const storage = new R2Storage(baseConfig);
+      await expect(storage.headObject('a/b.png')).resolves.toEqual({
+        contentLength: 1234,
+        contentType: 'image/png',
+      });
+    });
+
+    it('returns nulls for missing metadata fields', async () => {
+      s3Mock.on(HeadObjectCommand).resolves({});
+      const storage = new R2Storage(baseConfig);
+      await expect(storage.headObject('a/b.png')).resolves.toEqual({
+        contentLength: null,
+        contentType: null,
+      });
+    });
+
+    it('returns null for a missing object', async () => {
+      s3Mock
+        .on(HeadObjectCommand)
+        .rejects(Object.assign(new Error('nf'), { name: 'NotFound', $metadata: {} }));
+      const storage = new R2Storage(baseConfig);
+      await expect(storage.headObject('a/b.png')).resolves.toBeNull();
+    });
+
+    it('wraps other errors in ExternalServiceError', async () => {
+      s3Mock.on(HeadObjectCommand).rejects(new Error('timeout'));
+      const storage = new R2Storage(baseConfig);
+      await expect(storage.headObject('a/b.png')).rejects.toBeInstanceOf(ExternalServiceError);
+    });
+
+    it('rejects an empty key with ValidationError', async () => {
+      const storage = new R2Storage(baseConfig);
+      await expect(storage.headObject('')).rejects.toBeInstanceOf(ValidationError);
     });
   });
 });

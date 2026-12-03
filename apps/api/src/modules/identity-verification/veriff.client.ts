@@ -106,6 +106,19 @@ export interface VeriffSession {
  * driver taps Submit before Veriff has rendered a decision; the iOS
  * client then polls until the state moves.
  */
+/**
+ * Person data Veriff extracted from the scanned document (decision
+ * `verification.person`). Every field is nullable: Veriff omits or nulls
+ * what it could not read, and the handoff assessment fails closed on any
+ * missing field it needs. Restricted (DOB, legal name) — never log it.
+ */
+export interface VeriffDecisionPerson {
+  readonly firstName: string | null;
+  readonly lastName: string | null;
+  /** `YYYY-MM-DD`. */
+  readonly dateOfBirth: string | null;
+}
+
 export type VeriffDecision =
   | {
       readonly type: 'approved';
@@ -113,6 +126,8 @@ export type VeriffDecision =
       readonly orderId: string | null;
       readonly decisionAt: string;
       readonly code: number | null;
+      /** `null` when the decision carried no `verification.person` block. */
+      readonly person: VeriffDecisionPerson | null;
     }
   | {
       readonly type: 'declined';
@@ -162,7 +177,23 @@ const SessionResponseSchema = z.object({
  * The `vendorData` round-trips whatever we stashed at session creation
  * — for us, the order UUID — so the receiver can look up the row
  * without scanning by verification id.
+ *
+ * `person` is the document data Veriff read (`firstName`, `lastName`,
+ * `dateOfBirth`), present on both the decision webhook and
+ * `GET /v1/sessions/:id/decision`. It is parsed leniently (any field may
+ * be null or absent) because the fail-closed decision on missing data
+ * belongs to the handoff assessment, not to the transport parser.
  */
+const NullableString = z.union([z.string(), z.null()]).optional();
+
+const DecisionPersonSchema = z
+  .object({
+    firstName: NullableString,
+    lastName: NullableString,
+    dateOfBirth: NullableString,
+  })
+  .passthrough();
+
 const DecisionPayloadSchema = z.object({
   status: z.string().optional(),
   verification: z
@@ -175,6 +206,7 @@ const DecisionPayloadSchema = z.object({
       reasonCode: z.union([z.number(), z.string(), z.null()]).optional(),
       decisionTime: z.union([z.string(), z.null()]).optional(),
       acceptanceTime: z.union([z.string(), z.null()]).optional(),
+      person: z.union([DecisionPersonSchema, z.null()]).optional(),
     })
     .passthrough(),
 });
@@ -397,7 +429,14 @@ export class VeriffClient {
     switch (v.status) {
       case 'approved':
       case 'success':
-        return { type: 'approved', verificationId: v.id, orderId, decisionAt, code };
+        return {
+          type: 'approved',
+          verificationId: v.id,
+          orderId,
+          decisionAt,
+          code,
+          person: projectPerson(v.person),
+        };
       case 'declined':
         return { type: 'declined', verificationId: v.id, orderId, decisionAt, reason, code };
       case 'resubmission_requested':
@@ -445,4 +484,15 @@ export class VeriffClient {
       );
     }
   }
+}
+
+function projectPerson(
+  person: z.infer<typeof DecisionPersonSchema> | null | undefined,
+): VeriffDecisionPerson | null {
+  if (person === null || person === undefined) return null;
+  return {
+    firstName: person.firstName ?? null,
+    lastName: person.lastName ?? null,
+    dateOfBirth: person.dateOfBirth ?? null,
+  };
 }

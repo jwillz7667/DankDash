@@ -102,9 +102,14 @@ export const orderMachine = setup({
         ID_SCAN_FAILED: 'id_scan_failed',
       },
     },
+    // DRIVER_RETURNED from id_scan_passed covers the handoff that the
+    // sale window closed on between the scan and the delivery confirm
+    // (audit 2026-12-02 H-4): delivery is then refused, and the product
+    // must go back to the dispensary instead of stranding in the car.
     id_scan_passed: {
       on: {
         DRIVER_DELIVERED: 'delivered',
+        DRIVER_RETURNED: 'returned_to_store',
       },
     },
     id_scan_failed: {

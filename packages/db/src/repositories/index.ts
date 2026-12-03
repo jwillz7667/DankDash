@@ -21,6 +21,7 @@ export {
   ComplianceChecksRepository,
   MetrcTransactionsRepository,
 } from './compliance.repo.js';
+export { OrderInventoryRestorationsRepository } from './inventory-restorations.repo.js';
 export {
   FavoritesRepository,
   type FavoritesPage,

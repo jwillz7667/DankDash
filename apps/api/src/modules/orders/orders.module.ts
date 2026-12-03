@@ -29,8 +29,10 @@
  *     DispensaryStaffRepository provider.
  */
 import {
+  DispatchOffersRepository,
   DispensariesRepository,
   DriversRepository,
+  OrderInventoryRestorationsRepository,
   OrderEventsRepository,
   OrderItemsRepository,
   OrdersRepository,
@@ -55,6 +57,7 @@ import {
   type OrdersScopedReposFactory,
   type OrdersScopedRepos,
 } from './orders.service.js';
+import { VendorOrderCancelService } from './vendor-order-cancel.service.js';
 import { VendorOrdersController } from './vendor-orders.controller.js';
 
 const ordersReposFactory: OrdersScopedReposFactory = (db: Database): OrdersScopedRepos => ({
@@ -107,6 +110,20 @@ const orderTransitionOutboxDrainerProvider: FactoryProvider<OrderTransitionOutbo
     new OrderTransitionOutboxDrainer({ orders: new OrdersRepository(db), events }),
 };
 
+const vendorOrderCancelServiceProvider: FactoryProvider<VendorOrderCancelService> = {
+  provide: VendorOrderCancelService,
+  inject: [DRIZZLE_DB, OrderTransitionService],
+  useFactory: (db: Database, transitions: OrderTransitionService): VendorOrderCancelService =>
+    new VendorOrderCancelService(
+      db,
+      (scopedDb) => ({
+        dispatchOffers: new DispatchOffersRepository(scopedDb),
+        inventory: new OrderInventoryRestorationsRepository(scopedDb),
+      }),
+      transitions,
+    ),
+};
+
 @Module({
   imports: [AuthModule, ListingsModule],
   controllers: [CustomerOrdersController, VendorOrdersController],
@@ -115,6 +132,7 @@ const orderTransitionOutboxDrainerProvider: FactoryProvider<OrderTransitionOutbo
     orderTransitionServiceProvider,
     orderDispatchQueueListenerProvider,
     orderTransitionOutboxDrainerProvider,
+    vendorOrderCancelServiceProvider,
   ],
   exports: [OrdersService, OrderTransitionService],
 })

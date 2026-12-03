@@ -10,6 +10,9 @@
  *   PATCH /v1/admin/drivers/:id   — update vehicle / insurance /
  *                                   background-check fields. License
  *                                   number is not patchable here.
+ *   POST  /v1/admin/drivers/:id/release
+ *                                 — recover a driver wedged on a
+ *                                   finished order (audit C-1).
  *
  * Auth: admin / superadmin only. The global JwtAuthGuard enforces
  * authentication; @Roles + @UseGuards(RolesGuard) enforces the role
@@ -32,10 +35,16 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { RateLimit } from '../../../common/decorators/rate-limit.decorator.js';
+import { CurrentUser } from '../../auth/decorators/current-user.decorator.js';
 import { Roles } from '../../auth/decorators/roles.decorator.js';
 import { RolesGuard } from '../../auth/guards/roles.guard.js';
 import { AdminDriversService } from './admin-drivers.service.js';
-import { CreateDriverRequestDto, PatchDriverRequestDto } from './dto/index.js';
+import {
+  CreateDriverRequestDto,
+  PatchDriverRequestDto,
+  ReleaseDriverRequestDto,
+} from './dto/index.js';
+import type { AuthenticatedUser } from '../../auth/guards/auth-types.js';
 import type { DriverResponse } from '../dto/index.js';
 
 @Controller('admin/drivers')
@@ -58,5 +67,16 @@ export class AdminDriversController {
     @Body() body: PatchDriverRequestDto,
   ): Promise<DriverResponse> {
     return this.admin.patch(id, body);
+  }
+
+  @Post(':id/release')
+  @HttpCode(HttpStatus.OK)
+  @RateLimit({ name: 'admin-driver-release', tracker: 'user', limit: 30, windowMs: 60_000 })
+  release(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id', new ParseUUIDPipe()) id: string,
+    @Body() body: ReleaseDriverRequestDto,
+  ): Promise<DriverResponse> {
+    return this.admin.release(id, body, user.userId);
   }
 }

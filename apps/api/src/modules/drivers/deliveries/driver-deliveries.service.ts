@@ -13,7 +13,8 @@
  *     discipline as {@link DriverOffersService.accept}, minus the
  *     dispatch_offers row (the open pool has none to validate):
  *       1. Lock the driver row FOR UPDATE, validate online + no current
- *          order.
+ *          order + current insurance, and re-check that the pickup is
+ *          within the dispatch radius of a recent stored position.
  *       2. Route DRIVER_ASSIGNED through `OrderTransitionService.
  *          transitionWithinTx` — this locks the order row and runs the
  *          XState guard, which requires `awaiting_driver`. A second
@@ -41,6 +42,7 @@ import { DriverError } from '@dankdash/types';
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { DRIZZLE_DB } from '../../../infrastructure/drizzle.module.js';
 import { OrderTransitionService } from '../../orders/order-transition.service.js';
+import { assertClaimProximity, assertInsuranceCurrent } from '../driver-eligibility.js';
 import { projectAvailableDelivery } from './available-delivery.projection.js';
 import type { DriverContext } from '../context/driver-context.types.js';
 import type { AvailableDeliveriesResponse, ClaimDeliveryResponse } from './dto/index.js';
@@ -103,6 +105,20 @@ export class DriverDeliveriesService {
           `cannot claim a delivery from status ${driver.currentStatus}`,
           { driverId: ctx.driverId, currentStatus: driver.currentStatus },
         );
+      }
+      assertInsuranceCurrent(driver, now);
+
+      // Re-check range + location freshness under the driver lock (audit
+      // L-1): the board's radius filter is advisory, the claim accepts any
+      // order id. A missing order falls through to the transition, which
+      // reports it as not available.
+      const proximity = await repos.drivers.claimProximity(
+        ctx.driverId,
+        orderId,
+        this.maxRadiusMeters,
+      );
+      if (proximity !== null) {
+        assertClaimProximity({ driverId: ctx.driverId, orderId, ...proximity }, now);
       }
 
       let transition;

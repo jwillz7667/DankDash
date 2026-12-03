@@ -102,6 +102,15 @@ export const ageVerifications = pgTable(
     scanImageKey: text('scan_image_key'),
     selfieImageKey: text('selfie_image_key'),
     documentDobValue: date('document_dob_value'),
+    /**
+     * Whether the provider decision behind this row is final (approved,
+     * declined, or a server-side refusal of an approved scan). Veriff
+     * `resubmission` / `expired` keep the same verification id open, so
+     * their rows are written non-final and the session's final decision
+     * later overwrites them in place (migration 0030, audit C-4). A final
+     * row is never rewritten.
+     */
+    decisionFinal: boolean('decision_final').notNull().default(true),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
   },
   (table) => [

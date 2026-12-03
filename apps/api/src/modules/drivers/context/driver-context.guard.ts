@@ -9,6 +9,11 @@
  *      `driver`. RolesGuard could enforce this, but driver routes have
  *      no other role overlay; doing the check here keeps the controller
  *      surface @UseGuards(DriverContextGuard) alone.
+ *      A principal whose ACCESS TOKEN still says `customer` but whose user
+ *      row was promoted to `driver` since (an approved applicant, audit
+ *      L-3) gets 403 DRIVER_ROLE_CHANGED instead of the generic FORBIDDEN:
+ *      the token's role is stale, and the client refreshes its session
+ *      (refresh re-reads the role from the DB) and retries once.
  *   3. Looks up the `drivers` row for the principal's userId. Drivers
  *      onboard via the admin endpoint (POST /v1/admin/drivers), so the
  *      driver-roled JWT principal is guaranteed to have a row — but a
@@ -23,8 +28,8 @@
  *
  * Runs after JwtAuthGuard (global).
  */
-import { DriversRepository } from '@dankdash/db';
-import { AuthError, ForbiddenError } from '@dankdash/types';
+import { DriversRepository, UsersRepository } from '@dankdash/db';
+import { AuthError, DriverError, ForbiddenError } from '@dankdash/types';
 import { Injectable, type CanActivate, type ExecutionContext } from '@nestjs/common';
 import { DRIVER_CONTEXT_REQUEST_KEY, type DriverContext } from './driver-context.types.js';
 import type { AuthenticatedUser } from '../../auth/guards/auth-types.js';
@@ -37,7 +42,10 @@ interface RequestWithDriverContext extends FastifyRequest {
 
 @Injectable()
 export class DriverContextGuard implements CanActivate {
-  constructor(private readonly drivers: DriversRepository) {}
+  constructor(
+    private readonly drivers: DriversRepository,
+    private readonly users: UsersRepository,
+  ) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const req = context.switchToHttp().getRequest<RequestWithDriverContext>();
@@ -51,6 +59,7 @@ export class DriverContextGuard implements CanActivate {
     }
 
     if (user.role !== 'driver') {
+      await this.rejectStaleRole(user);
       throw new ForbiddenError('Authenticated principal is not a driver', {
         actorRole: user.role,
       });
@@ -70,5 +79,22 @@ export class DriverContextGuard implements CanActivate {
       currentOrderId: driver.currentOrderId,
     };
     return true;
+  }
+
+  /**
+   * Distinguish "not a driver" from "a driver holding a pre-promotion
+   * token": only an activated driver row plus a `driver` role on the user
+   * row counts as the latter.
+   */
+  private async rejectStaleRole(user: AuthenticatedUser): Promise<void> {
+    const driver = await this.drivers.findByUserId(user.userId);
+    if ((driver?.backgroundCheckPassedAt ?? null) === null) return;
+    const current = await this.users.findById(user.userId);
+    if (current?.role !== 'driver') return;
+    throw new DriverError(
+      'DRIVER_ROLE_CHANGED',
+      'the access token predates a role change; refresh the session and retry',
+      { tokenRole: user.role, currentRole: current.role },
+    );
   }
 }

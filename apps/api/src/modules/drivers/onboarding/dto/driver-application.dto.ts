@@ -16,15 +16,13 @@
  * and is hashed inside the service — it is never stored or logged in
  * clear.
  *
- * `documents` carries the metadata the iOS client captured for each
- * required slot (driver's license, insurance, registration). The blob
- * bytes are NOT uploaded here — there is no presigned-upload surface in
- * the codebase yet, and the `storageKey` the client sends is a local
- * sandbox filename, not an R2 object key. The service validates the
- * manifest at the boundary but does not persist the keys; wiring the
- * real upload + `insuranceDocKey` linkage is a separate, future surface.
- * Keeping the field in the contract now means the client half is stable
- * the day that surface lands.
+ * `documents` carries one entry per slot (driver's license, insurance,
+ * registration); all three are required, checked in the service so a
+ * missing one answers 422 DRIVER_DOCUMENT_INVALID `missing_kind`. The bytes are uploaded first, straight to the
+ * PRIVATE bucket, through `POST /v1/driver/applications/document-uploads`
+ * (audit H-21); `storageKey` is the `key` that call returned. The service
+ * verifies each key (caller's own prefix + kind, object exists, size cap,
+ * content type) and persists it on the drivers row.
  */
 import { createZodDto } from 'nestjs-zod';
 import { z } from 'zod';
@@ -43,7 +41,7 @@ export type ApplicationDocumentKind = z.infer<typeof ApplicationDocumentKindSche
 const ApplicationDocumentSchema = z
   .object({
     kind: ApplicationDocumentKindSchema,
-    /** Local sandbox filename today; an R2 key once uploads land. */
+    /** The private-bucket `key` returned by the document-uploads call. */
     storageKey: z.string().min(1).max(500),
     mimeType: z.string().min(1).max(127),
     /** 50 MB ceiling — a scanned ID / insurance PDF is well under this. */
@@ -99,3 +97,35 @@ export const DriverApplicationResponseSchema = z
 export type DriverApplicationResponse = z.infer<typeof DriverApplicationResponseSchema>;
 
 export class DriverApplicationResponseDto extends createZodDto(DriverApplicationResponseSchema) {}
+
+/**
+ * POST /v1/driver/applications/document-uploads — presigned PUT into the
+ * private bucket for one onboarding document (audit H-21). `contentLength`
+ * is the exact byte size the client will PUT; it is signed into the URL.
+ */
+export const DocumentUploadKindSchema = z.enum(['license', 'insurance', 'registration']);
+export type DocumentUploadKind = z.infer<typeof DocumentUploadKindSchema>;
+
+export const DocumentUploadRequestSchema = z
+  .object({
+    kind: DocumentUploadKindSchema,
+    contentType: z.enum(['image/jpeg', 'image/png', 'application/pdf']),
+    contentLength: z
+      .number()
+      .int()
+      .min(1)
+      .max(10 * 1024 * 1024),
+  })
+  .strict();
+
+export type DocumentUploadRequest = z.infer<typeof DocumentUploadRequestSchema>;
+
+export class DocumentUploadRequestDto extends createZodDto(DocumentUploadRequestSchema) {}
+
+export interface DocumentUploadResponse {
+  /** Presigned PUT URL; send the bytes with the declared Content-Type. */
+  readonly uploadUrl: string;
+  /** Object key to send back as `documents[].storageKey`. */
+  readonly key: string;
+  readonly expiresAt: string;
+}

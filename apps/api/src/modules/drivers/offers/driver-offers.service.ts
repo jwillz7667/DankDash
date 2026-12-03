@@ -54,6 +54,7 @@ import { Inject, Injectable, Logger } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { DRIZZLE_DB } from '../../../infrastructure/drizzle.module.js';
 import { OrderTransitionService } from '../../orders/order-transition.service.js';
+import { assertInsuranceCurrent } from '../driver-eligibility.js';
 import { projectDispatchOffer } from './dispatch-offer.projection.js';
 import {
   OFFER_ACCEPTED_EVENT,
@@ -150,6 +151,9 @@ export class DriverOffersService {
           { driverId: ctx.driverId, currentStatus: driver.currentStatus },
         );
       }
+      // Insurance can lapse mid-shift; re-check at every new assignment
+      // (audit L-2).
+      assertInsuranceCurrent(driver, now);
 
       // Route DRIVER_ASSIGNED through the order transition chokepoint
       // — concurrent CUSTOMER_CANCEL / STORE_CANCEL / DISPATCH_FAILED

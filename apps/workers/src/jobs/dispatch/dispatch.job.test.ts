@@ -271,9 +271,12 @@ describe('runDispatchJob', () => {
     expect(summary.offered).toBe(1);
     expect(summary.considered).toBe(1);
     expect(summary.errors).toBe(0);
+    // The job's clock is passed through so the repository's insurance
+    // filter (audit L-2) is evaluated against the tick time.
     expect(fakes.findCandidates).toHaveBeenCalledWith(
       'disp-1',
       DEFAULT_SCORING_PARAMS.maxRadiusMeters,
+      NOW,
     );
     expect(fakes.createOffer).toHaveBeenCalledTimes(1);
     const offerArg = fakes.createOffer.mock.calls[0]?.[0] as NewDispatchOffer;

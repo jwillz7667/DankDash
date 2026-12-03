@@ -84,6 +84,8 @@ function makeDriver(overrides: Partial<Driver> = {}): Driver {
     vehiclePlate: null,
     vehicleColor: null,
     insuranceDocKey: null,
+    licenseDocKey: null,
+    registrationDocKey: null,
     insuranceExpiresAt: TOMORROW_ISO,
     backgroundCheckPassedAt: YESTERDAY_ISO,
     backgroundCheckProviderRef: null,
@@ -384,17 +386,34 @@ describe('DriverShiftService.start', () => {
     expect(res.driverId).toBe(DRIVER_ID);
   });
 
-  it('allows null insuranceExpiresAt (no policy on file is not a self-block)', async () => {
-    // The admin onboarding flow doesn't require insurance to be present
-    // at create-time; this matches the create DTO. Insurance expiry is
-    // only enforced when *populated*. Operator policy can refuse to set
-    // status='active' until insurance is present, but the runtime check
-    // here is a freshness gate, not a presence gate.
+  it('refuses a driver with no insurance on file (audit L-2: presence is required)', async () => {
     const rig = makeRig();
     rig.drivers.row = makeDriver({ insuranceExpiresAt: null });
 
-    const res = await rig.service.start(makeContext(), { startingLocation: START_LOC }, NOW);
+    await expect(
+      rig.service.start(makeContext(), { startingLocation: START_LOC }, NOW),
+    ).rejects.toMatchObject({ code: 'DRIVER_INSURANCE_MISSING', statusCode: 422 });
+  });
+
+  it('compares the insurance expiry against the America/Chicago date, not UTC', async () => {
+    // 2026-05-20 02:00 UTC is still 2026-05-19 21:00 in Chicago: a policy
+    // expiring 2026-05-19 is in force through the end of that local day.
+    const lateEvening = new Date('2026-05-20T02:00:00.000Z');
+    const rig = makeRig();
+    rig.drivers.row = makeDriver({ insuranceExpiresAt: '2026-05-19' });
+    const res = await rig.service.start(
+      makeContext(),
+      { startingLocation: START_LOC },
+      lateEvening,
+    );
     expect(res.driverId).toBe(DRIVER_ID);
+
+    const nextMorning = new Date('2026-05-20T13:00:00.000Z');
+    const rig2 = makeRig();
+    rig2.drivers.row = makeDriver({ insuranceExpiresAt: '2026-05-19' });
+    await expect(
+      rig2.service.start(makeContext(), { startingLocation: START_LOC }, nextMorning),
+    ).rejects.toMatchObject({ code: 'DRIVER_INSURANCE_EXPIRED' });
   });
 
   it('throws DRIVER_NOT_FOUND if the row disappears between guard and tx', async () => {
