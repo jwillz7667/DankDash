@@ -33,6 +33,21 @@ import { uuidv7 } from 'uuidv7';
 
 const HEADER = 'x-request-id';
 
+/**
+ * Infra Info (audit): a caller-supplied id is echoed into a response header,
+ * every log line and every error envelope, so it is only trusted when it is
+ * short and made of token characters. Anything else (oversized, CR/LF,
+ * spaces, quotes, non-ASCII) is replaced by a fresh UUIDv7.
+ */
+export const MAX_INCOMING_REQUEST_ID_LENGTH = 128;
+const REQUEST_ID_PATTERN = /^[A-Za-z0-9._:-]+$/;
+
+export function acceptIncomingRequestId(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  if (value.length === 0 || value.length > MAX_INCOMING_REQUEST_ID_LENGTH) return null;
+  return REQUEST_ID_PATTERN.test(value) ? value : null;
+}
+
 interface RequestWithId extends FastifyRequest {
   requestId?: string;
 }
@@ -42,8 +57,7 @@ export class RequestIdInterceptor implements NestInterceptor {
   intercept(context: ExecutionContext, next: CallHandler): Observable<unknown> {
     const req = context.switchToHttp().getRequest<RequestWithId>();
     const res = context.switchToHttp().getResponse<FastifyReply>();
-    const incoming = req.headers[HEADER];
-    const id = typeof incoming === 'string' && incoming.length > 0 ? incoming : uuidv7();
+    const id = acceptIncomingRequestId(req.headers[HEADER]) ?? uuidv7();
     req.requestId = id;
     void res.header('X-Request-Id', id);
 
