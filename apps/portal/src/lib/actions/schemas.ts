@@ -139,7 +139,7 @@ const IsoDateTime = z.string().datetime({ offset: true });
 export const CreateVendorPromotionInputSchema: z.ZodType<CreateVendorPromotionInput> = z
   .object({
     code: z.string().trim().min(1).max(64),
-    type: z.enum(['percent', 'fixed_amount', 'free_delivery']),
+    type: z.enum(['percent', 'fixed_amount']),
     value: z.number().int().min(0).max(MAX_CENTS),
     minSubtotalCents: Cents.optional(),
     maxDiscountCents: Cents.nullable().optional(),

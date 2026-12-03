@@ -10,15 +10,25 @@
  * the float-safe `parseInputToCents` before it hits the payload — never a
  * `dollars * 100` multiply. Start/end are entered as local wall-clock and
  * folded to a UTC ISO instant. The server re-validates every field.
+ *
+ * A vendor promo is dispensary-funded, so the editor applies the API's
+ * funding cap (H-13) before submitting: a percent code may not exceed
+ * MAX_DISPENSARY_FUNDED_PERCENT, and a fixed amount may not exceed the
+ * minimum subtotal less the platform fee. Both bounds come from
+ * @dankdash/pricing, the same source the API validates against.
+ * `free_delivery` is not offered: the API refuses it while delivery is free
+ * (L-7).
  */
+import { MAX_DISPENSARY_FUNDED_PERCENT, maxDispensaryFundedDiscountCents } from '@dankdash/pricing';
 import { Loader2, X } from 'lucide-react';
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import {
+  type CreatablePromoType,
   type CreateVendorPromotionInput,
-  type PromoType,
   type VendorPromotion,
 } from '../../lib/api/vendor-promotions.js';
 import { parseInputToCents } from '../../lib/listings/format.js';
+import { formatMoney } from '../../lib/orders/format.js';
 import {
   datetimeLocalToIso,
   isValidPromoCode,
@@ -32,7 +42,7 @@ import { Button } from '../ui/button.js';
 import { Input } from '../ui/input.js';
 import type { VendorPromotionActions } from '../../lib/promotions/promotion-actions.js';
 
-const PROMO_TYPES: readonly PromoType[] = ['percent', 'fixed_amount', 'free_delivery'];
+const PROMO_TYPES: readonly CreatablePromoType[] = ['percent', 'fixed_amount'];
 const SELECT_CLASS =
   'h-10 w-full rounded-md border border-outline bg-surface px-3 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-moss-500 disabled:opacity-50';
 
@@ -46,7 +56,7 @@ export interface PromotionEditorProps {
 
 interface FormState {
   code: string;
-  type: PromoType;
+  type: CreatablePromoType;
   percentValue: string;
   amountDollars: string;
   minSubtotalDollars: string;
@@ -89,24 +99,34 @@ function buildPayload(form: FormState): BuildResult {
     return { error: 'Code must be 3–40 characters using A–Z, 0–9, and hyphens.' };
   }
 
-  let value: number;
-  if (form.type === 'percent') {
-    const percent = parsePercent(form.percentValue);
-    if (percent === null) return { error: 'Percent must be a whole number from 1 to 100.' };
-    value = percent;
-  } else if (form.type === 'fixed_amount') {
-    const cents = parseInputToCents(form.amountDollars);
-    if (cents === null || cents <= 0) return { error: 'Enter a discount amount greater than $0.' };
-    value = cents;
-  } else {
-    value = 0;
-  }
-
   let minSubtotalCents = 0;
   if (form.minSubtotalDollars.trim() !== '') {
     const cents = parseInputToCents(form.minSubtotalDollars);
     if (cents === null) return { error: 'Minimum subtotal must be a dollar amount like 25.00.' };
     minSubtotalCents = cents;
+  }
+
+  let value: number;
+  if (form.type === 'percent') {
+    const percent = parsePercent(form.percentValue);
+    if (percent === null || percent > MAX_DISPENSARY_FUNDED_PERCENT) {
+      return {
+        error: `Percent must be a whole number from 1 to ${String(MAX_DISPENSARY_FUNDED_PERCENT)}.`,
+      };
+    }
+    value = percent;
+  } else {
+    const cents = parseInputToCents(form.amountDollars);
+    if (cents === null || cents <= 0) return { error: 'Enter a discount amount greater than $0.' };
+    const capCents = maxDispensaryFundedDiscountCents(minSubtotalCents);
+    if (cents > capCents) {
+      return {
+        error:
+          `With this minimum subtotal the discount can be at most ${formatMoney(capCents)} ` +
+          '(the minimum subtotal less the platform fee). Lower the amount or raise the minimum subtotal.',
+      };
+    }
+    value = cents;
   }
 
   let maxDiscountCents: number | null = null;
@@ -250,7 +270,7 @@ export function PromotionEditor({
             <select
               value={form.type}
               onChange={(e) => {
-                set('type', e.target.value as PromoType);
+                set('type', e.target.value as CreatablePromoType);
               }}
               disabled={busy}
               className={SELECT_CLASS}
@@ -303,12 +323,6 @@ export function PromotionEditor({
                 placeholder="5.00"
               />
             </Field>
-          ) : null}
-
-          {form.type === 'free_delivery' ? (
-            <p className="rounded-md border border-info/30 bg-info-soft px-3 py-2 text-xs text-info">
-              Waives the delivery fee at checkout. No discount value to set.
-            </p>
           ) : null}
 
           <Field label="Minimum subtotal ($, optional)">

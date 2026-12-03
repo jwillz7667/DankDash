@@ -5,21 +5,32 @@
  * Next bundle (same rationale as the other vendor-*.ts clients).
  *
  * Money rides as integer CENTS end-to-end (`minSubtotalCents`,
- * `maxDiscountCents`); `value` is polymorphic by `type` — whole percent for
+ * `maxDiscountCents`); `value` is polymorphic by `type`: whole percent for
  * `percent`, integer cents for `fixed_amount`, and `0` for `free_delivery`.
+ * New `free_delivery` codes are refused by the API while delivery is free
+ * (L-7), so the create body only takes `CreatablePromoType`; the type stays
+ * in `PromoType` because legacy codes can still be listed.
  * The editor converts vendor-entered dollars to cents before building the
  * payload and never does float math on the wire values.
  */
 import type { ApiClient } from './client.js';
 
 export type PromoType = 'percent' | 'fixed_amount' | 'free_delivery';
+/** Types a vendor can create today. */
+export type CreatablePromoType = Exclude<PromoType, 'free_delivery'>;
 export type PromoScope = 'platform' | 'dispensary';
 
 export interface VendorPromotion {
   readonly id: string;
   readonly code: string;
   readonly type: PromoType;
-  /** Whole percent (1..100) for `percent`, integer cents for `fixed_amount`, `0` for `free_delivery`. */
+  /**
+   * `percent`: whole percent, 1..MAX_DISPENSARY_FUNDED_PERCENT (@dankdash/pricing)
+   * for a dispensary code, 1..100 for a platform code.
+   * `fixed_amount`: integer cents, at most the minimum subtotal less the
+   * platform fee for a dispensary code.
+   * `free_delivery` (legacy only): `0`.
+   */
   readonly value: number;
   readonly scope: PromoScope;
   readonly dispensaryId: string | null;
@@ -40,7 +51,7 @@ export interface VendorPromotion {
 /** Create body — mirrors CreatePromoRequest. Dispensary ownership is header-derived. */
 export interface CreateVendorPromotionInput {
   readonly code: string;
-  readonly type: PromoType;
+  readonly type: CreatablePromoType;
   readonly value: number;
   readonly minSubtotalCents?: number;
   readonly maxDiscountCents?: number | null;

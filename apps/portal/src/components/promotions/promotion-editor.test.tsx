@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { MAX_DISPENSARY_FUNDED_PERCENT, maxDispensaryFundedDiscountCents } from '@dankdash/pricing';
 import { describe, expect, it, vi } from 'vitest';
 import { PromotionEditor } from './promotion-editor.js';
 import type {
@@ -79,33 +80,91 @@ describe('PromotionEditor', () => {
       target: { value: 'fixed_amount' },
     });
     fireEvent.change(screen.getByLabelText('Amount off ($)'), { target: { value: '5.00' } });
+    fireEvent.change(screen.getByLabelText('Minimum subtotal ($, optional)'), {
+      target: { value: '25' },
+    });
     fireEvent.click(screen.getByTestId('promotion-editor-save'));
 
     await waitFor(() => {
       expect(actions.create).toHaveBeenCalledTimes(1);
     });
     const payload = actions.create.mock.calls[0]?.[0];
-    expect(payload).toMatchObject({ type: 'fixed_amount', value: 500 });
+    expect(payload).toMatchObject({ type: 'fixed_amount', value: 500, minSubtotalCents: 2500 });
     expect(payload).not.toHaveProperty('maxDiscountCents');
   });
 
-  it('sends value 0 for a free-delivery promo', async () => {
+  it('blocks a fixed amount above the minimum subtotal less the platform fee', async () => {
     const actions = makeActions();
     render(<PromotionEditor onClose={vi.fn()} onCreated={vi.fn()} actions={actions} now={NOW} />);
 
-    fireEvent.change(screen.getByLabelText('Code'), { target: { value: 'FREESHIP' } });
+    const cap = maxDispensaryFundedDiscountCents(2500);
+    fireEvent.change(screen.getByLabelText('Code'), { target: { value: 'TOOMUCH' } });
     fireEvent.change(screen.getByTestId('promotion-editor-type'), {
-      target: { value: 'free_delivery' },
+      target: { value: 'fixed_amount' },
+    });
+    fireEvent.change(screen.getByLabelText('Amount off ($)'), {
+      target: { value: ((cap + 1) / 100).toFixed(2) },
+    });
+    fireEvent.change(screen.getByLabelText('Minimum subtotal ($, optional)'), {
+      target: { value: '25' },
+    });
+    fireEvent.click(screen.getByTestId('promotion-editor-save'));
+
+    expect(await screen.findByTestId('promotion-editor-error')).toHaveTextContent(
+      'at most $' + (cap / 100).toFixed(2),
+    );
+    expect(actions.create).not.toHaveBeenCalled();
+  });
+
+  it('accepts a fixed amount exactly at the cap', async () => {
+    const actions = makeActions();
+    render(<PromotionEditor onClose={vi.fn()} onCreated={vi.fn()} actions={actions} now={NOW} />);
+
+    const cap = maxDispensaryFundedDiscountCents(2500);
+    fireEvent.change(screen.getByLabelText('Code'), { target: { value: 'ATCAP' } });
+    fireEvent.change(screen.getByTestId('promotion-editor-type'), {
+      target: { value: 'fixed_amount' },
+    });
+    fireEvent.change(screen.getByLabelText('Amount off ($)'), {
+      target: { value: (cap / 100).toFixed(2) },
+    });
+    fireEvent.change(screen.getByLabelText('Minimum subtotal ($, optional)'), {
+      target: { value: '25' },
     });
     fireEvent.click(screen.getByTestId('promotion-editor-save'));
 
     await waitFor(() => {
       expect(actions.create).toHaveBeenCalledTimes(1);
     });
-    expect(actions.create.mock.calls[0]?.[0]).toMatchObject({
-      type: 'free_delivery',
-      value: 0,
+    expect(actions.create.mock.calls[0]?.[0]).toMatchObject({ value: cap });
+  });
+
+  it('blocks a fixed amount with no minimum subtotal', async () => {
+    const actions = makeActions();
+    render(<PromotionEditor onClose={vi.fn()} onCreated={vi.fn()} actions={actions} now={NOW} />);
+
+    fireEvent.change(screen.getByLabelText('Code'), { target: { value: 'NOMIN' } });
+    fireEvent.change(screen.getByTestId('promotion-editor-type'), {
+      target: { value: 'fixed_amount' },
     });
+    fireEvent.change(screen.getByLabelText('Amount off ($)'), { target: { value: '5.00' } });
+    fireEvent.click(screen.getByTestId('promotion-editor-save'));
+
+    expect(await screen.findByTestId('promotion-editor-error')).toHaveTextContent(
+      /minimum subtotal/i,
+    );
+    expect(actions.create).not.toHaveBeenCalled();
+  });
+
+  it('does not offer free delivery as a promo type', () => {
+    render(
+      <PromotionEditor onClose={vi.fn()} onCreated={vi.fn()} actions={makeActions()} now={NOW} />,
+    );
+
+    const options = Array.from(
+      screen.getByTestId('promotion-editor-type').querySelectorAll('option'),
+    ).map((o) => o.value);
+    expect(options).toEqual(['percent', 'fixed_amount']);
   });
 
   it('blocks an invalid code without calling the API', async () => {
@@ -122,6 +181,40 @@ describe('PromotionEditor', () => {
     expect(actions.create).not.toHaveBeenCalled();
   });
 
+  it('blocks a percent above the dispensary-funded cap', async () => {
+    const actions = makeActions();
+    render(<PromotionEditor onClose={vi.fn()} onCreated={vi.fn()} actions={actions} now={NOW} />);
+
+    fireEvent.change(screen.getByLabelText('Code'), { target: { value: 'BIG' } });
+    fireEvent.change(screen.getByLabelText('Percent off (%)'), {
+      target: { value: String(MAX_DISPENSARY_FUNDED_PERCENT + 1) },
+    });
+    fireEvent.click(screen.getByTestId('promotion-editor-save'));
+
+    expect(await screen.findByTestId('promotion-editor-error')).toHaveTextContent(
+      'whole number from 1 to ' + String(MAX_DISPENSARY_FUNDED_PERCENT),
+    );
+    expect(actions.create).not.toHaveBeenCalled();
+  });
+
+  it('accepts a percent exactly at the cap', async () => {
+    const actions = makeActions();
+    render(<PromotionEditor onClose={vi.fn()} onCreated={vi.fn()} actions={actions} now={NOW} />);
+
+    fireEvent.change(screen.getByLabelText('Code'), { target: { value: 'ATCAP' } });
+    fireEvent.change(screen.getByLabelText('Percent off (%)'), {
+      target: { value: String(MAX_DISPENSARY_FUNDED_PERCENT) },
+    });
+    fireEvent.click(screen.getByTestId('promotion-editor-save'));
+
+    await waitFor(() => {
+      expect(actions.create).toHaveBeenCalledTimes(1);
+    });
+    expect(actions.create.mock.calls[0]?.[0]).toMatchObject({
+      value: MAX_DISPENSARY_FUNDED_PERCENT,
+    });
+  });
+
   it('blocks a percent outside 1..100', async () => {
     const actions = makeActions();
     render(<PromotionEditor onClose={vi.fn()} onCreated={vi.fn()} actions={actions} now={NOW} />);
@@ -131,7 +224,7 @@ describe('PromotionEditor', () => {
     fireEvent.click(screen.getByTestId('promotion-editor-save'));
 
     expect(await screen.findByTestId('promotion-editor-error')).toHaveTextContent(
-      /whole number from 1 to 100/i,
+      'whole number from 1 to ' + String(MAX_DISPENSARY_FUNDED_PERCENT),
     );
     expect(actions.create).not.toHaveBeenCalled();
   });

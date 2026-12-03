@@ -19,6 +19,7 @@
   "dependencies": {
     "@auth/core": "0.37.2",
     "@dankdash/compliance": "workspace:*",
+    "@dankdash/pricing": "workspace:*",
     "@dankdash/types": "workspace:*",
     "@dnd-kit/accessibility": "^3.1.1",
     "@dnd-kit/core": "^6.3.1",
