@@ -603,7 +603,8 @@ public struct DriverRootFeature: Sendable {
   ///   4. clear the resumable shift snapshot (last lat/lng), the onboarding
   ///      document files and the application draft (license number);
   ///   5. on a voluntary sign-out, retire the push registration, revoke
-  ///      the server session and clear the keychain.
+  ///      the server session and clear the keychain; after a terminal 401
+  ///      (no session left), forget the push registration id instead.
   private func sessionTeardown(endShiftAt: Coordinate?, revokeServerSession: Bool) -> Effect<Action> {
     let cancellations: [Effect<Action>] = DriverShiftFeature.CancelID.allCases.map { Effect<Action>.cancel(id: $0) }
       + DriverOnboardingFeature.CancelID.allCases.map { Effect<Action>.cancel(id: $0) }
@@ -633,6 +634,8 @@ public struct DriverRootFeature: Sendable {
         }
         if revokeServerSession {
           await session.signOut()
+        } else {
+          await session.didInvalidate()
         }
       }
     )

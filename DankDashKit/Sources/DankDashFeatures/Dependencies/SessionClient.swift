@@ -21,22 +21,34 @@ private let sessionLog = Logger(subsystem: "com.dankdash", category: "Session")
 ///   - ``invalidations`` yields whenever the API layer ended the session
 ///     (terminal 401). The tokens are already gone by then; subscribers
 ///     route to sign-in and stop every session-scoped side effect.
+///   - ``didInvalidate`` is what the root runs after such an invalidation.
+///     With no session left the push row can't be retired
+///     (`DELETE /v1/me/push-tokens/:id` needs auth), so it only forgets
+///     the stored registration id. The server row stays active until the
+///     next sign-in on this device re-registers the same APNs token, which
+///     deactivates every other user's row carrying it (remediation
+///     contracts, Push tokens). Until then the signed-out user's pushes
+///     can still reach this device; that is the strictest behavior
+///     available without a session.
 public struct SessionClient: Sendable {
   public var didSignIn: @Sendable () async -> Void
   public var signOut: @Sendable () async -> Void
   public var discardLocalSession: @Sendable () async -> Void
   public var invalidations: @Sendable () async -> AsyncStream<SessionInvalidationReason>
+  public var didInvalidate: @Sendable () async -> Void
 
   public init(
     didSignIn: @Sendable @escaping () async -> Void,
     signOut: @Sendable @escaping () async -> Void,
     discardLocalSession: @Sendable @escaping () async -> Void,
-    invalidations: @Sendable @escaping () async -> AsyncStream<SessionInvalidationReason>
+    invalidations: @Sendable @escaping () async -> AsyncStream<SessionInvalidationReason>,
+    didInvalidate: @Sendable @escaping () async -> Void = {}
   ) {
     self.didSignIn = didSignIn
     self.signOut = signOut
     self.discardLocalSession = discardLocalSession
     self.invalidations = invalidations
+    self.didInvalidate = didInvalidate
   }
 }
 
@@ -74,7 +86,8 @@ public extension SessionClient {
         await forgetPushToken()
         await apiClient.endSession(ifGeneration: generation)
       },
-      invalidations: { await events.invalidations() }
+      invalidations: { await events.invalidations() },
+      didInvalidate: { await forgetPushToken() }
     )
   }
 

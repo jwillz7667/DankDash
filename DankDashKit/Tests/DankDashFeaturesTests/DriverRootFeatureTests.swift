@@ -470,7 +470,8 @@ final class DriverRootFeatureTests: XCTestCase {
         didSignIn: {},
         signOut: { calls.withValue { $0.append("signOut") } },
         discardLocalSession: {},
-        invalidations: { invalidations }
+        invalidations: { invalidations },
+        didInvalidate: { calls.withValue { $0.append("didInvalidate") } }
       )
       $0.driverAppAPIClient = DriverAppAPIClient(
         getMe: { driver },
@@ -500,8 +501,8 @@ final class DriverRootFeatureTests: XCTestCase {
     XCTAssertNil(store.state.signedInUser)
     XCTAssertEqual(
       calls.value.filter { $0 != "documents.clearAll" && $0 != "draft.clear" },
-      ["endUpdates", "disconnect", "sessionStore.clear"],
-      "No endShift and no server sign-out: the session is already gone."
+      ["endUpdates", "disconnect", "sessionStore.clear", "didInvalidate"],
+      "No endShift and no server sign-out: the session is already gone. The push registration id is forgotten (M-20)."
     )
   }
 

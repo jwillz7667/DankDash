@@ -261,8 +261,12 @@ public struct RootFeature: Sendable {
         // Already signed out (or never signed in): nothing to tear down.
         guard state.screen == .signedIn else { return .none }
         Self.resetToSignedOut(&state)
-        // The API layer already cleared the tokens; only the socket is left.
-        return .run { _ in await realtimeClient.disconnect() }
+        // The API layer already cleared the tokens; the socket and the
+        // stored push registration id are what's left.
+        return .run { _ in
+          await realtimeClient.disconnect()
+          await session.didInvalidate()
+        }
 
       case .deepLinkReceived(let url):
         // Pure parse. Unknown / malformed URLs are silently ignored —

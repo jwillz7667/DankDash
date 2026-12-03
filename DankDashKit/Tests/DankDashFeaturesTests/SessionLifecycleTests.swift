@@ -114,6 +114,27 @@ final class SessionLifecycleTests: XCTestCase {
     XCTAssertNil(refresh)
   }
 
+  func test_didInvalidate_forgetsPushTokenWithoutServerCalls() async throws {
+    let interceptor = InMemoryAuthInterceptor()
+    let requests = LockIsolated<[String]>([])
+    let session = RecordingSession(requests: requests) { request in
+      (Data(), Self.response(request, status: 204))
+    }
+    let pushCalls = LockIsolated<[String]>([])
+    let client = SessionClient.live(
+      apiClient: APIClient(baseURL: baseURL, session: session, interceptor: interceptor),
+      events: SessionEventBroadcaster(),
+      registerPushToken: {},
+      unregisterPushToken: { pushCalls.withValue { $0.append("unregister") } },
+      forgetPushToken: { pushCalls.withValue { $0.append("forget") } }
+    )
+
+    await client.didInvalidate()
+
+    XCTAssertEqual(requests.value, [], "no session left: the DELETE can't be sent")
+    XCTAssertEqual(pushCalls.value, ["forget"])
+  }
+
   // MARK: - PushTokenRegistrar
 
   func test_registrar_registersTokenAndStoresServerId_thenUnregistersById() async throws {

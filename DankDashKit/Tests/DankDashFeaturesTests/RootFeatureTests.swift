@@ -230,7 +230,8 @@ final class RootFeatureTests: XCTestCase {
         didSignIn: {},
         signOut: { calls.withValue { $0.append("signOut") } },
         discardLocalSession: {},
-        invalidations: { invalidations }
+        invalidations: { invalidations },
+        didInvalidate: { calls.withValue { $0.append("didInvalidate") } }
       )
       $0.realtimeClient.disconnect = { calls.withValue { $0.append("disconnect") } }
     }
@@ -248,8 +249,8 @@ final class RootFeatureTests: XCTestCase {
 
     XCTAssertEqual(
       calls.value,
-      ["disconnect"],
-      "The API layer already cleared the tokens; no server sign-out on an invalidated session."
+      ["disconnect", "didInvalidate"],
+      "No server sign-out on an invalidated session, but the push registration id is forgotten (M-20)."
     )
   }
 
