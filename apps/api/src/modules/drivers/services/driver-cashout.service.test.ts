@@ -82,6 +82,11 @@ class FakePayouts {
   transitions: Array<{ id: string; to: PayoutStatus }> = [];
   constructor(private readonly ledger: FakeLedger) {}
 
+  /** Driver bank on file, as `recipientBankAccountRef` would read it. */
+  bankOnFile: string | null = 'ba_driver_on_file';
+
+  recipientBankAccountRef = (): Promise<string | null> => Promise.resolve(this.bankOnFile);
+
   lockRecipient = (type: PayoutRecipient, id: string): Promise<void> => {
     this.lockCalls.push({ type, id });
     return Promise.resolve();
@@ -103,6 +108,7 @@ class FakePayouts {
       initiatedAt: null,
       completedAt: null,
       failureReason: null,
+      dispatchBankAccountRef: input.dispatchBankAccountRef ?? null,
       createdAt: PIN_NOW,
       updatedAt: PIN_NOW,
     };
@@ -233,7 +239,21 @@ describe('DriverCashoutService.requestCashout', () => {
       payoutId: payouts.rows[0]?.id,
       amountCents: 3_000,
       periodStart: new Date('2026-05-19T00:00:00.000Z'),
+      bankAccountId: 'ba_driver_on_file',
     });
+    // Pinned on the row so the sweeper's retry sends the same body (M-26).
+    expect(payouts.rows[0]?.dispatchBankAccountRef).toBe('ba_driver_on_file');
+  });
+
+  it('omits the bank account when the driver has none on file', async () => {
+    const { service, ledger, payouts, gateway } = build();
+    payouts.bankOnFile = null;
+    ledger.rows.push(entry({ creditCents: 5_000 }));
+
+    await service.requestCashout(DRIVER_USER_ID, 1_000);
+
+    expect(payouts.rows[0]?.dispatchBankAccountRef).toBeNull();
+    expect(gateway.calls[0]).not.toHaveProperty('bankAccountId');
   });
 
   it('a second cashout cannot spend what the first already debited (no double pay)', async () => {

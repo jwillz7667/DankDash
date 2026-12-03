@@ -48,6 +48,7 @@ export class StubAeropayDriverPayoutGateway implements AeropayDriverPayoutGatewa
     readonly amountCents: number;
     readonly periodStart: Date;
     readonly periodEnd: Date;
+    readonly bankAccountId?: string;
   }): Promise<string | null> {
     this.logger.log(
       {
@@ -75,7 +76,8 @@ export interface LiveAeropayDriverPayoutGatewayConfig {
  *
  * Flow (mirrors `dispatchPayout` in the nightly payout job):
  *
- *   1. Resolve the driver's linked bank account via
+ *   1. Use the bank account pinned on the payout row (`bankAccountId`), or
+ *      resolve the driver's linked bank account via
  *      `DriversRepository.findByUserId(driverUserId).aeropayAccountRef`.
  *      Missing driver or missing ref → typed `PaymentError`
  *      (`PAYMENT_METHOD_INVALID`, 422, `reason: driver_bank_account_not_linked`).
@@ -113,9 +115,14 @@ export class LiveAeropayDriverPayoutGateway implements AeropayDriverPayoutGatewa
     readonly amountCents: number;
     readonly periodStart: Date;
     readonly periodEnd: Date;
+    readonly bankAccountId?: string;
   }): Promise<string | null> {
-    const driver = await this.drivers.findByUserId(input.driverUserId);
-    const bankAccountId = driver?.aeropayAccountRef ?? null;
+    // The account pinned on the payout row wins (M-26): a retry must send the
+    // same body under the same idempotency key even if the driver re-linked.
+    const bankAccountId =
+      input.bankAccountId ??
+      (await this.drivers.findByUserId(input.driverUserId))?.aeropayAccountRef ??
+      null;
     if (bankAccountId === null) {
       throw new PaymentError(
         'PAYMENT_METHOD_INVALID',

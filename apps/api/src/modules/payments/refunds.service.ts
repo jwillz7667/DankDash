@@ -29,6 +29,12 @@
  * refund row under the payment row lock, so a duplicate finalize never
  * double-reverses. The ledger legs reverse taxes, platform fee and tip in
  * proportion instead of charging the dispensary for all of it (M-8).
+ *
+ * Provider errors (H-10): a definitive Aeropay rejection fails the refund
+ * (402). A timeout or 5xx leaves it `pending` and surfaces a 502; the attempt
+ * is stamped on the row, so the workers' refund retry sweep finalizes it under
+ * the same `refund:<id>` key instead of anyone re-requesting it under a new
+ * one. Its budget stays reserved meanwhile.
  */
 import {
   finalizeRefund,

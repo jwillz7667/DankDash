@@ -430,6 +430,17 @@ export class PaymentMethodsService {
   }
 
   /**
+   * Alias of {@link handlePaymentSettled} under the name the checkout work
+   * package's `PaymentSettlementPort` uses. One implementation, so the
+   * sync-settle path gets the same lock, forward-only compare-and-set and
+   * settlement ledger as the webhook. See the payments section of
+   * docs/audits/2026-12-02-remediation-contracts.md.
+   */
+  async settleAeropayPayment(aeropayPaymentId: string, occurredAt: Date): Promise<void> {
+    await this.handlePaymentSettled(aeropayPaymentId, occurredAt);
+  }
+
+  /**
    * Apply an Aeropay `payment.settled`. Public because checkout calls it for a
    * payment that Aeropay reports as settled synchronously, so a sync-settled
    * order gets the same distribution ledger as a webhook-settled one.

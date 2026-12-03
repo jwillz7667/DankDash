@@ -151,6 +151,8 @@ function makeRefund(overrides: Partial<Refund> = {}): Refund {
     status: 'pending',
     createdAt: new Date('2026-05-03T00:00:00.000Z'),
     completedAt: null,
+    automatic: false,
+    finalizeAttemptedAt: null,
     ...overrides,
   };
 }

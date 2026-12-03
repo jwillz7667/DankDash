@@ -193,6 +193,8 @@ class FakeRefunds {
         status: 'pending',
         createdAt: NOW,
         completedAt: null,
+        automatic: false,
+        finalizeAttemptedAt: null,
       },
       requiresAdminApproval: this.requiresAdminApproval,
     };

@@ -91,6 +91,18 @@ describe('LiveAeropayDriverPayoutGateway', () => {
     expect(call?.periodEnd.toISOString()).toBe(PERIOD.toISOString());
   });
 
+  it("uses the bank account pinned on the payout over the driver's current one (M-26)", async () => {
+    const aeropay = new FakeAeropay();
+    const gateway = new LiveAeropayDriverPayoutGateway({
+      aeropay: aeropay as unknown as AeropayClientLike,
+      drivers: driversRepo({ [PAYLOAD.driverUserId]: driverWithRef('bank_relinked') }),
+    });
+
+    await gateway.requestPayout({ ...PAYLOAD, bankAccountId: 'bank_pinned' });
+
+    expect(aeropay.createPayoutCalls[0]?.bankAccountId).toBe('bank_pinned');
+  });
+
   it('rejects with PAYMENT_METHOD_INVALID when the driver has no linked bank ref', async () => {
     const aeropay = new FakeAeropay();
     const gateway = new LiveAeropayDriverPayoutGateway({

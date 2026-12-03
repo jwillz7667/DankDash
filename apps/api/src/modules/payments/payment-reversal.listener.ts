@@ -120,6 +120,20 @@ export class PaymentReversalListener {
               `${event.orderId}; the reversal sweeper will refund it once settled`,
           );
           break;
+        case 'refund_pending':
+          this.logger.warn(
+            `refund ${outcome.refundId} for order ${event.orderId} has an unknown provider ` +
+              `outcome (${outcome.error}); left pending, the reversal sweeper retries it under ` +
+              `the same idempotency key`,
+          );
+          break;
+        case 'refund_rejected':
+          this.logger.error(
+            `ALERT payment.automatic_refund_rejected: Aeropay refused the automatic refund ` +
+              `${outcome.refundId ?? '(earlier attempt)'} for order ${event.orderId} → ` +
+              `${event.toStatus}; payment_tx=${payment.id} flagged for review`,
+          );
+          break;
         case 'order_not_failed':
         case 'not_reversible':
         case 'nothing_to_refund':

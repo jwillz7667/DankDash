@@ -1383,6 +1383,31 @@ describe('PaymentMethodsService.applyWebhook — payment.settled', () => {
   });
 });
 
+describe('PaymentMethodsService.settleAeropayPayment (checkout sync-settle alias)', () => {
+  it('runs the same settlement as the webhook: status flip plus the settlement ledger', async () => {
+    const { service, txRepo, ordersRepo, ledgerRepo } = build();
+    txRepo.rows.push(makePaymentTransaction({ status: 'authorized' }));
+    ordersRepo.rows.push(makeOrder());
+
+    await service.settleAeropayPayment(AEROPAY_PAYMENT_ID, WEBHOOK_OCCURRED_AT);
+
+    expect(txRepo.updateStatusCalls).toEqual([
+      { id: PAYMENT_TX_ID, status: 'settled', patch: { settledAt: WEBHOOK_OCCURRED_AT } },
+    ]);
+    expect(ledgerRepo.recordTransactionCalls).toHaveLength(1);
+  });
+
+  it('is a no-op for an already-settled payment', async () => {
+    const { service, txRepo, ledgerRepo } = build();
+    txRepo.rows.push(makePaymentTransaction({ status: 'settled' }));
+
+    await service.settleAeropayPayment(AEROPAY_PAYMENT_ID, WEBHOOK_OCCURRED_AT);
+
+    expect(txRepo.updateStatusCalls).toEqual([]);
+    expect(ledgerRepo.recordTransactionCalls).toEqual([]);
+  });
+});
+
 describe('PaymentMethodsService.applyWebhook — payment.settled distribution', () => {
   it('writes a balanced 8-leg ledger transaction for a fully-formed order', async () => {
     const { service, txRepo, ordersRepo, ledgerRepo } = build();

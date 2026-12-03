@@ -17,7 +17,10 @@
  *      driver row `FOR UPDATE`, shared with the nightly payout job):
  *        - sum the driver's unpaid ledger entries;
  *        - reject with 422 PAYMENT_AMOUNT_MISMATCH if the request exceeds it;
- *        - insert a `pending` payout for the amount;
+ *        - insert a `pending` payout for the amount, pinned to the driver's
+ *          bank account on file (`dispatch_bank_account_ref`, M-26) so every
+ *          dispatch of this payout, including the sweeper's retry, sends the
+ *          same body under the same idempotency key;
  *        - write DR driver / CR aeropay_clearing for the amount, tagged with
  *          the payout id. The debit stays unallocated, so the nightly job
  *          nets it against the earnings it pays.
@@ -75,6 +78,8 @@ export interface AeropayDriverPayoutGateway {
     readonly amountCents: number;
     readonly periodStart: Date;
     readonly periodEnd: Date;
+    /** The bank account pinned on the payout row; the gateway must use it when set. */
+    readonly bankAccountId?: string;
   }): Promise<string | null>;
 }
 
@@ -117,6 +122,7 @@ export class DriverCashoutService {
           422,
         );
       }
+      const bankAccountRef = await scoped.payouts.recipientBankAccountRef('driver', driverUserId);
       const created = await scoped.payouts.create({
         recipientType: 'driver',
         recipientId: driverUserId,
@@ -127,6 +133,7 @@ export class DriverCashoutService {
         netCents: amountCents,
         status: 'pending',
         scheduledFor: today,
+        dispatchBankAccountRef: bankAccountRef,
       });
       await scoped.ledger.recordTransaction([
         {
@@ -158,6 +165,9 @@ export class DriverCashoutService {
         driverUserId,
         amountCents,
         ...payoutUpstreamWindow(payout),
+        ...(payout.dispatchBankAccountRef === null
+          ? {}
+          : { bankAccountId: payout.dispatchBankAccountRef }),
       });
     } catch (err) {
       if (!isDefinitivePayoutRejection(err)) {
