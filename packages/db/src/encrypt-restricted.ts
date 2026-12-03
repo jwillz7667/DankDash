@@ -12,6 +12,14 @@
  *     never clobbered — the CAS misses and the next batch re-reads the row.
  * When both plaintext and `_enc` are present, plaintext wins: only an
  * old-version instance writes plaintext after 0034, so it is the newer value.
+ * The repository read path (openColumn) applies the same precedence.
+ *
+ * The one write an old instance can make that plaintext precedence cannot
+ * see is a NULL: the previous release's account deletion
+ * (`anonymizeAndSoftDelete`) NULLs `users.date_of_birth` but knows nothing of
+ * `date_of_birth_enc`. The seal pass therefore also clears the sealed DOB of
+ * every soft-deleted user, so a deletion handled by an old instance during
+ * the rolling deploy does not leave the DOB recoverable.
  *
  * `restorePlaintext` is the inverse used before rolling 0034 back: it
  * decrypts sealed values into NULL plaintext columns (and leaves the sealed
@@ -213,6 +221,19 @@ async function countRemaining(
 }
 
 /**
+ * Clear sealed DOBs left on soft-deleted users (an old-instance deletion
+ * during the rolling deploy NULLs only the plaintext column). Returns the
+ * number of rows scrubbed.
+ */
+async function scrubDeletedUserDobs(db: Database): Promise<number> {
+  const result = await db.execute(sql`
+    UPDATE users SET date_of_birth_enc = NULL
+    WHERE deleted_at IS NOT NULL AND date_of_birth_enc IS NOT NULL AND date_of_birth IS NULL
+  `);
+  return result.count;
+}
+
+/**
  * Run the backfill to completion (or until a batch makes no progress, e.g.
  * every remaining row is locked by another writer — re-run later). Requires
  * column protection to be installed.
@@ -238,6 +259,15 @@ export async function backfillRestrictedColumns(
         { table: target.table, column: target.plaintextColumn, batch: n, processed },
         restore ? 'restricted backfill: restored batch' : 'restricted backfill: sealed batch',
       );
+    }
+    if (!restore && target.table === 'users' && target.sealedColumn === 'date_of_birth_enc') {
+      const scrubbed = await scrubDeletedUserDobs(opts.db);
+      if (scrubbed > 0) {
+        opts.logger?.info(
+          { table: target.table, column: target.sealedColumn, scrubbed },
+          'restricted backfill: cleared sealed DOB on soft-deleted users',
+        );
+      }
     }
     const remaining = await countRemaining(opts.db, target, restore);
     reports.push({ table: target.table, column: target.plaintextColumn, processed, remaining });

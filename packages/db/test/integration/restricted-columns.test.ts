@@ -109,6 +109,59 @@ describe('restricted column sealing', () => {
     expect((await new UsersRepository(pool.db).findById(id))?.dateOfBirth).toBe('1980-02-03');
   });
 
+  it('reads an old-instance plaintext write over a stale sealed value (rolling deploy)', async () => {
+    const pool = getPool();
+    // User DOB: sealed by a new instance, then an old instance writes plaintext.
+    const userId = await makeUser('1970-01-01');
+    await pool.sql`UPDATE users SET date_of_birth = '1971-02-02' WHERE id = ${userId}`;
+    expect((await new UsersRepository(pool.db).findById(userId))?.dateOfBirth).toBe('1971-02-02');
+
+    // Dispensary bank ref: the payout job must not pay the previous account.
+    const dispensaries = new DispensariesRepository(pool.db);
+    await dispensaries.update(MPLS, { aeropayAccountRef: 'acct_disp_previous' });
+    await pool.sql`UPDATE dispensaries SET aeropay_account_ref = 'acct_disp_relinked' WHERE id = ${MPLS}`;
+    expect((await dispensaries.findById(MPLS))?.aeropayAccountRef).toBe('acct_disp_relinked');
+
+    // Driver bank ref.
+    const drivers = new DriversRepository(pool.db);
+    const driverUserId = await makeUser();
+    await drivers.create({
+      userId: driverUserId,
+      licenseNumberHash: Buffer.from(`license-${newId()}`),
+      aeropayAccountRef: 'acct_driver_previous',
+    });
+    await pool.sql`UPDATE drivers SET aeropay_account_ref = 'acct_driver_relinked' WHERE user_id = ${driverUserId}`;
+    expect((await drivers.findByUserId(driverUserId))?.aeropayAccountRef).toBe(
+      'acct_driver_relinked',
+    );
+
+    // Payment-method ref: the plaintext value is returned, and a lookup by the
+    // previous (still blind-indexed) ref does not resolve to the relinked row.
+    const methods = new PaymentMethodsRepository(pool.db);
+    const oldRef = `ba_prev_${newId()}`;
+    const newRef = `ba_relinked_${newId()}`;
+    const method = await methods.create({
+      userId: ALICE,
+      type: 'aeropay_ach',
+      aeropayPaymentMethodRef: oldRef,
+      bankName: 'Previous Bank',
+      last4: '1111',
+      status: 'active',
+    });
+    await pool.sql`
+      UPDATE payment_methods SET aeropay_payment_method_ref = ${newRef}, bank_name = 'Relinked Bank'
+      WHERE id = ${method.id}
+    `;
+    const found = await methods.findByAeropayRef(newRef);
+    expect(found?.id).toBe(method.id);
+    expect(found?.aeropayPaymentMethodRef).toBe(newRef);
+    expect(found?.bankName).toBe('Relinked Bank');
+    expect(await methods.findByAeropayRef(oldRef)).toBeNull();
+
+    // Restore the shared seeded dispensary to a sealed steady state.
+    await dispensaries.update(MPLS, { aeropayAccountRef: 'acct_disp_sealed' });
+  });
+
   it('fails closed when the cipher is not installed', async () => {
     const users = new UsersRepository(getPool().db);
     uninstallColumnProtection();
@@ -294,6 +347,21 @@ describe('encrypt-restricted backfill', () => {
       targets: RESTRICTED_COLUMN_TARGETS.filter((t) => t.table === 'users'),
     });
     expect((await new UsersRepository(pool.db).findById(id))?.dateOfBirth).toBe('1971-02-02');
+  });
+
+  it('clears the sealed DOB of a user an old-version instance soft-deleted', async () => {
+    const pool = getPool();
+    const id = await makeUser('1968-08-08');
+    // Previous release's anonymizeAndSoftDelete: NULLs plaintext DOB only.
+    await pool.sql`UPDATE users SET date_of_birth = NULL, deleted_at = now() WHERE id = ${id}`;
+    await backfillRestrictedColumns({
+      db: pool.db,
+      targets: RESTRICTED_COLUMN_TARGETS.filter((t) => t.table === 'users'),
+    });
+    const [row] = await pool.sql<{ enc: Uint8Array | null }[]>`
+      SELECT date_of_birth_enc AS enc FROM users WHERE id = ${id}
+    `;
+    expect(row!.enc).toBeNull();
   });
 
   it('restores plaintext for rollback and the down-migration guard sees it', async () => {

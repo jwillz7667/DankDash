@@ -38,12 +38,21 @@ describe('column protection', () => {
     expect(openColumn(null, null, CTX)).toBeNull();
   });
 
-  it('round-trips a sealed value and prefers it over legacy plaintext', () => {
+  it('round-trips a sealed value', () => {
     installTestColumnProtection();
     const sealed = sealColumn('1990-01-15', CTX);
     expect(sealed).toBeInstanceOf(Uint8Array);
     expect(Buffer.from(sealed!).toString('utf8')).not.toContain('1990-01-15');
-    expect(openColumn(sealed!, 'stale-plaintext', CTX)).toBe('1990-01-15');
+    expect(openColumn(sealed!, null, CTX)).toBe('1990-01-15');
+  });
+
+  it('prefers non-null legacy plaintext over a sealed value (old-instance write wins)', () => {
+    installTestColumnProtection();
+    const sealed = sealColumn('1990-01-15', CTX)!;
+    expect(openColumn(sealed, '1971-02-02', CTX)).toBe('1971-02-02');
+    // Plaintext wins without touching the cipher at all.
+    uninstallColumnProtection();
+    expect(openColumn(sealed, '1971-02-02', CTX)).toBe('1971-02-02');
   });
 
   it('refuses to open a value under another column context', () => {

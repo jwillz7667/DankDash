@@ -23,8 +23,13 @@
  * Transition (until the plaintext columns are dropped, see
  * docs/runbooks/restricted-column-encryption.md):
  *   - writes set the `_enc` column and NULL the legacy plaintext column;
- *   - reads prefer `_enc` and fall back to the legacy plaintext column for
- *     rows the backfill has not reached yet.
+ *   - reads return the legacy plaintext column whenever it is non-null and
+ *     decrypt `_enc` otherwise. New code never leaves plaintext behind, so a
+ *     non-null plaintext column means either a row the backfill has not
+ *     reached or a write from an old-version instance during a rolling
+ *     deploy (which updates plaintext and leaves a stale `_enc`). In both
+ *     cases plaintext is the newer value. This is the same precedence the
+ *     backfill (./encrypt-restricted.ts) applies.
  */
 import { EncryptionError, ValidationError } from '@dankdash/types';
 import { type DocumentHasher } from './document-hash.js';
@@ -77,17 +82,21 @@ export function sealColumn(
 }
 
 /**
- * Read a protected value: decrypt `_enc` when present, otherwise return the
- * legacy plaintext (pre-backfill rows). Decryption failure throws — a
- * tampered or mis-keyed value must never silently read as null.
+ * Read a protected value. A non-null legacy plaintext wins: after 0034 only
+ * an old-version instance (or a pre-backfill row) can hold plaintext, so it
+ * is never older than the sealed sibling, and preferring `_enc` would serve a
+ * stale bank ref / DOB until the backfill runs. Otherwise decrypt `_enc`.
+ * Decryption failure throws — a tampered or mis-keyed value must never
+ * silently read as null.
  */
 export function openColumn(
   sealed: Uint8Array | null,
   legacyPlaintext: string | null,
   context: string,
 ): string | null {
+  if (legacyPlaintext !== null) return legacyPlaintext;
   if (sealed !== null) return columnProtection().encryption.decryptString(sealed, context);
-  return legacyPlaintext;
+  return null;
 }
 
 /** Keyed equality-lookup hash for a protected value. */

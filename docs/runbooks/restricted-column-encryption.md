@@ -26,8 +26,20 @@ has not installed it fails closed with `EncryptionError
 ENCRYPTION_CONFIG_INVALID` instead of writing plaintext.
 
 Writes set the sealed column and NULL the legacy column in the same
-statement. Reads prefer the sealed column and fall back to the legacy column
-for rows not yet backfilled.
+statement. Reads return the legacy column whenever it is non-null and decrypt
+the sealed column otherwise. New code never leaves plaintext behind, so a
+non-null legacy value is either a row the backfill has not reached or a write
+from an old-version instance during the rolling deploy (for example a
+`bank_account.linked` webhook re-linking a dispensary's bank). Either way it
+is newer than the sealed value; the backfill applies the same precedence.
+
+Residual window: an old instance that sets a legacy column to NULL on a row a
+new instance already sealed leaves the stale sealed value readable. The only
+such write in the previous release is account deletion
+(`anonymizeAndSoftDelete` NULLs `users.date_of_birth`); the backfill in step 2
+clears `date_of_birth_enc` on every soft-deleted user, so run it immediately
+after the rolling deploy. The previous release has no path that unlinks a
+dispensary, driver or payment-method bank reference.
 
 ## Rollout steps
 
