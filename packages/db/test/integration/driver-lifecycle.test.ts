@@ -216,7 +216,7 @@ describe('driver lifecycle repositories', () => {
   });
 
   describe('OrderInventoryRestorationsRepository.restoreForOrder', () => {
-    it('restores each line once, and a second call is a no-op', async () => {
+    async function insertOrderWithLine(): Promise<string> {
       const pool = getPool();
       const orderId = await insertOrder('accepted');
       await pool.sql`
@@ -225,17 +225,41 @@ describe('driver lifecycle repositories', () => {
                                  cannabis_tax_cents, sales_tax_cents)
         VALUES (${orderId}, ${LISTING}, '{}'::jsonb, 3, 1000, 3000, '0', 0, 0)
       `;
+      return orderId;
+    }
+
+    it('restores each line once, and a second call is a no-op', async () => {
+      const pool = getPool();
+      const orderId = await insertOrderWithLine();
       const before = await quantityOf(LISTING);
-      const orders = new OrdersRepository(pool.db);
-      await orders.applyTransition(orderId, () => ({
-        toStatus: 'canceled',
-        eventType: 'STORE_CANCEL',
+      // A non-restoring transition, so the ledger is still empty and the
+      // restore has an order_events row to tag.
+      await new OrdersRepository(pool.db).applyTransition(orderId, () => ({
+        toStatus: 'prepping',
+        eventType: 'VENDOR_PREPPING',
         actorRole: 'vendor',
       }));
 
       const repo = new OrderInventoryRestorationsRepository(pool.db);
       expect(await repo.restoreForOrder(orderId, 'canceled')).toBe(true);
       expect(await quantityOf(LISTING)).toBe(before + 3);
+      expect(await repo.restoreForOrder(orderId, 'canceled')).toBe(false);
+      expect(await quantityOf(LISTING)).toBe(before + 3);
+    });
+
+    it('is a no-op after the in-transition restore already ran (no double restock)', async () => {
+      const pool = getPool();
+      const orderId = await insertOrderWithLine();
+      const before = await quantityOf(LISTING);
+      await new OrdersRepository(pool.db).applyTransition(orderId, () => ({
+        toStatus: 'canceled',
+        eventType: 'STORE_CANCEL',
+        actorRole: 'vendor',
+      }));
+      // applyTransition restocks canceled orders itself (order-events M-13).
+      expect(await quantityOf(LISTING)).toBe(before + 3);
+
+      const repo = new OrderInventoryRestorationsRepository(pool.db);
       expect(await repo.restoreForOrder(orderId, 'canceled')).toBe(false);
       expect(await quantityOf(LISTING)).toBe(before + 3);
     });
