@@ -180,7 +180,7 @@ describe('DriverDocumentsService.verifyApplicationDocuments', () => {
       docs: withLicense(doc('drivers_license', 'IMG_0042.jpg')),
       reason: 'foreign_key',
     },
-    { name: 'a missing object', docs: fullSet(), head: undefined, reason: 'not_uploaded' },
+    { name: 'a missing object', docs: fullSet(), reason: 'not_uploaded' },
     {
       name: 'an oversize object',
       docs: fullSet(),
