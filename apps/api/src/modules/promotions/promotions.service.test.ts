@@ -1,15 +1,17 @@
 /**
  * Unit tests for the vendor and admin promotions services. In-memory fakes
- * stand in for the DB; the RLS `set_config` call in the vendor `withScope` is
- * satisfied by a fake tx that no-ops `execute`.
+ * stand in for the DB; the fake `transaction` records the RLS scope active
+ * when it opens, so the vendor `withScope` is checked too.
  */
-import type {
-  Database,
-  NewPromoCode,
-  PromoCode,
-  PromoCodePatch,
-  PromoCodesRepository,
-  PromoRedemptionsRepository,
+import {
+  currentRlsScope,
+  type Database,
+  type NewPromoCode,
+  type PromoCode,
+  type PromoCodePatch,
+  type PromoCodesRepository,
+  type PromoRedemptionsRepository,
+  type RlsScope,
 } from '@dankdash/db';
 import { ConflictError, ForbiddenError, NotFoundError } from '@dankdash/types';
 import { describe, expect, it } from 'vitest';
@@ -127,15 +129,19 @@ interface Rig {
   readonly admin: AdminPromotionsService;
   readonly promoCodes: FakePromoCodesRepo;
   readonly promoRedemptions: FakePromoRedemptionsRepo;
+  readonly txScopes: (RlsScope | undefined)[];
 }
 
 function makeRig(): Rig {
   const promoCodes = new FakePromoCodesRepo();
   const promoRedemptions = new FakePromoRedemptionsRepo();
   const repos = { promoCodes, promoRedemptions } as unknown as PromotionsScopedRepos;
+  const txScopes: (RlsScope | undefined)[] = [];
   const fakeDb = {
-    transaction: <T>(fn: (tx: unknown) => Promise<T>): Promise<T> =>
-      fn({ execute: () => Promise.resolve() }),
+    transaction: <T>(fn: (tx: unknown) => Promise<T>): Promise<T> => {
+      txScopes.push(currentRlsScope());
+      return fn({ execute: () => Promise.resolve() });
+    },
     execute: () => Promise.resolve(),
   } as unknown as Database;
   const factory = (): PromotionsScopedRepos => repos;
@@ -144,6 +150,7 @@ function makeRig(): Rig {
     admin: new AdminPromotionsService(fakeDb, factory),
     promoCodes,
     promoRedemptions,
+    txScopes,
   };
 }
 
@@ -160,6 +167,14 @@ function createBody(overrides: Partial<CreatePromoRequest> = {}): CreatePromoReq
 }
 
 describe('VendorPromotionsService', () => {
+  it('opens its transaction under the vendor scope of the caller dispensary', async () => {
+    const rig = makeRig();
+
+    await rig.vendor.create(vendorCtx(), createBody({ code: 'SCOPED' }));
+
+    expect(rig.txScopes).toEqual([{ kind: 'vendor', dispensaryId: DISPENSARY_ID }]);
+  });
+
   it('creates a dispensary-scoped promo pinned to the caller dispensary', async () => {
     const rig = makeRig();
 

@@ -18,12 +18,14 @@
  * gate is `assertManagerPlus` here, mirroring how vendor pricing changes are
  * meant to narrow in the service (vendor-listings.service.ts).
  *
- * Every op runs inside a tx that sets `app.current_dispensary_id` so the RLS
- * policy on `promo_codes` (migration 0020) activates under the app_vendor
- * role; the application-layer `WHERE dispensary_id = ?` in the repo is the
- * primary guard in the current single-role deployment.
+ * Every op runs in a transaction under the `vendor` RLS scope for the
+ * caller's dispensary (migration 0035), so the FORCEd policies on
+ * `promo_codes` / `promo_redemptions` hide every other dispensary's rows.
+ * `DbRlsScopeInterceptor` installs the same scope per request; `withScope`
+ * re-states it through `withRlsScope` so the service is scoped on its own.
+ * The repo's `WHERE dispensary_id = ?` stays the primary guard.
  */
-import { sql, type Database } from '@dankdash/db';
+import { withRlsScope, type Database } from '@dankdash/db';
 import { ConflictError, ForbiddenError, NotFoundError } from '@dankdash/types';
 import { Injectable } from '@nestjs/common';
 import { projectPromo } from '../promo.mapper.js';
@@ -106,12 +108,9 @@ export class VendorPromotionsService {
     ctx: VendorContext,
     fn: (deps: PromotionsScopedRepos) => Promise<T>,
   ): Promise<T> {
-    return this.db.transaction(async (tx) => {
-      await tx.execute(
-        sql`select set_config('app.current_dispensary_id', ${ctx.dispensaryId}, true)`,
-      );
-      return fn(this.reposFor(tx));
-    });
+    return withRlsScope({ kind: 'vendor', dispensaryId: ctx.dispensaryId }, () =>
+      this.db.transaction((tx) => fn(this.reposFor(tx))),
+    );
   }
 }
 

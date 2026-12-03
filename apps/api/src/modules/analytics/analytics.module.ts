@@ -6,11 +6,10 @@
  * scoped by VendorContextGuard, which is provided by ListingsModule.
  *
  * The service is constructed with a scoped repo factory rather than a
- * pre-bound `AnalyticsRepository` singleton. The factory pattern keeps
- * the service unit-testable (tests pass an in-memory fake) and gives a
- * future Phase that swaps the vendor surface onto an `app_vendor`
- * connection pool a clean seam to inject the right pool without
- * touching the service.
+ * pre-bound `AnalyticsRepository` singleton, which keeps it unit-testable
+ * (tests pass an in-memory fake). Tenant isolation at the DB tier comes
+ * from `DbRlsScopeInterceptor`, which runs every vendor request in the
+ * `vendor` RLS scope for its dispensary (migration 0035).
  */
 import { AnalyticsRepository, type Database } from '@dankdash/db';
 import { Module, type FactoryProvider } from '@nestjs/common';

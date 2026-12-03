@@ -13,13 +13,11 @@
  * reorder-rate rounding live here, isolated from the SQL. The portal's
  * server component can render straight from the response.
  *
- * No RLS scope wrapper here — the analytics queries are read-only and
- * cross several owning modules; the application-level
- * `WHERE dispensary_id = ctx.dispensaryId` predicate in every repo
- * method is the primary guard. A future Phase that swaps the vendor
- * surface onto an `app_vendor` connection pool can mirror the
- * `withScope` pattern from VendorListingsService without changing this
- * service.
+ * The application-level `WHERE dispensary_id = ctx.dispensaryId`
+ * predicate in every repo method is the primary guard. Defense in depth
+ * needs no wrapper here: `DbRlsScopeInterceptor` runs the request in the
+ * `vendor` RLS scope for its dispensary, so the FORCEd policies on
+ * `orders` / `order_items` (migration 0035) hide other tenants' rows.
  */
 import { AnalyticsRepository } from '@dankdash/db';
 import { Injectable } from '@nestjs/common';

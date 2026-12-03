@@ -32,14 +32,14 @@
  *                   (either deleted or belongs to another dispensary) is
  *                   404 so the response cannot distinguish the two.
  *
- * Defense in depth: every operation runs inside a tx that sets
- * `app.current_dispensary_id` via `SET LOCAL` (through `set_config`). The
- * RLS policies on `dispensary_listings` activate when the connection runs
- * as `app_vendor` and read that GUC; in the current single-role deployment
- * the application-layer `WHERE dispensary_id = ?` filter in each repo
- * method is the primary guard and the GUC is a no-op, but the boilerplate
- * is here so a future Phase that swaps the vendor surface onto a separate
- * pooled connection picks it up without re-touching every service.
+ * Defense in depth (migration 0035, audit M-2): every operation runs in a
+ * transaction under the `vendor` RLS scope for `ctx.dispensaryId`, so the
+ * FORCEd policies on `dispensary_listings` hide and refuse every other
+ * dispensary's rows even if a repo's `WHERE dispensary_id = ?` were wrong.
+ * `DbRlsScopeInterceptor` already installs that scope for every vendor
+ * request; `withScope` re-states it through `withRlsScope` (the only
+ * sanctioned way to set the RLS GUCs) so the service is scoped by itself
+ * too. The repo filters stay the primary guard.
  *
  * `withScope` yields tx-bound repositories from an injected factory rather
  * than rebinding `this.listings`/`this.products`. Mutating fields on the
@@ -52,7 +52,7 @@
  * in-memory fakes.
  */
 import {
-  sql,
+  withRlsScope,
   type DispensaryListingsRepository,
   type Database,
   type DispensaryListing,
@@ -315,30 +315,20 @@ export class VendorListingsService {
   }
 
   /**
-   * Runs `fn` inside a tx that sets `app.current_dispensary_id` so the RLS
-   * policies on `dispensary_listings` (defined `FOR ALL TO app_vendor` in
-   * migration 0000_init.sql) read it through `current_setting`. In the
-   * current single-role deployment this is a no-op at the policy layer;
-   * the application-level WHERE clauses are the primary guard. Wrapped
-   * here so a future Phase that swaps the vendor surface onto a dedicated
-   * `app_vendor` connection pool activates RLS without a service edit.
-   *
-   * `set_config(name, value, is_local=true)` is parameter-safe; constructing
-   * `SET LOCAL app.current_dispensary_id = ?` via string interpolation would
-   * be unsafe even though the upstream guard already constrained the value
-   * to a UUID shape.
+   * Runs `fn` in a transaction under the `vendor` RLS scope for the caller's
+   * dispensary. The scope-aware `Database` opens the transaction with
+   * `SET LOCAL` for the RLS GUCs, so every statement inside sees only this
+   * dispensary's rows. Same scope the interceptor installed for the request;
+   * nesting it is a no-op there and keeps the service safe on its own.
    */
   private withScope<T>(ctx: VendorContext, fn: (deps: ScopedRepos) => Promise<T>): Promise<T> {
-    return this.db.transaction(async (tx) => {
-      await tx.execute(
-        sql`select set_config('app.current_dispensary_id', ${ctx.dispensaryId}, true)`,
-      );
+    return withRlsScope({ kind: 'vendor', dispensaryId: ctx.dispensaryId }, () =>
       // Drizzle's tx is structurally a PgDatabase for every method these
       // repos call, but the postgres-js Database type carries an extra
       // `$client` field the tx does not — the cast inside the factory is a
       // type-system accommodation, not a runtime concern.
-      return fn(this.reposFor(tx));
-    });
+      this.db.transaction((tx) => fn(this.reposFor(tx))),
+    );
   }
 
   /**
