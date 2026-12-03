@@ -16,6 +16,10 @@
  * The "broken filter" is simulated by spying on the repository method the
  * route uses and swapping the caller's dispensary id for another tenant's,
  * which is exactly the class of bug RLS exists to contain.
+ *
+ * It also pins the limit of that protection: customer (and driver) order
+ * reads run in the `user` scope, which narrows only `cart_items`, so the
+ * same broken filter on a customer route is NOT contained by the database.
  */
 import { randomUUID } from 'node:crypto';
 import {
@@ -173,6 +177,29 @@ describe('row-level security under the production application role', () => {
     await expect(attempt).rejects.toSatisfy((err: unknown) => sqlState(err) === RLS_VIOLATION);
     const rows = await getPool().sql`SELECT 1 FROM dispensary_listings WHERE sku = ${sku}`;
     expect(rows).toHaveLength(0);
+  });
+
+  it('customer order reads have NO DB-tier isolation: a broken filter leaks (documented gap)', async () => {
+    // Contract (docs/runbooks/database-roles.md "What RLS covers"): outside
+    // vendor routes and cart lines, the `user` scope does not narrow orders,
+    // so customer and driver order access rests on the app-layer filters
+    // alone. This pins that gap; if a later migration adds per-user order
+    // policies, this test must flip to expect an empty list and the
+    // contract must be updated with it.
+    const victimOrder = await insertPlacedOrder(SEED_IDS.dispensary.stp); // customer1's
+    const original = OrdersRepository.prototype.listForUserCursored;
+    vi.spyOn(OrdersRepository.prototype, 'listForUserCursored').mockImplementation(function (
+      this: OrdersRepository,
+      input,
+    ) {
+      return original.call(this, { ...input, userId: SEED_IDS.user.customer1 });
+    });
+
+    const token = signTokenFor(app, { userId: SEED_IDS.user.customer4, role: 'customer' });
+    const res = await app.inject({ method: 'GET', url: '/v1/orders', headers: bearer(token) });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json<{ items: { id: string }[] }>().items.map((o) => o.id)).toContain(victimOrder);
   });
 
   it('a customer request is scoped to its own cart lines', async () => {

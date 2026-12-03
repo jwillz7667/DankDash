@@ -12,8 +12,10 @@
  *                                 invisible and unwritable at the DB tier.
  *   - admin / superadmin        → no narrowing (pool default: `system`).
  *   - any other authenticated   → `user` scope: the principal's own cart
- *     principal                   lines only; other tenant tables stay under
- *                                 the app-layer guards.
+ *     principal                   lines only. Orders, payments and payouts
+ *                                 are NOT narrowed for customers or drivers;
+ *                                 those rest on the app-layer guards alone
+ *                                 (pinned by rls.enforcement.test.ts).
  *   - unauthenticated / public  → no narrowing.
  *
  * The handler is subscribed inside `runInRlsScope`, so the scope lives in

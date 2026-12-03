@@ -18,9 +18,11 @@
  * the single source of truth for the typed Env shape.
  *
  * Row-level security (migration 0035, audit M-2):
- *   - The pool's sessions default to `app.rls_context=system`. Guards and
- *     non-request work (listeners started outside a request, timers) run
- *     there, protected by the app-layer checks as before.
+ *   - The pool's sessions default to `app.rls_context=system`. Guards,
+ *     admin and public routes, non-http contexts and non-request work
+ *     (listeners started outside a request, timers) run there, protected by
+ *     the app-layer checks alone. This is a deliberate choice, not fail
+ *     closed: see "What RLS covers" in docs/runbooks/database-roles.md.
  *   - `DbRlsScopeInterceptor` (registered here as a global interceptor so
  *     every app instance, production or test, carries it) narrows each
  *     request: vendor routes to their dispensary, other authenticated
