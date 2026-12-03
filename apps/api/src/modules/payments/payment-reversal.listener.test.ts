@@ -150,7 +150,7 @@ describe('PaymentReversalListener — failed terminal states', () => {
   it.each<[FailedOrderReversalOutcome, 'log' | 'warn' | 'error', string]>([
     [{ kind: 'cancel_failed', error: 'already settled' }, 'warn', 'could not void payment p-1'],
     [{ kind: 'cancel_raced', status: 'settled' }, 'warn', 'moved to settled while voiding'],
-    [{ kind: 'pending_charge_abandoned' }, 'log', 'never reached Aeropay'],
+    [{ kind: 'pending_charge_outcome_unknown' }, 'warn', 'reversed by order_ref'],
     [{ kind: 'charge_in_flight' }, 'log', 'may still be in flight'],
     [{ kind: 'refund_pending', refundId: 'r-9', error: 'timeout' }, 'warn', 'refund r-9'],
     [

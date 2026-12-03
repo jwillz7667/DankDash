@@ -339,9 +339,10 @@ export const ORDER_NOT_PAYABLE_FAILURE_CODE = 'ORDER_NOT_PAYABLE';
  * createPayment calls (one retry under the same idempotency key), each of up
  * to three attempts with a 10 s per-attempt timeout, so about a minute in the
  * worst case; five minutes leaves room for a slow process. A `pending:` row
- * older than this was never charged by a live checkout (the process crashed
- * or the order was canceled first), so the failed-order reversal resolves it
- * locally instead of asking Aeropay to void a payment id that does not exist.
+ * older than this has no live checkout behind it, but Aeropay may still hold
+ * the payment (the process can crash after createPayment returned), so the
+ * failed-order reversal fails it as outcome unknown and leaves the reversal
+ * to the payment webhooks, which find it by `order_ref`.
  */
 export const CHECKOUT_CHARGE_TIMEOUT_MS = 5 * 60_000;
 
@@ -418,6 +419,46 @@ export class PaymentTransactionsRepository extends BaseRepository {
       .update(paymentTransactions)
       .set({ ...patch, updatedAt: new Date() })
       .where(and(eq(paymentTransactions.id, id), eq(paymentTransactions.status, 'initiated')))
+      .returning();
+    return row ?? null;
+  }
+
+  /**
+   * Fails a checkout charge row that is still `initiated` on its `pending:`
+   * placeholder ref after the charge timeout, as outcome unknown. The
+   * checkout may have crashed after Aeropay accepted the charge and before
+   * the real id was recorded, so the row is not "never charged": failing it
+   * with `CHECKOUT_OUTCOME_UNKNOWN_CODE` keeps it findable by
+   * {@link findOutcomeUnknownCheckoutCharge}, and a late Aeropay webhook for
+   * the payment is then reversed. The UPDATE also requires the placeholder
+   * ref, so a slow checkout that recorded the real id between the caller's
+   * read and this write is left alone (`null` back).
+   */
+  async failStalePendingCheckoutCharge(
+    id: string,
+    patch: {
+      readonly failedAt: Date;
+      readonly failureReason: string;
+      readonly rawResponse?: Record<string, unknown>;
+    },
+  ): Promise<PaymentTransaction | null> {
+    const [row] = await this.db
+      .update(paymentTransactions)
+      .set({
+        status: 'failed',
+        failedAt: patch.failedAt,
+        failureCode: CHECKOUT_OUTCOME_UNKNOWN_CODE,
+        failureReason: patch.failureReason,
+        ...(patch.rawResponse !== undefined ? { rawResponse: patch.rawResponse } : {}),
+        updatedAt: new Date(),
+      })
+      .where(
+        and(
+          eq(paymentTransactions.id, id),
+          eq(paymentTransactions.status, 'initiated'),
+          like(paymentTransactions.providerRef, `${CHECKOUT_PENDING_PROVIDER_REF_PREFIX}%`),
+        ),
+      )
       .returning();
     return row ?? null;
   }

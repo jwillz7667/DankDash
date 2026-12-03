@@ -145,9 +145,9 @@ describe('runPaymentReversalJob', () => {
     expect(summary).toMatchObject({ scanned: 5, retryLater: 2, canceled: 3 });
   });
 
-  it('counts a locally abandoned pending charge as canceled and an in-flight one as retry', async () => {
+  it('counts an outcome-unknown pending charge as noop and an in-flight one as retry', async () => {
     const outcomes: FailedOrderReversalOutcome[] = [
-      { kind: 'pending_charge_abandoned' },
+      { kind: 'pending_charge_outcome_unknown' },
       { kind: 'charge_in_flight' },
     ];
     const summary = await runPaymentReversalJob({
@@ -159,7 +159,13 @@ describe('runPaymentReversalJob', () => {
         reverse: () => Promise.resolve(outcomes.shift() ?? { kind: 'nothing_to_refund' }),
       }),
     });
-    expect(summary).toMatchObject({ scanned: 2, canceled: 1, retryLater: 1, errors: 0 });
+    expect(summary).toMatchObject({
+      scanned: 2,
+      canceled: 0,
+      noop: 1,
+      retryLater: 1,
+      errors: 0,
+    });
   });
 
   it('counts pending and rejected automatic refunds', async () => {

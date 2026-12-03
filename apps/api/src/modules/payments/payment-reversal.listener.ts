@@ -108,10 +108,10 @@ export class PaymentReversalListener {
             }),
           );
           break;
-        case 'pending_charge_abandoned':
-          this.logger.log(
-            `payment ${payment.id} for order ${event.orderId} never reached Aeropay; ` +
-              `resolved locally as failed`,
+        case 'pending_charge_outcome_unknown':
+          this.logger.warn(
+            `checkout charge ${payment.id} for order ${event.orderId} never recorded an Aeropay ` +
+              `id; failed as outcome unknown, a late Aeropay payment for it is reversed by order_ref`,
           );
           break;
         case 'charge_in_flight':

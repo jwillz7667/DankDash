@@ -17,9 +17,9 @@ import { PaymentError } from '@dankdash/types';
 import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   CHECKOUT_CHARGE_TIMEOUT_MS,
+  CHECKOUT_OUTCOME_UNKNOWN_CODE,
   CHECKOUT_PENDING_PROVIDER_REF_PREFIX,
   LedgerEntriesRepository,
-  ORDER_NOT_PAYABLE_FAILURE_CODE,
   PaymentTransactionsRepository,
   PayoutsRepository,
   PromoRedemptionsRepository,
@@ -352,7 +352,11 @@ describe('payments remediation — integration', () => {
       expect(gateway.cancels).toHaveLength(1);
     });
 
-    it('resolves a stale pending: checkout charge locally without calling Aeropay', async () => {
+    it('fails a stale pending: checkout charge as outcome unknown, without calling Aeropay', async () => {
+      // A stale `pending:` row is what a checkout leaves when it crashed after
+      // Aeropay's createPayment succeeded and before the real id was recorded.
+      // It must stay findable by the webhook's order_ref fallback, so a late
+      // Aeropay payment for it is reversed instead of silently kept.
       const orderId = await insertOrder({ status: 'canceled' });
       const now = new Date();
       const paymentId = await insertPendingCheckoutCharge(
@@ -373,14 +377,39 @@ describe('payments remediation — integration', () => {
         now,
       });
 
-      expect(first.kind).toBe('pending_charge_abandoned');
+      expect(first.kind).toBe('pending_charge_outcome_unknown');
       expect(second.kind).toBe('not_reversible');
       expect(gateway.cancels).toEqual([]);
       expect(gateway.refunds).toEqual([]);
-      const row = await new PaymentTransactionsRepository(getPool().db).findById(paymentId);
+      const payments = new PaymentTransactionsRepository(getPool().db);
+      const row = await payments.findById(paymentId);
       expect(row?.status).toBe('failed');
-      expect(row?.failureCode).toBe(ORDER_NOT_PAYABLE_FAILURE_CODE);
+      expect(row?.failureCode).toBe(CHECKOUT_OUTCOME_UNKNOWN_CODE);
       expect(row?.failedAt).not.toBeNull();
+      expect((await payments.findOutcomeUnknownCheckoutCharge(orderId))?.id).toBe(paymentId);
+    });
+
+    it('does not fail a pending charge whose real Aeropay id was recorded meanwhile', async () => {
+      const orderId = await insertOrder({ status: 'canceled' });
+      const paymentId = await insertPendingCheckoutCharge(
+        orderId,
+        new Date(Date.now() - CHECKOUT_CHARGE_TIMEOUT_MS - 1_000),
+      );
+      const payments = new PaymentTransactionsRepository(getPool().db);
+      const pending = await payments.findById(paymentId);
+      // A slow checkout records the accepted charge's real id after the
+      // reversal read the row but before it writes.
+      await payments.adoptProviderRef(paymentId, pending?.providerRef ?? '', 'pay_real_late');
+
+      const failed = await payments.failStalePendingCheckoutCharge(paymentId, {
+        failedAt: new Date(),
+        failureReason: 'stale',
+      });
+
+      expect(failed).toBeNull();
+      const row = await payments.findById(paymentId);
+      expect(row?.status).toBe('initiated');
+      expect(row?.providerRef).toBe('pay_real_late');
     });
 
     it('leaves a young pending: checkout charge to the checkout charge path', async () => {

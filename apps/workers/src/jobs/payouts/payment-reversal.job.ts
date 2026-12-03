@@ -121,11 +121,13 @@ export async function runPaymentReversalJob(input: {
           case 'canceled':
             tally.canceled += 1;
             break;
-          case 'pending_charge_abandoned':
-            tally.canceled += 1;
-            log.info(
+          case 'pending_charge_outcome_unknown':
+            // Nothing moved here: Aeropay may still hold the payment, and
+            // its webhooks reverse it once they match the row by order_ref.
+            tally.noop += 1;
+            log.warn(
               { orderId: item.orderId, paymentId: item.paymentId },
-              'never-charged checkout payment resolved locally as failed',
+              'stale pending checkout charge failed as outcome unknown; a late Aeropay payment for it is reversed by order_ref',
             );
             break;
           case 'refunded':

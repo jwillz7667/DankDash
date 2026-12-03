@@ -27,7 +27,6 @@ import {
   CHECKOUT_CHARGE_TIMEOUT_MS,
   CHECKOUT_PENDING_PROVIDER_REF_PREFIX,
   LedgerEntriesRepository,
-  ORDER_NOT_PAYABLE_FAILURE_CODE,
   PaymentTransactionsRepository,
   PayoutsRepository,
   RefundsRepository,
@@ -220,11 +219,14 @@ export type FailedOrderReversalOutcome =
   | { readonly kind: 'not_reversible'; readonly status: PaymentTransaction['status'] }
   | { readonly kind: 'canceled' }
   /**
-   * A checkout charge row that never reached Aeropay (still on its `pending:`
-   * placeholder ref, older than the charge timeout) was failed locally with
-   * `ORDER_NOT_PAYABLE`. No provider call was made.
+   * A checkout charge row still on its `pending:` placeholder ref, older than
+   * the charge timeout, was failed with `CHECKOUT_OUTCOME_UNKNOWN_CODE`. The
+   * checkout may have crashed after Aeropay created the payment, so this is
+   * not proof that nothing was charged: if Aeropay holds a payment for the
+   * order, its webhooks match this row by `order_ref` and void or refund it.
+   * No provider call was made here.
    */
-  | { readonly kind: 'pending_charge_abandoned' }
+  | { readonly kind: 'pending_charge_outcome_unknown' }
   /**
    * The checkout charge may still be in flight (a `pending:` row younger than
    * the charge timeout); the checkout charge path owns it. Retried later.
@@ -296,21 +298,23 @@ export async function reverseFailedOrderPayment(
     payment.status === 'initiated' &&
     payment.providerRef.startsWith(CHECKOUT_PENDING_PROVIDER_REF_PREFIX)
   ) {
-    // The placeholder is not an Aeropay id: there is nothing upstream to void.
+    // The placeholder is not an Aeropay id, so there is nothing to void by
+    // ref. It does not prove the charge never happened: a checkout that
+    // crashed after createPayment succeeded leaves exactly this row.
     if (now.getTime() - payment.initiatedAt.getTime() < CHECKOUT_CHARGE_TIMEOUT_MS) {
       return { kind: 'charge_in_flight' };
     }
-    const abandoned = await payments.completeInitiated(payment.id, {
-      status: 'failed',
+    const failed = await payments.failStalePendingCheckoutCharge(payment.id, {
       failedAt: now,
-      failureCode: ORDER_NOT_PAYABLE_FAILURE_CODE,
-      failureReason: `order is ${order.status}; not charged`,
+      failureReason:
+        `order is ${order.status}; checkout charge outcome unknown, ` +
+        'a late Aeropay payment for it is reversed by order_ref',
     });
-    if (abandoned === null) {
+    if (failed === null) {
       const current = await payments.findById(payment.id);
       return { kind: 'cancel_raced', status: current?.status ?? payment.status };
     }
-    return { kind: 'pending_charge_abandoned' };
+    return { kind: 'pending_charge_outcome_unknown' };
   }
 
   if (payment.status === 'initiated' || payment.status === 'authorized') {

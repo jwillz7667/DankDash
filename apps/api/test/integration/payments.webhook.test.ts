@@ -23,8 +23,14 @@ import {
   type AeropayPayment,
   type AeropayPaymentStatus,
   type CreatePaymentInput,
+  type RefundPaymentInput,
 } from '@dankdash/aeropay';
-import { stableUuid } from '@dankdash/db';
+import {
+  CHECKOUT_CHARGE_TIMEOUT_MS,
+  CHECKOUT_OUTCOME_UNKNOWN_CODE,
+  CHECKOUT_PENDING_PROVIDER_REF_PREFIX,
+  stableUuid,
+} from '@dankdash/db';
 import { type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { AEROPAY_CLIENT, type AeropayClientLike } from '../../src/modules/payments/tokens.js';
@@ -69,6 +75,7 @@ interface PaymentTransactionRow {
   readonly amount_cents: number | string;
   readonly authorized_at: Date | null;
   readonly settled_at: Date | null;
+  readonly failure_code: string | null;
 }
 
 interface LedgerRow {
@@ -98,6 +105,10 @@ function coerceToError(value: unknown): Error {
  */
 class FakeAeropayClient implements AeropayClientLike {
   public readonly createCalls: CreatePaymentInput[] = [];
+  public readonly cancelCalls: string[] = [];
+  public readonly refundCalls: RefundPaymentInput[] = [];
+  /** Every payment this fake "holds", as Aeropay would report it. */
+  public readonly payments = new Map<string, AeropayPayment>();
   public nextStatus: AeropayPaymentStatus = 'initiated';
   public nextThrow: unknown = null;
   private idSeq = 1;
@@ -109,7 +120,7 @@ class FakeAeropayClient implements AeropayClientLike {
       this.nextThrow = null;
       return Promise.reject(coerceToError(err));
     }
-    return Promise.resolve({
+    const payment: AeropayPayment = {
       id: `pay_test_${String(this.idSeq++).padStart(6, '0')}`,
       status: this.nextStatus,
       amountCents: input.amountCents,
@@ -117,7 +128,39 @@ class FakeAeropayClient implements AeropayClientLike {
       customerRef: input.customerRef,
       orderRef: input.orderRef,
       createdAt: new Date(),
-    });
+    };
+    this.payments.set(payment.id, payment);
+    return Promise.resolve(payment);
+  };
+
+  getPayment = (id: string): Promise<AeropayPayment> => {
+    const payment = this.payments.get(id);
+    if (payment === undefined) {
+      return Promise.reject(new Error(`FakeAeropayClient.getPayment: no payment ${id}`));
+    }
+    return Promise.resolve(payment);
+  };
+
+  cancelPayment = (id: string): Promise<AeropayPayment> => {
+    this.cancelCalls.push(id);
+    const payment = this.payments.get(id);
+    if (payment === undefined) {
+      return Promise.reject(new Error(`FakeAeropayClient.cancelPayment: no payment ${id}`));
+    }
+    const canceled: AeropayPayment = { ...payment, status: 'canceled' };
+    this.payments.set(id, canceled);
+    return Promise.resolve(canceled);
+  };
+
+  refundPayment = (input: RefundPaymentInput): Promise<AeropayPayment> => {
+    this.refundCalls.push(input);
+    const payment = this.payments.get(input.paymentId);
+    if (payment === undefined) {
+      return Promise.reject(
+        new Error(`FakeAeropayClient.refundPayment: no payment ${input.paymentId}`),
+      );
+    }
+    return Promise.resolve(payment);
   };
 
   // bank_account.* webhooks are out of scope here.
@@ -125,12 +168,6 @@ class FakeAeropayClient implements AeropayClientLike {
     Promise.reject(new Error('FakeAeropayClient.linkBankAccount: not used in webhook flow'));
   getBankAccount = (_id: string): Promise<AeropayBankAccount> =>
     Promise.reject(new Error('FakeAeropayClient.getBankAccount: not used in webhook flow'));
-  getPayment = (): Promise<never> =>
-    Promise.reject(new Error('FakeAeropayClient.getPayment: not used in webhook flow'));
-  cancelPayment = (): Promise<never> =>
-    Promise.reject(new Error('FakeAeropayClient.cancelPayment: not used in webhook flow'));
-  refundPayment = (): Promise<never> =>
-    Promise.reject(new Error('FakeAeropayClient.refundPayment: not used in webhook flow'));
   createPayout = (): Promise<never> =>
     Promise.reject(new Error('FakeAeropayClient.createPayout: not used in webhook flow'));
 }
@@ -196,6 +233,9 @@ describe('/v1/payment-methods/aeropay/webhook — Phase 6.8 lifecycle', () => {
     // Frozen clock => static rate-limit window; clear between tests.
     resetRateLimit(app);
     aeropay.createCalls.length = 0;
+    aeropay.cancelCalls.length = 0;
+    aeropay.refundCalls.length = 0;
+    aeropay.payments.clear();
     aeropay.nextStatus = 'initiated';
     aeropay.nextThrow = null;
   });
@@ -366,6 +406,68 @@ describe('/v1/payment-methods/aeropay/webhook — Phase 6.8 lifecycle', () => {
     expect(dedup).toHaveLength(1);
   });
 
+  it('a stale pending: charge on a canceled order is refunded when the late Aeropay payment settles', async () => {
+    // The checkout crashed after Aeropay accepted the charge and before the
+    // real id was recorded: the row is still `initiated` on its `pending:`
+    // placeholder while Aeropay holds the payment.
+    const checkout = await createCheckoutForAlice(app);
+    const aeropayPaymentId = checkout.paymentIntent.providerRef;
+    const [row] = await fetchPaymentTransactionsForOrder(checkout.order.id);
+    expect(row).toBeDefined();
+    const paymentTxId = row!.id;
+    await getPool().sql.unsafe(
+      `UPDATE payment_transactions
+          SET provider_ref = $2, status = 'initiated', initiated_at = $3
+        WHERE id = $1`,
+      [
+        paymentTxId,
+        `${CHECKOUT_PENDING_PROVIDER_REF_PREFIX}${paymentTxId}`,
+        new Date(Date.now() - CHECKOUT_CHARGE_TIMEOUT_MS - 60_000).toISOString(),
+      ],
+    );
+
+    // The customer cancels; the failed-order reversal must not treat the
+    // stale row as never charged.
+    const token = signTokenFor(app, { userId: SEED_IDS.user.customer1, role: 'customer' });
+    const cancel = await app.inject({
+      method: 'POST',
+      url: `/v1/orders/${checkout.order.id}/cancel`,
+      headers: { ...bearer(token), 'content-type': 'application/json' },
+      payload: {},
+    });
+    expect(cancel.statusCode, `cancel: ${cancel.body}`).toBe(200);
+    const failed = await waitForPaymentStatus(paymentTxId, 'failed');
+    expect(failed.failure_code).toBe(CHECKOUT_OUTCOME_UNKNOWN_CODE);
+    expect(aeropay.cancelCalls).toEqual([]);
+
+    // Aeropay settles the payment and tells us, echoing the order id.
+    const held = aeropay.payments.get(aeropayPaymentId);
+    expect(held).toBeDefined();
+    aeropay.payments.set(aeropayPaymentId, { ...held!, status: 'settled' });
+    const body = paymentEvelope({
+      eventId: 'evt_stale_pending_settle',
+      type: 'payment.settled',
+      aeropayPaymentId,
+      extraObject: { order_ref: checkout.order.id },
+    });
+    const resp = await app.inject({
+      method: 'POST',
+      url: '/v1/payment-methods/aeropay/webhook',
+      headers: { 'content-type': 'application/json', 'aeropay-signature': signWebhook(body) },
+      payload: body,
+    });
+    expect(resp.statusCode).toBe(204);
+
+    expect(aeropay.refundCalls).toHaveLength(1);
+    expect(aeropay.refundCalls[0]).toMatchObject({
+      paymentId: aeropayPaymentId,
+      amountCents: checkout.paymentIntent.amountCents,
+    });
+    const [after] = await fetchPaymentTransactionsForOrder(checkout.order.id);
+    expect(after?.status).toBe('refunded');
+    expect(after?.provider_ref).toBe(aeropayPaymentId);
+  });
+
   it('ledger invariant: every settled order has sum(debits) === sum(credits)', async () => {
     // Drive three independent checkouts + settlements through real webhooks.
     const checkouts = [
@@ -485,11 +587,32 @@ async function fetchPaymentTransactionsForOrder(
   orderId: string,
 ): Promise<readonly PaymentTransactionRow[]> {
   return getPool().sql.unsafe<PaymentTransactionRow[]>(
-    `SELECT id, provider_ref, status, amount_cents, authorized_at, settled_at
+    `SELECT id, provider_ref, status, amount_cents, authorized_at, settled_at, failure_code
        FROM payment_transactions
       WHERE order_id = $1`,
     [orderId],
   );
+}
+
+/**
+ * The failed-order reversal runs in a post-commit listener, after the cancel
+ * response is sent; poll (real timers) until the row reaches `status`.
+ */
+async function waitForPaymentStatus(
+  paymentTxId: string,
+  status: string,
+): Promise<PaymentTransactionRow> {
+  for (let attempt = 0; attempt < 50; attempt++) {
+    const [row] = await getPool().sql.unsafe<PaymentTransactionRow[]>(
+      `SELECT id, provider_ref, status, amount_cents, authorized_at, settled_at, failure_code
+         FROM payment_transactions
+        WHERE id = $1`,
+      [paymentTxId],
+    );
+    if (row?.status === status) return row;
+    await new Promise<void>((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error(`payment_transactions ${paymentTxId} never reached ${status}`);
 }
 
 async function fetchLedgerForOrder(orderId: string): Promise<readonly LedgerRow[]> {
