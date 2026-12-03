@@ -4,11 +4,13 @@
 <dict>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>DankDash uses your location to show dispensaries that deliver to you. We never share it with third parties.</string>
+#if DANKDASH_ALLOWS_LOCAL_NETWORKING
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
+#endif
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>remote-notification</string>

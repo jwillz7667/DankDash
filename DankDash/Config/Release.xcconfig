@@ -19,3 +19,9 @@ DANKDASH_CDN_BASE_URL = https:/$()/cdn.dankdash.business
 DANKDASH_AEROPAY_HOSTS = aeropay.com
 DANKDASH_PERSONA_HOSTS = withpersona.com
 DANKDASH_ALLOW_LOOPBACK_HTTP = NO
+
+// No ATS exception ships: see Debug.xcconfig. The plist's
+// NSAppTransportSecurity block is preprocessed out here.
+INFOPLIST_PREPROCESS = YES
+INFOPLIST_OTHER_PREPROCESSOR_FLAGS = -traditional
+INFOPLIST_PREPROCESSOR_DEFINITIONS = DANKDASH_ALLOWS_LOCAL_NETWORKING=0

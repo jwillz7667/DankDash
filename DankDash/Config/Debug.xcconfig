@@ -22,3 +22,11 @@ DANKDASH_AEROPAY_HOSTS = aeropay.com
 DANKDASH_PERSONA_HOSTS = withpersona.com
 // Plain http is accepted for loopback hosts only, and only here.
 DANKDASH_ALLOW_LOOPBACK_HTTP = YES
+
+// The ATS local-networking exception exists in Debug builds only. Both
+// Info.plist files go through the C preprocessor and keep their
+// NSAppTransportSecurity block only when this macro is 1. Traditional mode
+// keeps cpp from reading the `//` in the plist DOCTYPE URL as a comment.
+INFOPLIST_PREPROCESS = YES
+INFOPLIST_OTHER_PREPROCESSOR_FLAGS = -traditional
+INFOPLIST_PREPROCESSOR_DEFINITIONS = DANKDASH_ALLOWS_LOCAL_NETWORKING=1

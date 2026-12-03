@@ -3,20 +3,22 @@
 <plist version="1.0">
 <dict>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
-	<string>DankDasher uses your location to receive dispatch offers nearby, route you to pickups and dropoffs, and share live ETAs with the customers you're delivering to.</string>
+	<string>DankDasher uses your location to receive dispatch offers nearby, route you to pickups and dropoffs, and share live ETAs with the customers you are delivering to.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>DankDasher uses your location to receive dispatch offers nearby, route you to pickups and dropoffs, and share live ETAs with the customers you're delivering to.</string>
+	<string>DankDasher uses your location to receive dispatch offers nearby, route you to pickups and dropoffs, and share live ETAs with the customers you are delivering to.</string>
 	<key>NSLocationDefaultAccuracyReduced</key>
 	<false/>
 	<key>NSCameraUsageDescription</key>
 	<string>DankDasher uses the camera to scan delivery documents (drivers license, vehicle registration, insurance) during onboarding and to verify customer IDs at handoff.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>DankDasher uses the microphone during the customer ID verification at handoff, which records a short guided liveness check.</string>
+#if DANKDASH_ALLOWS_LOCAL_NETWORKING
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
+#endif
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>DankDasher reads photos from your library when you upload onboarding documents.</string>
 	<key>UIBackgroundModes</key>
