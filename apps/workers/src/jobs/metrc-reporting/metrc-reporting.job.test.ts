@@ -12,6 +12,7 @@ import { type CreateReceiptInput, type MetrcReceipt } from '@dankdash/metrc';
 import { ExternalServiceError, ValidationError } from '@dankdash/types';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { type MetrcMetrics } from '../../instrumentation/metrc-metrics.js';
+import { ESCALATION_BATCH_LIMIT, nextEscalationAttemptAt } from '../metrc-shared/escalation.js';
 import { MAX_RETRY_ATTEMPTS, RETRY_DELAYS_MS } from './backoff.js';
 import {
   DEFAULT_CLAIM_LIMIT,
@@ -178,6 +179,8 @@ function makeRow(overrides: Partial<MetrcTransaction> = {}): MetrcTransaction {
     leaseToken: 'lease-token-1',
     outcomeUnknownSince: null,
     escalatedAt: null,
+    escalationAttempts: 0,
+    escalationNextAttemptAt: null,
     createdAt: new Date('2026-05-19T11:50:01.000Z'),
     updatedAt: new Date('2026-05-19T11:50:01.000Z'),
     ...overrides,
@@ -210,6 +213,7 @@ interface FakeRefs {
     listByReceiptIds: ReturnType<typeof vi.fn>;
     listUnescalatedFailed: ReturnType<typeof vi.fn>;
     markEscalated: ReturnType<typeof vi.fn>;
+    deferEscalation: ReturnType<typeof vi.fn>;
   };
   orders: { findById: ReturnType<typeof vi.fn> };
   orderItems: { listForOrder: ReturnType<typeof vi.fn> };
@@ -242,6 +246,7 @@ function buildDeps(rows: readonly MetrcTransaction[] = [makeRow()]): {
       listByReceiptIds: vi.fn(() => Promise.resolve([])),
       listUnescalatedFailed: vi.fn(() => Promise.resolve([])),
       markEscalated: vi.fn(() => Promise.resolve(true)),
+      deferEscalation: vi.fn(() => Promise.resolve(true)),
     },
     orders: { findById: vi.fn(() => Promise.resolve(makeOrder())) },
     orderItems: { listForOrder: vi.fn(() => Promise.resolve([makeItem()])) },
@@ -707,6 +712,7 @@ describe('runMetrcReportingJob — shutdown (audit M-5)', () => {
     });
     const notifier = {
       reportFailed: vi.fn(() => Promise.resolve()),
+      reportFailedDigest: vi.fn(() => Promise.resolve()),
       reconciliationDiscrepancies: vi.fn(() => Promise.resolve()),
     };
     const summary = await runMetrcReportingJob({
@@ -728,6 +734,7 @@ describe('runMetrcReportingJob — escalation (audit H-9)', () => {
     refs.metricTransactions.listUnescalatedFailed.mockResolvedValueOnce([failed]);
     const notifier = {
       reportFailed: vi.fn(() => Promise.resolve()),
+      reportFailedDigest: vi.fn(() => Promise.resolve()),
       reconciliationDiscrepancies: vi.fn(() => Promise.resolve()),
     };
     const summary = await runMetrcReportingJob({ now: NOW, deps: { ...deps, notifier } });
@@ -742,14 +749,15 @@ describe('runMetrcReportingJob — escalation (audit H-9)', () => {
     expect(refs.metrics.escalation).toHaveBeenCalledWith('report_failed', 'sent');
   });
 
-  it('does not stamp a row whose alert failed, so the next tick retries', async () => {
+  it('does not stamp a row whose alert failed, and defers its next attempt with backoff', async () => {
     const { deps, refs } = buildDeps([]);
     refs.metricTransactions.listUnescalatedFailed.mockResolvedValueOnce([
-      makeRow({ status: 'failed', failureReason: null }),
+      makeRow({ status: 'failed', failureReason: null, escalationAttempts: 2 }),
     ]);
     refs.orders.findById.mockResolvedValueOnce(null);
     const notifier = {
       reportFailed: vi.fn(() => Promise.reject(new Error('resend down'))),
+      reportFailedDigest: vi.fn(() => Promise.resolve()),
       reconciliationDiscrepancies: vi.fn(() => Promise.resolve()),
     };
     const summary = await runMetrcReportingJob({ now: NOW, deps: { ...deps, notifier } });
@@ -758,7 +766,76 @@ describe('runMetrcReportingJob — escalation (audit H-9)', () => {
       expect.objectContaining({ dispensaryId: null, reason: 'unknown' }),
     );
     expect(refs.metricTransactions.markEscalated).not.toHaveBeenCalled();
+    // Third failed attempt: 5 min * 2^2 = 20 min.
+    expect(refs.metricTransactions.deferEscalation).toHaveBeenCalledWith(
+      METRC_TXN_ID,
+      new Date(NOW.getTime() + 20 * 60_000),
+    );
     expect(refs.metrics.escalation).toHaveBeenCalledWith('report_failed', 'failed');
+  });
+
+  it('reads only rows whose escalation backoff has elapsed', async () => {
+    const { deps, refs } = buildDeps([]);
+    const notifier = {
+      reportFailed: vi.fn(() => Promise.resolve()),
+      reportFailedDigest: vi.fn(() => Promise.resolve()),
+      reconciliationDiscrepancies: vi.fn(() => Promise.resolve()),
+    };
+    await runMetrcReportingJob({ now: NOW, deps: { ...deps, notifier } });
+    expect(refs.metricTransactions.listUnescalatedFailed).toHaveBeenCalledWith(
+      ESCALATION_BATCH_LIMIT,
+      NOW,
+    );
+  });
+
+  it('sends one digest per dispensary for several failures instead of one email each', async () => {
+    const { deps, refs } = buildDeps([]);
+    const OTHER_DISPENSARY = '00000000-0000-7000-8000-0000000000d2';
+    const rows = [
+      makeRow({ id: 'f1', orderId: 'o1', status: 'failed', failureReason: 'a' }),
+      makeRow({ id: 'f2', orderId: 'o2', status: 'failed', failureReason: 'b' }),
+      makeRow({ id: 'f3', orderId: 'o3', status: 'failed', failureReason: 'c' }),
+      makeRow({ id: 'f4', orderId: 'o4', status: 'failed', failureReason: 'd' }),
+    ];
+    refs.metricTransactions.listUnescalatedFailed.mockResolvedValueOnce(rows);
+    refs.orders.findById.mockImplementation((id: string) =>
+      Promise.resolve(
+        makeOrder({ id, dispensaryId: id === 'o4' ? OTHER_DISPENSARY : DISPENSARY_ID }),
+      ),
+    );
+    const notifier = {
+      reportFailed: vi.fn(() => Promise.resolve()),
+      reportFailedDigest: vi.fn(() => Promise.resolve()),
+      reconciliationDiscrepancies: vi.fn(() => Promise.resolve()),
+    };
+    const summary = await runMetrcReportingJob({ now: NOW, deps: { ...deps, notifier } });
+    expect(summary.escalated).toBe(4);
+    expect(notifier.reportFailedDigest).toHaveBeenCalledTimes(1);
+    expect(notifier.reportFailedDigest).toHaveBeenCalledWith({
+      dispensaryId: DISPENSARY_ID,
+      failures: [
+        { metrcTransactionId: 'f1', orderId: 'o1', dispensaryId: DISPENSARY_ID, reason: 'a' },
+        { metrcTransactionId: 'f2', orderId: 'o2', dispensaryId: DISPENSARY_ID, reason: 'b' },
+        { metrcTransactionId: 'f3', orderId: 'o3', dispensaryId: DISPENSARY_ID, reason: 'c' },
+      ],
+    });
+    expect(notifier.reportFailed).toHaveBeenCalledTimes(1);
+    expect(notifier.reportFailed).toHaveBeenCalledWith(
+      expect.objectContaining({ metrcTransactionId: 'f4', dispensaryId: OTHER_DISPENSARY }),
+    );
+    expect(refs.metricTransactions.markEscalated).toHaveBeenCalledTimes(4);
+  });
+});
+
+describe('nextEscalationAttemptAt', () => {
+  it('doubles from 5 minutes and caps at 6 hours', () => {
+    const minutes = (n: number): number =>
+      (nextEscalationAttemptAt(NOW, n).getTime() - NOW.getTime()) / 60_000;
+    expect(minutes(0)).toBe(5);
+    expect(minutes(1)).toBe(10);
+    expect(minutes(6)).toBe(320);
+    expect(minutes(7)).toBe(360);
+    expect(minutes(100)).toBe(360);
   });
 });
 

@@ -100,6 +100,45 @@ describe('createMetrcAlertNotifier', () => {
     });
   });
 
+  it('sends one digest per recipient, keyed on the batch of rows (audit H-9)', async () => {
+    const { notifier, dispatch } = build({ admins: ['admin'] });
+    const failures = [
+      { metrcTransactionId: 'm2', orderId: 'gone', dispensaryId: 'd1', reason: 'b' },
+      { metrcTransactionId: 'm1', orderId: 'o1', dispensaryId: 'd1', reason: 'a' },
+    ];
+    await notifier.reportFailedDigest({ dispensaryId: 'd1', failures });
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    const call = dispatch.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(call).toMatchObject({
+      userId: 'admin',
+      templateKey: 'vendor.metrc.report_failed_digest',
+      payload: {
+        dispensaryName: 'Green LLC',
+        failedCount: 2,
+        orders: [
+          { shortCode: 'gone', reason: 'b' },
+          { shortCode: 'DD7', reason: 'a' },
+        ],
+      },
+    });
+    // Same rows in another order produce the same key; a different batch does not.
+    const again = build({ admins: ['admin'] });
+    await again.notifier.reportFailedDigest({
+      dispensaryId: 'd1',
+      failures: [...failures].reverse(),
+    });
+    const other = build({ admins: ['admin'] });
+    await other.notifier.reportFailedDigest({
+      dispensaryId: 'd1',
+      failures: [failures[0]!, { ...failures[1]!, metrcTransactionId: 'm3' }],
+    });
+    const keyOf = (d: ReturnType<typeof vi.fn>): unknown =>
+      (d.mock.calls[0]?.[0] as Record<string, unknown>)['idempotencyKey'];
+    expect(keyOf(again.dispatch)).toBe(call['idempotencyKey']);
+    expect(keyOf(other.dispatch)).not.toBe(call['idempotencyKey']);
+    expect(String(call['idempotencyKey'])).toMatch(/^metrc-report-failed-digest:d1:[0-9a-f]{32}$/u);
+  });
+
   it('keys the discrepancy summary on the Central-time day', async () => {
     const { notifier, dispatch } = build({ admins: ['admin'] });
     await notifier.reconciliationDiscrepancies({

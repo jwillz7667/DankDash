@@ -8,6 +8,7 @@
  * again next tick, and `metrc_escalations_total{result="failed"}` climbs,
  * which the Grafana rule alerts on. Silence is the one outcome not allowed.
  */
+import { createHash } from 'node:crypto';
 import {
   type DispensariesRepository,
   type DispensaryStaffRepository,
@@ -122,6 +123,41 @@ export function createMetrcAlertNotifier(deps: MetrcAlertNotifierDeps): MetrcAle
           idempotencyKey: `metrc-report-failed:${alert.metrcTransactionId}`,
         }),
         { metrcTransactionId: alert.metrcTransactionId },
+      );
+    },
+
+    async reportFailedDigest(alert) {
+      const [name, recipients] = await Promise.all([
+        dispensaryName(alert.dispensaryId),
+        recipientsFor(alert.dispensaryId),
+      ]);
+      const orders = await Promise.all(
+        alert.failures.map(async (failure) => ({
+          shortCode: (await deps.orders.findById(failure.orderId))?.shortCode ?? failure.orderId,
+          reason: failure.reason,
+        })),
+      );
+      // The batch's row ids identify the digest: a retry of the same
+      // batch is deduplicated, a different batch is a new email.
+      const batchKey = createHash('sha256')
+        .update(
+          alert.failures
+            .map((f) => f.metrcTransactionId)
+            .sort()
+            .join(','),
+        )
+        .digest('hex')
+        .slice(0, 32);
+      await fanOut(
+        recipients,
+        (userId) => ({
+          userId,
+          templateKey: 'vendor.metrc.report_failed_digest',
+          payload: { dispensaryName: name, failedCount: alert.failures.length, orders },
+          appVariant: 'consumer',
+          idempotencyKey: `metrc-report-failed-digest:${alert.dispensaryId ?? 'unknown'}:${batchKey}`,
+        }),
+        { dispensaryId: alert.dispensaryId, failures: alert.failures.length },
       );
     },
 

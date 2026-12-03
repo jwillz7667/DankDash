@@ -162,6 +162,8 @@ function makeRow(overrides: Partial<MetrcTransaction> = {}): MetrcTransaction {
     leaseToken: null,
     outcomeUnknownSince: null,
     escalatedAt: null,
+    escalationAttempts: 0,
+    escalationNextAttemptAt: null,
     createdAt: new Date('2026-05-17T00:00:00.000Z'),
     updatedAt: new Date('2026-05-17T00:00:00.000Z'),
     ...overrides,
@@ -233,6 +235,7 @@ interface FakeRefs {
   encryption: { decryptString: ReturnType<typeof vi.fn> };
   notifier: {
     reportFailed: ReturnType<typeof vi.fn>;
+    reportFailedDigest: ReturnType<typeof vi.fn>;
     reconciliationDiscrepancies: ReturnType<typeof vi.fn>;
   };
   metrics: {
@@ -290,6 +293,7 @@ function buildDeps(): { deps: MetrcReconciliationJobDeps; refs: FakeRefs } {
     },
     notifier: {
       reportFailed: vi.fn().mockResolvedValue(undefined),
+      reportFailedDigest: vi.fn().mockResolvedValue(undefined),
       reconciliationDiscrepancies: vi.fn().mockResolvedValue(undefined),
     },
     metrics: {

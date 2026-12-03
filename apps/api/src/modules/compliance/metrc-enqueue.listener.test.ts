@@ -78,6 +78,8 @@ function makeMetricRow(overrides: Partial<MetrcTransaction> = {}): MetrcTransact
     leaseToken: null,
     outcomeUnknownSince: null,
     escalatedAt: null,
+    escalationAttempts: 0,
+    escalationNextAttemptAt: null,
     createdAt: PINNED_NOW,
     updatedAt: PINNED_NOW,
     ...overrides,
