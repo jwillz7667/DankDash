@@ -152,4 +152,92 @@ describe('scrubValue', () => {
     a['self'] = a;
     expect(scrubValue(a)).toEqual({ name: 'a', self: '[Circular]' });
   });
+
+  it('censors past the depth limit and through array cycles', () => {
+    let deep: Record<string, unknown> = { leaf: 'v' };
+    for (let i = 0; i < 20; i += 1) deep = { next: deep };
+    expect(JSON.stringify(scrubValue(deep))).toContain(SENTRY_CENSOR);
+    const list: unknown[] = ['x'];
+    list.push(list);
+    expect(scrubValue(list)).toEqual(['x', '[Circular]']);
+  });
+});
+
+describe('scrubSentryEvent edge shapes', () => {
+  it('stringifies non-string headers and drops non-object header bags', () => {
+    expect(
+      scrubSentryEvent({ request: { headers: { 'x-count': 3 as unknown as string } } }).request,
+    ).toEqual({ headers: { 'x-count': '3' } });
+    expect(
+      scrubSentryEvent({
+        request: { headers: 'raw' as unknown as Record<string, string> },
+      }).request,
+    ).toEqual({});
+  });
+
+  it('scrubs logentry messages and keeps non-string ones', () => {
+    expect(scrubSentryEvent({ logentry: { message: 'a?token=b' } }).logentry).toEqual({
+      message: `a?${SENTRY_CENSOR}`,
+    });
+    expect(scrubSentryEvent({ logentry: { params: ['x'] } }).logentry).toEqual({ params: ['x'] });
+  });
+
+  it('empties a user without an id and non-object extra/contexts', () => {
+    const out = scrubSentryEvent({
+      user: { email: 'a@b.c' },
+      extra: ['not', 'a', 'record'] as unknown as Record<string, unknown>,
+      contexts: 'nope' as unknown as Record<string, Record<string, unknown>>,
+    });
+    expect(out.user).toEqual({});
+    expect(out.extra).toEqual({});
+    expect(out.contexts).toEqual({});
+  });
+
+  it('censors sensitive tag keys only', () => {
+    expect(scrubSentryEvent({ tags: { password: 'x', route: '/v1' } }).tags).toEqual({
+      password: SENTRY_CENSOR,
+      route: '/v1',
+    });
+  });
+
+  it('handles exception values without a message, mechanism or mechanism data', () => {
+    const out = scrubSentryEvent({
+      exception: {
+        values: [
+          { type: 'A' },
+          { type: 'B', value: 'x', mechanism: { type: 'generic', handled: true } },
+          {
+            type: 'C',
+            mechanism: { type: 'generic', handled: false, data: { token: 't', ok: true } },
+          },
+        ],
+      },
+    });
+    expect(out.exception?.values).toEqual([
+      { type: 'A' },
+      { type: 'B', value: 'x', mechanism: { type: 'generic', handled: true } },
+      {
+        type: 'C',
+        mechanism: { type: 'generic', handled: false, data: { token: SENTRY_CENSOR, ok: true } },
+      },
+    ]);
+  });
+
+  it('scrubs breadcrumbs with and without data', () => {
+    const out = scrubSentryEvent({
+      breadcrumbs: [
+        { category: 'nav' },
+        { category: 'odd', data: ['x'] as unknown as Record<string, unknown> },
+        {
+          category: 'http',
+          data: { url: '/v1/x?code=1', 'http.query': 'code=1', status_code: 200 },
+        },
+      ],
+    });
+    expect(out.breadcrumbs).toEqual([
+      { category: 'nav' },
+      { category: 'odd', data: {} },
+      { category: 'http', data: { url: '/v1/x', status_code: 200 } },
+    ]);
+  });
 });

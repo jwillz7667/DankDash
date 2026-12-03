@@ -88,6 +88,7 @@ export function scrubValue(value: unknown, depth = 0, seen = new WeakSet<object>
 function scrubRecord(value: unknown): Record<string, unknown> | undefined {
   if (!isPlainRecord(value)) return undefined;
   const scrubbed = scrubValue(value);
+  /* c8 ignore next -- scrubValue maps a plain record at depth 0 to a plain record */
   return isPlainRecord(scrubbed) ? scrubbed : undefined;
 }
 

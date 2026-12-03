@@ -16,6 +16,7 @@ import {
   getRegistry,
   resetRegistry,
 } from '../src/metrics/registry.js';
+import { createExceptionCounters } from '../src/metrics/exception-counters.js';
 
 afterEach(() => {
   resetRegistry();
@@ -43,6 +44,19 @@ describe('registry singleton', () => {
     const text = await reg.metrics();
     expect(text).toMatch(/service="api"/u);
     expect(text).toMatch(/environment="test"/u);
+  });
+
+  it('collects the default process metrics unless told not to', async () => {
+    const reg = configureRegistry({ service: 'workers', environment: 'test' });
+    expect(await reg.metrics()).toMatch(/process_cpu_user_seconds_total/u);
+  });
+
+  it('registers the exception counter with bounded labels', async () => {
+    const reg = configureRegistry({ service: 'api', environment: 'test', collectDefault: false });
+    const { exceptionsTotal } = createExceptionCounters(reg);
+    exceptionsTotal.inc({ kind: 'unhandled', status_family: '5xx' });
+    const text = await reg.metrics();
+    expect(text).toMatch(/http_exceptions_total\{kind="unhandled",status_family="5xx"/u);
   });
 
   it('configureRegistry called twice replaces the previous registry', () => {
