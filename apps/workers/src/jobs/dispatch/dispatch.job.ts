@@ -24,16 +24,21 @@
  * mutations the tick performs (insert dispatch_offers, or transition
  * orders.status to dispatch_failed) are each idempotent against a
  * concurrent run: the offer insert is gated by the
- * `dispatch_offers_active_idx` partial index + the orchestrator's
- * "don't re-offer to anyone in history" rule, and the dispatch_failed
+ * `dispatch_offers_one_live_per_order_uq` unique partial index (at most one
+ * `offered` row per order; a racing second insert is a unique violation the
+ * tick treats as "wait"; a lapsed offer the expiry job has not flipped yet is
+ * expired in the insert's own tx by `createLiveOffer`) + the orchestrator's "don't re-offer to anyone in
+ * history" rule, and the dispatch_failed
  * transition runs through `OrdersRepository.applyTransition` which
  * `SELECT … FOR UPDATE`s the order — a second worker's tick will see
  * the new status and bail out via the state machine.
  */
 import { type Logger } from '@dankdash/config';
 import {
+  isPgUniqueViolation,
   type DispatchOffersRepository,
   type DriversRepository,
+  type ExpiredOffer,
   type Order,
   type OrdersRepository,
 } from '@dankdash/db';
@@ -47,11 +52,14 @@ import {
   type OfferRecord,
   type ScoringParams,
 } from '@dankdash/dispatch';
-import { nextOrderState, OrderError } from '@dankdash/orders';
+import { OrderError } from '@dankdash/orders';
 import { type PublishRealtimeEventInput } from '@dankdash/realtime-events';
 import { RepositoryError } from '@dankdash/types';
+import { transitionOrderFromWorker } from '../../shared/order-transition.js';
 
 const METERS_PER_MILE = 1609.344;
+/** Unique partial index on dispatch_offers(order_id) WHERE status = 'offered' (migration 0029). */
+const LIVE_OFFER_UNIQUE_INDEX = 'dispatch_offers_one_live_per_order_uq';
 
 /**
  * Publishes an `offer:new` realtime envelope onto `dankdash:realtime`.
@@ -247,8 +255,7 @@ async function dispatchSingleOrder(
 
   switch (decision.kind) {
     case 'OFFER_NEXT':
-      await persistOffer(order, decision.driverId, decision.expiresAt, candidates, now, deps);
-      return 'offered';
+      return persistOffer(order, decision.driverId, decision.expiresAt, candidates, now, deps);
 
     case 'WAIT_FOR_OFFER':
       return 'waited';
@@ -336,7 +343,7 @@ async function persistOffer(
   candidates: readonly { readonly driverId: string; readonly distanceMeters: number }[],
   now: Date,
   deps: DispatchJobDeps,
-): Promise<void> {
+): Promise<'offered' | 'waited'> {
   // Re-find the candidate so the persisted distance matches the one the
   // scorer used. The orchestrator already chose this driverId from the
   // same array, so the find is guaranteed; the explicit guard exists for
@@ -359,21 +366,50 @@ async function persistOffer(
   // reads a `dispatch_offers` row.
   const payoutEstimateCents = order.deliveryFeeCents + order.driverTipCents;
 
-  const offer = await deps.dispatchOffers.create({
-    orderId: order.id,
-    driverId,
-    offeredAt: now,
-    expiresAt,
-    payoutEstimateCents,
-    distanceMiles,
-    status: 'offered',
-  });
+  // `createLiveOffer` expires this order's lapsed-but-unflipped `offered`
+  // row (the orchestrator already treated it as dead) in the same tx as the
+  // INSERT, so a driver rotation never waits on the offer-expiry job.
+  let created: Awaited<ReturnType<DispatchOffersRepository['createLiveOffer']>>;
+  try {
+    created = await deps.dispatchOffers.createLiveOffer(
+      {
+        orderId: order.id,
+        driverId,
+        offeredAt: now,
+        expiresAt,
+        payoutEstimateCents,
+        distanceMiles,
+      },
+      now,
+    );
+  } catch (err) {
+    if (isPgUniqueViolation(err, LIVE_OFFER_UNIQUE_INDEX)) {
+      // Another tick (an overlapping run or a second worker replica) issued
+      // a live offer for this order between our history read and the
+      // INSERT. The unique index kept it to one; this tick just waits.
+      deps.logger.info(
+        { orderId: order.id, driverId },
+        'dispatch: live offer already exists for order — concurrent tick won, waiting',
+      );
+      return 'waited';
+    }
+    throw err;
+  }
 
+  const offer = created.offer;
   deps.logger.info(
-    { orderId: order.id, driverId, expiresAt, payoutEstimateCents, distanceMiles },
+    {
+      orderId: order.id,
+      driverId,
+      expiresAt,
+      payoutEstimateCents,
+      distanceMiles,
+      supersededExpiredOffers: created.expired.length,
+    },
     'dispatch: offer issued',
   );
 
+  await publishOfferExpired(created.expired, now, deps);
   await publishOfferNew(
     offer.id,
     order,
@@ -384,6 +420,7 @@ async function persistOffer(
     now,
     deps,
   );
+  return 'offered';
 }
 
 /**
@@ -429,29 +466,66 @@ async function publishOfferNew(
   }
 }
 
+/**
+ * Best-effort `offer:expired` push for the lapsed offers `createLiveOffer`
+ * flipped, mirroring the offer-expiry job so the previous driver's app
+ * dismisses the sheet. Each publish is isolated: a Redis failure is logged
+ * and the driver app falls back to its poll.
+ */
+async function publishOfferExpired(
+  rows: readonly ExpiredOffer[],
+  now: Date,
+  deps: DispatchJobDeps,
+): Promise<void> {
+  const publisher = deps.offerPublisher;
+  if (publisher === undefined || rows.length === 0) return;
+  const expiredAt = now.toISOString();
+  for (const row of rows) {
+    try {
+      await publisher.publish({
+        id: publisher.idGen(),
+        emittedAt: expiredAt,
+        source: 'workers',
+        event: {
+          type: 'offer:expired',
+          payload: { offerId: row.id, orderId: row.orderId, driverId: row.driverId, expiredAt },
+        },
+      });
+    } catch (err) {
+      deps.logger.warn(
+        {
+          orderId: row.orderId,
+          offerId: row.id,
+          err: err instanceof Error ? err.message : String(err),
+        },
+        'dispatch: offer:expired publish failed — driver app falls back to poll',
+      );
+    }
+  }
+}
+
 async function failOrder(
   order: Order,
   reason: 'budget_exhausted' | 'no_eligible_drivers',
   deps: DispatchJobDeps,
 ): Promise<void> {
-  // applyTransition acquires SELECT … FOR UPDATE on the order row, then
-  // runs our resolver. If a concurrent transition (driver accept,
-  // customer cancel, store cancel) flipped the status between
-  // `listInStatus` and the lock, the resolver throws
-  // ORDER_INVALID_TRANSITION and the tx rolls back — exactly what we
-  // want. Catch + log so the per-order failure does not abort the tick.
+  // The shared worker transition helper runs `applyTransition` (SELECT …
+  // FOR UPDATE on the order row) with the same in-lock resolution the API
+  // uses (authz matrix + state machine). If a concurrent transition
+  // (driver accept, customer cancel, store cancel) flipped the status
+  // between `listInStatus` and the lock, DISPATCH_FAILED is no longer a
+  // legal edge, the resolver throws an OrderError and the tx rolls back —
+  // exactly what we want. Catch + log so the per-order failure does not
+  // abort the tick. The transition's outbox row reaches the API drain,
+  // which emits OrderTransitionedEvent (customer push + realtime update,
+  // stock restore already happened in the transition tx).
   try {
-    await deps.orders.applyTransition(order.id, (locked) => {
-      if (locked.status !== 'awaiting_driver') {
-        throw OrderError.invalidTransition(locked.status, 'DISPATCH_FAILED');
-      }
-      return {
-        toStatus: nextOrderState(locked.status, 'DISPATCH_FAILED'),
-        eventType: 'DISPATCH_FAILED',
-        actorRole: 'system',
-        payload: { reason },
-        reason: `dispatch failed: ${reason}`,
-      };
+    await transitionOrderFromWorker(deps.orders, {
+      orderId: order.id,
+      event: 'DISPATCH_FAILED',
+      actor: { role: 'system' },
+      payload: { reason },
+      reason: `dispatch failed: ${reason}`,
     });
     deps.logger.info({ orderId: order.id, reason }, 'dispatch: order marked dispatch_failed');
   } catch (err) {

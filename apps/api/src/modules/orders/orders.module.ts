@@ -44,6 +44,7 @@ import { AuthModule } from '../auth/auth.module.js';
 import { ListingsModule } from '../listings/listings.module.js';
 import { CustomerOrdersController } from './customer-orders.controller.js';
 import { OrderDispatchQueueListener } from './order-dispatch-queue.listener.js';
+import { OrderTransitionOutboxDrainer } from './order-transition-outbox.drainer.js';
 import {
   OrderTransitionService,
   type OrderScopedReposFactory,
@@ -95,6 +96,17 @@ const orderDispatchQueueListenerProvider: FactoryProvider<OrderDispatchQueueList
     new OrderDispatchQueueListener({ transitions, orders: new OrdersRepository(db) }),
 };
 
+// Outbox drain (audit M-14): emits OrderTransitionedEvent for transitions
+// the inline post-commit emit missed — every worker-originated transition,
+// and any API transition whose process died between commit and emit. See
+// order-transition-outbox.drainer.ts.
+const orderTransitionOutboxDrainerProvider: FactoryProvider<OrderTransitionOutboxDrainer> = {
+  provide: OrderTransitionOutboxDrainer,
+  inject: [DRIZZLE_DB, EventEmitter2],
+  useFactory: (db: Database, events: EventEmitter2): OrderTransitionOutboxDrainer =>
+    new OrderTransitionOutboxDrainer({ orders: new OrdersRepository(db), events }),
+};
+
 @Module({
   imports: [AuthModule, ListingsModule],
   controllers: [CustomerOrdersController, VendorOrdersController],
@@ -102,6 +114,7 @@ const orderDispatchQueueListenerProvider: FactoryProvider<OrderDispatchQueueList
     ordersServiceProvider,
     orderTransitionServiceProvider,
     orderDispatchQueueListenerProvider,
+    orderTransitionOutboxDrainerProvider,
   ],
   exports: [OrdersService, OrderTransitionService],
 })

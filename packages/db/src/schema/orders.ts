@@ -135,6 +135,13 @@ export const orders = pgTable(
     index('orders_scheduled_release_idx')
       .on(table.scheduledFor)
       .where(sql`${table.scheduledFor} IS NOT NULL AND ${table.status} = 'ready_for_pickup'`),
+    // ASAP sweep (scheduled-release tick): ASAP orders stuck in
+    // `ready_for_pickup` past the grace period because the post-commit
+    // auto-dispatch listener never ran. `status_changed_at` is the instant
+    // the order entered `ready_for_pickup`.
+    index('orders_asap_ready_idx')
+      .on(table.statusChangedAt)
+      .where(sql`${table.scheduledFor} IS NULL AND ${table.status} = 'ready_for_pickup'`),
     index('orders_active_idx')
       .on(table.placedAt)
       .where(sql`${table.status} NOT IN ('delivered','canceled','rejected')`),
@@ -241,6 +248,62 @@ export const orderStatusHistory = pgTable(
   ],
 );
 
+/**
+ * Transactional outbox for `OrderTransitionedEvent` (migration 0029).
+ * `OrdersRepository.applyTransition` inserts one row per transition inside
+ * the transition tx; `id` is the `order_events.id` of that transition (the
+ * event's `eventId`). The API stamps `dispatched_at` after emitting; the
+ * API drain loop emits rows still undispatched once `next_attempt_at`
+ * passes. Not partitioned, not append-only: delivery bookkeeping, not audit.
+ */
+export const orderTransitionOutbox = pgTable(
+  'order_transition_outbox',
+  {
+    id: uuid('id').primaryKey(),
+    orderId: uuid('order_id')
+      .notNull()
+      .references(() => orders.id, { onDelete: 'cascade' }),
+    eventType: text('event_type').notNull(),
+    fromStatus: orderStatus('from_status').notNull(),
+    toStatus: orderStatus('to_status').notNull(),
+    actorUserId: uuid('actor_user_id'),
+    actorRole: text('actor_role'),
+    actorDispensaryId: uuid('actor_dispensary_id'),
+    reason: text('reason'),
+    occurredAt: timestamp('occurred_at', { withTimezone: true, mode: 'date' }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
+    nextAttemptAt: timestamp('next_attempt_at', { withTimezone: true, mode: 'date' })
+      .notNull()
+      .defaultNow(),
+    attempts: integer('attempts').notNull().default(0),
+    lastError: text('last_error'),
+    dispatchedAt: timestamp('dispatched_at', { withTimezone: true, mode: 'date' }),
+  },
+  (table) => [
+    check('order_transition_outbox_attempts_nonneg', sql`${table.attempts} >= 0`),
+    index('order_transition_outbox_pending_idx')
+      .on(table.nextAttemptAt)
+      .where(sql`${table.dispatchedAt} IS NULL`),
+    index('order_transition_outbox_order_idx').on(table.orderId),
+  ],
+);
+
+/**
+ * One row per order whose stock was put back on the shelf (migration 0029,
+ * audit M-13). `OrdersRepository.applyTransition` inserts it with
+ * ON CONFLICT DO NOTHING in the transition tx and only restores
+ * `dispensary_listings.quantity_available` when the insert produced a row,
+ * so the restore is one-shot per order.
+ */
+export const orderInventoryRestorations = pgTable('order_inventory_restorations', {
+  orderId: uuid('order_id')
+    .primaryKey()
+    .references(() => orders.id, { onDelete: 'cascade' }),
+  eventId: uuid('event_id').notNull(),
+  toStatus: orderStatus('to_status').notNull(),
+  restoredAt: timestamp('restored_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
+});
+
 export type Order = typeof orders.$inferSelect;
 export type NewOrder = typeof orders.$inferInsert;
 export type OrderItem = typeof orderItems.$inferSelect;
@@ -249,3 +312,5 @@ export type OrderEvent = typeof orderEvents.$inferSelect;
 export type NewOrderEvent = typeof orderEvents.$inferInsert;
 export type OrderStatusHistoryRow = typeof orderStatusHistory.$inferSelect;
 export type NewOrderStatusHistoryRow = typeof orderStatusHistory.$inferInsert;
+export type OrderTransitionOutboxRow = typeof orderTransitionOutbox.$inferSelect;
+export type NewOrderTransitionOutboxRow = typeof orderTransitionOutbox.$inferInsert;

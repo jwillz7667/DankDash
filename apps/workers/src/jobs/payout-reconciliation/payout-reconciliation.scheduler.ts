@@ -13,6 +13,7 @@
  */
 import { type ScheduledTask, schedule } from 'node-cron';
 import { runWithCronSpan, type CronMetrics } from '../../instrumentation/cron-spans.js';
+import { nonOverlappingTick } from '../../shared/non-overlapping-tick.js';
 import {
   runPayoutReconciliationJob,
   type PayoutReconciliationJobDeps,
@@ -36,20 +37,20 @@ export function schedulePayoutReconciliationJob(
 ): ScheduledTask {
   return schedule(
     PAYOUT_RECONCILIATION_CRON_EXPRESSION,
-    () => {
+    nonOverlappingTick('payout-reconciliation', deps.logger, async () => {
       const run = (): Promise<unknown> => runPayoutReconciliationJob({ now: new Date(), deps });
       const wrapped: Promise<unknown> =
         options.cronMetrics === undefined
           ? run()
           : runWithCronSpan({ name: 'payout-reconciliation', metrics: options.cronMetrics }, run);
-      void wrapped.catch((err: unknown) => {
+      await wrapped.catch((err: unknown) => {
         // runPayoutReconciliationJob isolates per-row failures — landing
         // here means the orchestration itself (the list query) blew up.
         // Log and let the next tick retry rather than crash the worker.
         const message = err instanceof Error ? err.message : 'unknown error';
         deps.logger.error({ err: message }, 'payout reconciliation orchestration failed');
       });
-    },
+    }).run,
     { timezone: PAYOUT_RECONCILIATION_CRON_TIMEZONE },
   );
 }

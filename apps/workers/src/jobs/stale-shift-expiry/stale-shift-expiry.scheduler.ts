@@ -11,15 +11,19 @@
  * prior tick returns null).
  */
 import { type ScheduledTask, schedule } from 'node-cron';
+import { nonOverlappingTick } from '../../shared/non-overlapping-tick.js';
 import { runStaleShiftExpiryJob, type StaleShiftExpiryJobDeps } from './stale-shift-expiry.job.js';
 
 export const STALE_SHIFT_EXPIRY_CRON_EXPRESSION = '0 * * * * *';
 
 export function scheduleStaleShiftExpiryJob(deps: StaleShiftExpiryJobDeps): ScheduledTask {
-  return schedule(STALE_SHIFT_EXPIRY_CRON_EXPRESSION, () => {
-    void runStaleShiftExpiryJob({ now: new Date(), deps }).catch((err: unknown) => {
-      const message = err instanceof Error ? err.message : 'unknown error';
-      deps.logger.error({ err: message }, 'stale-shift-expiry orchestration failed');
-    });
-  });
+  return schedule(
+    STALE_SHIFT_EXPIRY_CRON_EXPRESSION,
+    nonOverlappingTick('stale-shift-expiry', deps.logger, async () => {
+      await runStaleShiftExpiryJob({ now: new Date(), deps }).catch((err: unknown) => {
+        const message = err instanceof Error ? err.message : 'unknown error';
+        deps.logger.error({ err: message }, 'stale-shift-expiry orchestration failed');
+      });
+    }).run,
+  );
 }

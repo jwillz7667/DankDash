@@ -14,22 +14,38 @@
  * event, moving them to `awaiting_driver` where the existing dispatch tick
  * (every 5s) picks them up and starts offering the job.
  *
+ * ASAP backstop (audit M-16): an ASAP order (`scheduled_for IS NULL`) only
+ * leaves `ready_for_pickup` through the API's post-commit auto-dispatch
+ * listener. If that listener fails, or the API dies between commit and
+ * emit, the order would sit there forever. The same tick therefore also
+ * re-queues ASAP orders that entered `ready_for_pickup` more than
+ * `ASAP_READY_STALE_AFTER_MS` ago. In the healthy path the listener moves
+ * them within milliseconds, so the sweep finds nothing.
+ *
  * Consistency with the rest of the worker fleet: like `dispatch.job.ts`'s
- * `failOrder`, the transition runs through `OrdersRepository.applyTransition`
- * (SELECT … FOR UPDATE + resolver), so a concurrent transition — a vendor
- * store-cancel, or the API listener dispatching the same order the instant it
- * came due — serialises. The loser's resolver sees a non-`ready_for_pickup`
- * status and throws `ORDER_INVALID_TRANSITION`, which we treat as the benign
- * "already handled" outcome. No `OrderTransitionedEvent` is emitted from the
- * worker process (it has no in-process bus); the downstream dispatch tick is
- * DB-polled, so nothing is lost — this mirrors `failOrder`'s behaviour.
+ * `failOrder`, the transition runs through the shared worker transition
+ * helper (`OrdersRepository.applyTransition` with the API's authz matrix and
+ * state machine under the row lock), so a concurrent transition — a vendor
+ * store-cancel, or the API listener dispatching the same order the instant
+ * it came due — serialises. The loser sees a non-`ready_for_pickup` status
+ * and gets `ORDER_INVALID_TRANSITION`, which we treat as the benign
+ * "already handled" outcome. The transition's outbox row is emitted as an
+ * `OrderTransitionedEvent` by the API's outbox drain.
  *
  * Per-order failures never abort the tick — each order's transition is its
  * own try/catch, so one wedged row can't strand the rest of the batch.
  */
 import { type Logger } from '@dankdash/config';
 import { type Order, type OrdersRepository } from '@dankdash/db';
-import { OrderError, SCHEDULED_DISPATCH_LEAD_MS, nextOrderState } from '@dankdash/orders';
+import { OrderError, SCHEDULED_DISPATCH_LEAD_MS } from '@dankdash/orders';
+import { transitionOrderFromWorker } from '../../shared/order-transition.js';
+
+/**
+ * How long an ASAP order may sit in `ready_for_pickup` before the sweep
+ * re-queues it. Comfortably above the listener's normal latency (ms), well
+ * below anything a customer would notice.
+ */
+export const ASAP_READY_STALE_AFTER_MS = 60_000;
 
 export interface ScheduledReleaseJobDeps {
   readonly orders: OrdersRepository;
@@ -44,6 +60,8 @@ export interface ScheduledReleaseJobInput {
 export interface ScheduledReleaseJobSummary {
   /** Due scheduled orders the tick scanned. */
   readonly considered: number;
+  /** ASAP orders found stuck in `ready_for_pickup` past the grace period. */
+  readonly asapConsidered: number;
   /** Orders released to `awaiting_driver` this tick. */
   readonly released: number;
   /** Order had already moved past `ready_for_pickup` (concurrent transition). */
@@ -63,12 +81,21 @@ export async function runScheduledReleaseJob(
   // partial index rather than scanning every ready_for_pickup order.
   const dueBefore = new Date(now.getTime() + SCHEDULED_DISPATCH_LEAD_MS);
   const due = await deps.orders.listScheduledReadyDue(dueBefore);
+  const asapStale = await deps.orders.listAsapReadyStale(
+    new Date(now.getTime() - ASAP_READY_STALE_AFTER_MS),
+  );
+  if (asapStale.length > 0) {
+    log.warn(
+      { orderIds: asapStale.map((o) => o.id) },
+      'scheduled-release: ASAP orders stuck in ready_for_pickup — re-queuing for dispatch',
+    );
+  }
 
   let released = 0;
   let skipped = 0;
   let errors = 0;
 
-  for (const order of due) {
+  for (const order of [...due, ...asapStale]) {
     try {
       const outcome = await releaseOrder(order, deps);
       if (outcome === 'released') released += 1;
@@ -82,6 +109,7 @@ export async function runScheduledReleaseJob(
 
   const summary: ScheduledReleaseJobSummary = {
     considered: due.length,
+    asapConsidered: asapStale.length,
     released,
     skipped,
     errors,
@@ -95,17 +123,18 @@ async function releaseOrder(
   deps: ScheduledReleaseJobDeps,
 ): Promise<'released' | 'skipped'> {
   try {
-    await deps.orders.applyTransition(order.id, (locked) => {
-      if (locked.status !== 'ready_for_pickup') {
-        throw OrderError.invalidTransition(locked.status, 'DISPATCH_QUEUE');
-      }
-      return {
-        toStatus: nextOrderState(locked.status, 'DISPATCH_QUEUE'),
-        eventType: 'DISPATCH_QUEUE',
-        actorRole: 'system',
-        payload: { scheduledFor: order.scheduledFor?.toISOString() ?? null },
-        reason: 'scheduled order released to dispatch',
-      };
+    await transitionOrderFromWorker(deps.orders, {
+      orderId: order.id,
+      event: 'DISPATCH_QUEUE',
+      actor: { role: 'system' },
+      payload:
+        order.scheduledFor === null
+          ? { trigger: 'asap_ready_sweep' }
+          : { scheduledFor: order.scheduledFor.toISOString() },
+      reason:
+        order.scheduledFor === null
+          ? 'ASAP order re-queued: auto-dispatch did not run'
+          : 'scheduled order released to dispatch',
     });
     deps.logger.info(
       { orderId: order.id, scheduledFor: order.scheduledFor?.toISOString() ?? null },

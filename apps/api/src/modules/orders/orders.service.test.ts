@@ -339,14 +339,18 @@ class FakeOrdersRepo implements Pick<
   | 'listForDispensary'
   | 'listForDispensaryQueue'
   | 'update'
+  | 'recordRating'
 > {
   public readonly rows = new Map<string, Order>();
   /** Last patch the service passed to `update` — assertions sample this
    *  instead of fishing through the row map. */
   public lastUpdatePatch: Partial<NewOrder> | null = null;
-  /** When set, `update` returns null instead of mutating the row — lets
-   *  us exercise the invariant-violation branch in recordRating. */
-  public updateReturnsNull = false;
+  /** Last rating patch the service passed to `recordRating`. */
+  public lastRatingPatch: Partial<NewOrder> | null = null;
+  /** When set, `recordRating` matches nothing even though the row looks
+   *  rateable — simulates losing the race to a concurrent rating whose
+   *  conditional UPDATE committed first (audit M-28). */
+  public ratingLosesRace = false;
   /** Synthetic name + item-count enrichment keyed by order id; service
    *  tests sample the join via `listForDispensaryQueue`. */
   public readonly enrichment = new Map<
@@ -450,9 +454,31 @@ class FakeOrdersRepo implements Pick<
     );
   }
 
+  /** Mirrors the real conditional UPDATE: owner, delivered/disputed and
+   *  `rated_at IS NULL`, else no row. */
+  recordRating(
+    id: string,
+    userId: string,
+    ratings: Partial<NewOrder>,
+    ratedAt: Date = new Date(),
+  ): Promise<Order | null> {
+    this.lastRatingPatch = { ...ratings, ratedAt };
+    if (this.ratingLosesRace) return Promise.resolve(null);
+    const row = this.rows.get(id);
+    if (
+      row?.userId !== userId ||
+      (row.status !== 'delivered' && row.status !== 'disputed') ||
+      row.ratedAt !== null
+    ) {
+      return Promise.resolve(null);
+    }
+    const updated = { ...row, ...ratings, ratedAt, updatedAt: ratedAt } as Order;
+    this.rows.set(id, updated);
+    return Promise.resolve(updated);
+  }
+
   update(id: string, patch: Partial<NewOrder>): Promise<Order | null> {
     this.lastUpdatePatch = patch;
-    if (this.updateReturnsNull) return Promise.resolve(null);
     const row = this.rows.get(id);
     if (row === undefined) return Promise.resolve(null);
     const updated = { ...row, ...patch, updatedAt: new Date() } as Order;
@@ -757,7 +783,7 @@ describe('OrdersService', () => {
       expect(updated.dispensaryRating).toBe(4);
       expect(updated.ratedAt).toEqual(PINNED_NOW);
 
-      expect(repo.lastUpdatePatch).toEqual({
+      expect(repo.lastRatingPatch).toEqual({
         ratedAt: PINNED_NOW,
         customerRating: 5,
         customerReview: 'fast & polite',
@@ -771,7 +797,7 @@ describe('OrdersService', () => {
 
       await service.recordRating(USER_ID, ORDER_ID, { rating: 3 });
 
-      expect(repo.lastUpdatePatch).toEqual({ ratedAt: PINNED_NOW, customerRating: 3 });
+      expect(repo.lastRatingPatch).toEqual({ ratedAt: PINNED_NOW, customerRating: 3 });
     });
 
     it('also allows rating on a `disputed` order (customer may rate before/after opening dispute)', async () => {
@@ -798,13 +824,20 @@ describe('OrdersService', () => {
       });
     });
 
-    it('rejects with 404 when the order was found in findById but the UPDATE returned no row (invariant)', async () => {
-      const { service, repo } = makeService([makeOrder({ status: 'delivered' })]);
-      repo.updateReturnsNull = true;
+    it('a rating that loses the race to a concurrent one gets 409 and never touches the aggregates', async () => {
+      const rig = makeService([makeOrder({ status: 'delivered', driverId: DRIVER_USER_ID })]);
+      rig.drivers.seed(makeDriver({ ratingAvg: '4.90', ratingCount: 42 }));
+      rig.dispensaries.seed(makeDispensary({ ratingAvg: null, ratingCount: 0 }));
+      rig.repo.ratingLosesRace = true;
 
-      await expect(service.recordRating(USER_ID, ORDER_ID, { rating: 5 })).rejects.toBeInstanceOf(
-        OrderError,
-      );
+      const err: unknown = await rig.service
+        .recordRating(USER_ID, ORDER_ID, { driverRating: 1, dispensaryRating: 1 })
+        .catch((e: unknown) => e);
+
+      expect(err).toBeInstanceOf(OrderError);
+      expect(err).toMatchObject({ code: 'ORDER_ALREADY_RATED', statusCode: 409 });
+      expect(rig.drivers.ratingCalls).toEqual([]);
+      expect(rig.dispensaries.ratingCalls).toEqual([]);
     });
 
     it('folds the driver and dispensary ratings into their running aggregates', async () => {
@@ -983,7 +1016,7 @@ describe('OrdersService', () => {
       expect(order.id).toBe(ORDER_ID);
       expect(order.status).toBe('delivered');
       expect(order.items).toHaveLength(1);
-      expect(rig.repo.lastUpdatePatch).toEqual({
+      expect(rig.repo.lastRatingPatch).toEqual({
         ratedAt: PINNED_NOW,
         customerRating: 5,
         customerReview: 'great',

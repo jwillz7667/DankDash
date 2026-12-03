@@ -19,6 +19,7 @@
  * inside the job — they never propagate here.
  */
 import { type ScheduledTask, schedule } from 'node-cron';
+import { nonOverlappingTick } from '../../shared/non-overlapping-tick.js';
 import {
   runMetrcReconciliationJob,
   type MetrcReconciliationJobDeps,
@@ -30,15 +31,15 @@ export const METRC_RECONCILIATION_CRON_TIMEZONE = 'America/Chicago';
 export function scheduleMetrcReconciliationJob(deps: MetrcReconciliationJobDeps): ScheduledTask {
   return schedule(
     METRC_RECONCILIATION_CRON_EXPRESSION,
-    () => {
-      void runMetrcReconciliationJob({ now: new Date(), deps }).catch((err: unknown) => {
+    nonOverlappingTick('metrc-reconciliation', deps.logger, async () => {
+      await runMetrcReconciliationJob({ now: new Date(), deps }).catch((err: unknown) => {
         const message = err instanceof Error ? err.message : 'unknown error';
         deps.logger.error(
           { err: message, event: 'metrc.reconcile.scheduler_failed' },
           'metrc reconciliation orchestration failed',
         );
       });
-    },
+    }).run,
     { timezone: METRC_RECONCILIATION_CRON_TIMEZONE },
   );
 }

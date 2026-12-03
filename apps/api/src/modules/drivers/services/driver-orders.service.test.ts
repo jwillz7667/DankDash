@@ -432,6 +432,7 @@ class FakeOrderTransitionService {
     return Promise.resolve({
       result: { orderId: req.orderId, fromStatus: 'driver_assigned', toStatus: 'awaiting_driver' },
       deferredEvent: new OrderTransitionedEvent({
+        eventId: '01935f3d-0000-7000-8000-00000000e001',
         orderId: req.orderId,
         fromStatus: 'driver_assigned',
         toStatus: 'awaiting_driver',

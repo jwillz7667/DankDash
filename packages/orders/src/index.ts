@@ -20,3 +20,15 @@ export {
   isScheduledDispatchDue,
   scheduledDispatchReleaseAt,
 } from './scheduling.js';
+export {
+  ACTOR_ROLES,
+  AUTH_BY_EVENT,
+  isActorRole,
+  isOrderEventType,
+  resolveOrderTransition,
+  type ActorRole,
+  type LockedOrderForResolution,
+  type OrderEventAuthFn,
+  type OrderOwnership,
+  type OrderTransitionActor,
+} from './authorization.js';

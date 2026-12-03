@@ -1,20 +1,25 @@
 import { ConflictError, NotFoundError, RepositoryError } from '@dankdash/types';
-import { and, asc, desc, eq, gte, inArray, lt, lte, not, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, inArray, isNull, lt, lte, not, or, sql } from 'drizzle-orm';
+import { type Database } from '../client.js';
 import { type OrderStatus } from '../schema/enums.js';
 import { users } from '../schema/identity.js';
 import {
   orderEvents,
+  orderInventoryRestorations,
   orderItems,
   orders,
   orderStatusHistory,
+  orderTransitionOutbox,
   type NewOrder,
   type NewOrderEvent,
   type NewOrderItem,
   type NewOrderStatusHistoryRow,
+  type NewOrderTransitionOutboxRow,
   type Order,
   type OrderEvent,
   type OrderItem,
   type OrderStatusHistoryRow,
+  type OrderTransitionOutboxRow,
 } from '../schema/orders.js';
 import { BaseRepository, newId } from './base.js';
 
@@ -49,6 +54,113 @@ export interface VendorPayoutOrderRow {
 }
 
 /**
+ * Per-state timestamp columns on `orders`. Written only by
+ * `applyTransition` via `STATUS_TIMESTAMP_COLUMN`; never by a patch.
+ */
+export type OrderStatusTimestampColumn =
+  | 'placedAt'
+  | 'paymentFailedAt'
+  | 'acceptedAt'
+  | 'rejectedAt'
+  | 'preppingAt'
+  | 'preparedAt'
+  | 'awaitingDriverAt'
+  | 'dispatchFailedAt'
+  | 'driverAssignedAt'
+  | 'enRoutePickupAt'
+  | 'pickedUpAt'
+  | 'enRouteDropoffAt'
+  | 'arrivedAtDropoffAt'
+  | 'idScanPendingAt'
+  | 'deliveredAt'
+  | 'returnedToStoreAt'
+  | 'canceledAt'
+  | 'disputedAt';
+
+/**
+ * Row patch a transition may carry: anything the event itself cannot
+ * derive (driverId on DRIVER_ASSIGNED, canceledBy / cancelReason, the
+ * Veriff scan ref + passed flag on ID_SCAN_PASSED/FAILED). The status,
+ * `status_changed_at` and every per-state timestamp are owned by
+ * `applyTransition` and are excluded at the type level.
+ */
+export type OrderTransitionPatch = Partial<
+  Omit<
+    NewOrder,
+    'id' | 'createdAt' | 'updatedAt' | 'status' | 'statusChangedAt' | OrderStatusTimestampColumn
+  >
+>;
+
+/**
+ * Non-transition patch accepted by `OrdersRepository.update`. Excludes
+ * everything the transition chokepoint owns (status, `status_changed_at`,
+ * the `delivery_id_scan_passed` gate that guards `delivered`, every
+ * per-state timestamp) plus `rated_at`, which only the one-shot
+ * `recordRating` may set. A status change has exactly one path:
+ * `applyTransition`.
+ */
+export type OrderUpdatePatch = Partial<
+  Omit<
+    NewOrder,
+    | 'id'
+    | 'createdAt'
+    | 'updatedAt'
+    | 'status'
+    | 'statusChangedAt'
+    | 'deliveryIdScanPassed'
+    | 'ratedAt'
+    | OrderStatusTimestampColumn
+  >
+>;
+
+/**
+ * Terminal states that put the order's stock back on the shelf (audit
+ * M-13). Checkout decrements `dispensary_listings.quantity_available` in
+ * the same tx that creates the order, so every order reaching one of these
+ * states had its stock decremented; `applyTransition` restores it in the
+ * transition tx, once per order.
+ */
+export const INVENTORY_RESTORE_STATUSES: readonly OrderStatus[] = [
+  'canceled',
+  'rejected',
+  'dispatch_failed',
+  'returned_to_store',
+  'payment_failed',
+];
+
+/**
+ * Grace before the outbox drain may emit a transition whose caller
+ * promised to emit it itself after commit (`callerEmits: true`). Long
+ * enough that the immediate emit plus `markTransitionDispatched` wins in
+ * the healthy path, short enough that a crash between commit and emit is
+ * recovered within the minute.
+ */
+export const OUTBOX_CALLER_EMIT_GRACE_MS = 30_000;
+
+export interface ApplyTransitionOptions {
+  /**
+   * `true` when the caller will emit `OrderTransitionedEvent` right after
+   * commit and then call `markTransitionDispatched` (the API's
+   * `OrderTransitionService`). The outbox row is then held back from the
+   * drain for `OUTBOX_CALLER_EMIT_GRACE_MS`. Callers without an in-process
+   * bus (workers) leave it unset so the API drain emits on its next pass.
+   */
+  readonly callerEmits?: boolean;
+}
+
+/** Result of `applyTransitionDetailed`. */
+export interface AppliedTransition {
+  readonly order: Order;
+  /** `order_events.id` of this transition; also the outbox row id. */
+  readonly eventId: string;
+  readonly fromStatus: OrderStatus;
+  readonly toStatus: OrderStatus;
+  readonly occurredAt: Date;
+  /** True when this transition put the order's stock back (M-13). */
+  readonly inventoryRestored: boolean;
+}
+
+/**
  * Inputs for an order-status transition. The service layer constructs this
  * after validating the transition against the XState machine; the repository
  * simply persists the change atomically alongside the immutable event +
@@ -68,7 +180,7 @@ export interface OrderStatusTransitionInput {
    * set automatically based on `toStatus` and does NOT need to be supplied
    * here — see `STATUS_TIMESTAMP_COLUMN` below.
    */
-  readonly patch?: Partial<Omit<NewOrder, 'id' | 'createdAt' | 'updatedAt' | 'status'>> | undefined;
+  readonly patch?: OrderTransitionPatch | undefined;
   /**
    * When `false`, suppress the automatic per-state timestamp write for
    * `toStatus`. Defaults to stamping. The only current caller that opts out
@@ -119,8 +231,14 @@ export interface TransitionDecision {
   readonly eventType: string;
   readonly actorUserId?: string | undefined;
   readonly actorRole?: string | undefined;
+  /**
+   * Dispensary the actor acted for (vendor actors). Carried onto the
+   * outbox row so the drained `OrderTransitionedEvent` has the same actor
+   * shape as the one emitted inline.
+   */
+  readonly actorDispensaryId?: string | undefined;
   readonly payload?: Record<string, unknown> | undefined;
-  readonly patch?: Partial<Omit<NewOrder, 'id' | 'createdAt' | 'updatedAt' | 'status'>> | undefined;
+  readonly patch?: OrderTransitionPatch | undefined;
   /**
    * When `false`, suppress the automatic per-state timestamp write for
    * `toStatus` (see {@link OrderStatusTransitionInput.stampTimestamp}).
@@ -149,26 +267,27 @@ export type TransitionResolver = (locked: LockedOrderSnapshot) => TransitionDeci
  * still recorded in `order_status_history`; the per-column timestamp is
  * a denormalisation for hot read paths.
  */
-const STATUS_TIMESTAMP_COLUMN: Readonly<Partial<Record<OrderStatus, keyof NewOrder>>> = {
-  placed: 'placedAt',
-  payment_failed: 'paymentFailedAt',
-  accepted: 'acceptedAt',
-  rejected: 'rejectedAt',
-  prepping: 'preppingAt',
-  ready_for_pickup: 'preparedAt',
-  awaiting_driver: 'awaitingDriverAt',
-  dispatch_failed: 'dispatchFailedAt',
-  driver_assigned: 'driverAssignedAt',
-  en_route_pickup: 'enRoutePickupAt',
-  picked_up: 'pickedUpAt',
-  en_route_dropoff: 'enRouteDropoffAt',
-  arrived_at_dropoff: 'arrivedAtDropoffAt',
-  id_scan_pending: 'idScanPendingAt',
-  delivered: 'deliveredAt',
-  returned_to_store: 'returnedToStoreAt',
-  canceled: 'canceledAt',
-  disputed: 'disputedAt',
-};
+const STATUS_TIMESTAMP_COLUMN: Readonly<Partial<Record<OrderStatus, OrderStatusTimestampColumn>>> =
+  {
+    placed: 'placedAt',
+    payment_failed: 'paymentFailedAt',
+    accepted: 'acceptedAt',
+    rejected: 'rejectedAt',
+    prepping: 'preppingAt',
+    ready_for_pickup: 'preparedAt',
+    awaiting_driver: 'awaitingDriverAt',
+    dispatch_failed: 'dispatchFailedAt',
+    driver_assigned: 'driverAssignedAt',
+    en_route_pickup: 'enRoutePickupAt',
+    picked_up: 'pickedUpAt',
+    en_route_dropoff: 'enRouteDropoffAt',
+    arrived_at_dropoff: 'arrivedAtDropoffAt',
+    id_scan_pending: 'idScanPendingAt',
+    delivered: 'deliveredAt',
+    returned_to_store: 'returnedToStoreAt',
+    canceled: 'canceledAt',
+    disputed: 'disputedAt',
+  };
 
 /**
  * Terminal order states — once reached, no further transitions occur. Mirrors
@@ -623,10 +742,41 @@ export class OrdersRepository extends BaseRepository {
     return row;
   }
 
-  async update(
-    id: string,
-    patch: Partial<Omit<NewOrder, 'id' | 'createdAt'>>,
-  ): Promise<Order | null> {
+  /**
+   * ASAP sweep (audit M-16). Returns ASAP orders (`scheduled_for IS NULL`)
+   * that entered `ready_for_pickup` at or before `enteredBefore` and are
+   * still there. The post-commit auto-dispatch listener normally moves them
+   * to `awaiting_driver` within milliseconds; anything this returns missed
+   * that hop (listener failure, API crash between commit and emit). Oldest
+   * first. Served by the partial `orders_asap_ready_idx`.
+   */
+  async listAsapReadyStale(enteredBefore: Date, limit = 200): Promise<readonly Order[]> {
+    return this.db
+      .select()
+      .from(orders)
+      .where(
+        and(
+          eq(orders.status, 'ready_for_pickup'),
+          isNull(orders.scheduledFor),
+          lte(orders.statusChangedAt, enteredBefore),
+        ),
+      )
+      .orderBy(asc(orders.statusChangedAt))
+      .limit(limit);
+  }
+
+  /**
+   * Non-transition column update. The patch type excludes status, the
+   * ID-scan gate, `status_changed_at`, `rated_at` and every per-state
+   * timestamp: those belong to `applyTransition` (and `recordRating`).
+   *
+   * The one creation-time exception to "only `applyTransition` writes
+   * `order_events`" is checkout's `order_placed` event, recorded through
+   * `OrderEventsRepository.record` in the same tx that INSERTs the order.
+   * There is no transition there (the row is born `placed`), so there is
+   * no status change for the chokepoint to own.
+   */
+  async update(id: string, patch: OrderUpdatePatch): Promise<Order | null> {
     const [row] = await this.db
       .update(orders)
       .set({ ...patch, updatedAt: new Date() })
@@ -671,7 +821,35 @@ export class OrdersRepository extends BaseRepository {
    *     even a future caller bypassing the service layer cannot reach
    *     delivered without a Veriff-approved scan recorded on the row.
    */
-  async applyTransition(orderId: string, resolve: TransitionResolver): Promise<Order> {
+  async applyTransition(
+    orderId: string,
+    resolve: TransitionResolver,
+    options: ApplyTransitionOptions = {},
+  ): Promise<Order> {
+    const applied = await this.applyTransitionDetailed(orderId, resolve, options);
+    return applied.order;
+  }
+
+  /**
+   * `applyTransition` plus the transition metadata the event layer needs:
+   * the `order_events` id (the event's `eventId`), the locked from-status,
+   * the commit timestamp and whether stock was restored.
+   *
+   * Besides the UPDATE and the two audit INSERTs, the same tx also:
+   *
+   *   - writes the `order_transition_outbox` row (audit M-14) so every
+   *     transition, including worker-originated ones, reaches the API's
+   *     `OrderTransitionedEvent` listeners even if nobody emits inline;
+   *   - restores `dispensary_listings.quantity_available` for every
+   *     `order_items` line when the order enters one of
+   *     `INVENTORY_RESTORE_STATUSES` (audit M-13). One-shot per order via
+   *     the `order_inventory_restorations` primary key.
+   */
+  async applyTransitionDetailed(
+    orderId: string,
+    resolve: TransitionResolver,
+    options: ApplyTransitionOptions = {},
+  ): Promise<AppliedTransition> {
     return this.db.transaction(async (tx) => {
       const [lockedRow] = await tx
         .select({
@@ -707,6 +885,7 @@ export class OrdersRepository extends BaseRepository {
 
       const fromStatus = lockedRow.status;
       const now = new Date();
+      const eventId = newId();
       const tsColumn = STATUS_TIMESTAMP_COLUMN[decision.toStatus];
       const shouldStamp = decision.stampTimestamp ?? true;
       const timestampPatch: Partial<NewOrder> =
@@ -729,7 +908,7 @@ export class OrdersRepository extends BaseRepository {
       }
 
       await tx.insert(orderEvents).values({
-        id: newId(),
+        id: eventId,
         orderId,
         eventType: decision.eventType,
         actorUserId: decision.actorUserId,
@@ -750,8 +929,125 @@ export class OrdersRepository extends BaseRepository {
         changedAt: now,
       } satisfies NewOrderStatusHistoryRow);
 
-      return updated;
+      await tx.insert(orderTransitionOutbox).values({
+        id: eventId,
+        orderId,
+        eventType: decision.eventType,
+        fromStatus,
+        toStatus: decision.toStatus,
+        actorUserId: decision.actorUserId ?? null,
+        actorRole: decision.actorRole ?? null,
+        actorDispensaryId: decision.actorDispensaryId ?? null,
+        reason: decision.reason ?? null,
+        occurredAt: now,
+        createdAt: now,
+        nextAttemptAt:
+          options.callerEmits === true
+            ? new Date(now.getTime() + OUTBOX_CALLER_EMIT_GRACE_MS)
+            : now,
+      } satisfies NewOrderTransitionOutboxRow);
+
+      const inventoryRestored = INVENTORY_RESTORE_STATUSES.includes(decision.toStatus)
+        ? await restoreInventoryInTx(tx, orderId, eventId, decision.toStatus)
+        : false;
+
+      return {
+        order: updated,
+        eventId,
+        fromStatus,
+        toStatus: decision.toStatus,
+        occurredAt: now,
+        inventoryRestored,
+      };
     });
+  }
+
+  /**
+   * Stamp an outbox row dispatched after its `OrderTransitionedEvent` was
+   * emitted. Conditional on `dispatched_at IS NULL` so the first emitter
+   * wins the timestamp; returns whether this call stamped it.
+   */
+  async markTransitionDispatched(eventId: string, at: Date = new Date()): Promise<boolean> {
+    const rows = await this.db
+      .update(orderTransitionOutbox)
+      .set({ dispatchedAt: at, lastError: null })
+      .where(and(eq(orderTransitionOutbox.id, eventId), isNull(orderTransitionOutbox.dispatchedAt)))
+      .returning({ id: orderTransitionOutbox.id });
+    return rows.length > 0;
+  }
+
+  /**
+   * Claim up to `limit` undispatched outbox rows whose `next_attempt_at`
+   * has passed, oldest first. The claim pushes `next_attempt_at` forward
+   * by `leaseMs` and bumps `attempts` in the same statement, under
+   * `FOR UPDATE SKIP LOCKED`, so concurrent drainers (several API pods)
+   * never claim the same row inside one lease.
+   */
+  async claimUndispatchedTransitions(input: {
+    readonly now: Date;
+    readonly limit: number;
+    readonly leaseMs: number;
+  }): Promise<readonly OrderTransitionOutboxRow[]> {
+    const leaseUntil = new Date(input.now.getTime() + input.leaseMs);
+    const due = this.db
+      .select({ id: orderTransitionOutbox.id })
+      .from(orderTransitionOutbox)
+      .where(
+        and(
+          isNull(orderTransitionOutbox.dispatchedAt),
+          lte(orderTransitionOutbox.nextAttemptAt, input.now),
+        ),
+      )
+      .orderBy(asc(orderTransitionOutbox.nextAttemptAt))
+      .limit(input.limit)
+      .for('update', { skipLocked: true });
+    const claimed = await this.db
+      .update(orderTransitionOutbox)
+      .set({
+        nextAttemptAt: leaseUntil,
+        attempts: sql`${orderTransitionOutbox.attempts} + 1`,
+      })
+      .where(inArray(orderTransitionOutbox.id, due))
+      .returning();
+    return [...claimed].sort((a, b) => a.occurredAt.getTime() - b.occurredAt.getTime());
+  }
+
+  /**
+   * Record why a drain emit rejected. Leaves `dispatched_at` NULL and does
+   * not touch `next_attempt_at`, so the row becomes claimable again when the
+   * claim lease taken by `claimUndispatchedTransitions` runs out.
+   *
+   * Defensive only: every production `ORDER_TRANSITIONED_EVENT` listener is
+   * registered with `suppressErrors: true` and catches internally, so
+   * `emitAsync` does not reject in practice. See the drainer's header.
+   */
+  async recordTransitionDispatchFailure(eventId: string, error: string): Promise<void> {
+    await this.db
+      .update(orderTransitionOutbox)
+      .set({ lastError: error.slice(0, 1000) })
+      .where(
+        and(eq(orderTransitionOutbox.id, eventId), isNull(orderTransitionOutbox.dispatchedAt)),
+      );
+  }
+
+  /**
+   * Retention for the outbox (audit M-14 follow-up). Deletes up to `limit`
+   * rows that were dispatched before `dispatchedBefore`. Undispatched rows
+   * are never deleted. The outbox is derived delivery state: the audit
+   * record of every transition lives in `order_events` /
+   * `order_status_history`. Returns the number of rows deleted.
+   */
+  async purgeDispatchedTransitions(dispatchedBefore: Date, limit: number): Promise<number> {
+    const doomed = this.db
+      .select({ id: orderTransitionOutbox.id })
+      .from(orderTransitionOutbox)
+      .where(lt(orderTransitionOutbox.dispatchedAt, dispatchedBefore))
+      .limit(limit);
+    const deleted = await this.db
+      .delete(orderTransitionOutbox)
+      .where(inArray(orderTransitionOutbox.id, doomed))
+      .returning({ id: orderTransitionOutbox.id });
+    return deleted.length;
   }
 
   /**
@@ -813,15 +1109,86 @@ export class OrdersRepository extends BaseRepository {
       .limit(limit);
   }
 
+  /**
+   * One-shot rating write (audit M-28). A single conditional UPDATE: only
+   * an order owned by `userId`, in `delivered` or `disputed`, with
+   * `rated_at IS NULL` is updated. Two concurrent rating POSTs serialise
+   * on the row; the second re-evaluates `rated_at IS NULL` against the
+   * committed first write and matches nothing. Returns the updated row, or
+   * `null` when nothing was updated (the caller re-reads to say why). The
+   * caller folds the rating into driver/dispensary aggregates only when a
+   * row came back, so the aggregates move exactly once per order.
+   */
   async recordRating(
     id: string,
+    userId: string,
     ratings: Pick<
       NewOrder,
       'customerRating' | 'customerReview' | 'dispensaryRating' | 'driverRating'
     >,
+    ratedAt: Date = new Date(),
   ): Promise<Order | null> {
-    return this.update(id, ratings);
+    const [row] = await this.db
+      .update(orders)
+      .set({ ...ratings, ratedAt, updatedAt: ratedAt })
+      .where(
+        and(
+          eq(orders.id, id),
+          eq(orders.userId, userId),
+          inArray(orders.status, ['delivered', 'disputed']),
+          isNull(orders.ratedAt),
+        ),
+      )
+      .returning();
+    return row ?? null;
   }
+}
+
+/**
+ * Put an order's stock back on the shelf inside the transition tx. Inserts
+ * the `order_inventory_restorations` marker first (ON CONFLICT DO NOTHING
+ * on the `order_id` primary key); only when that produced a row are the
+ * `order_items` quantities, summed per listing, added back to
+ * `dispensary_listings.quantity_available`. Runs under the order row lock
+ * taken by `applyTransitionDetailed`.
+ */
+async function restoreInventoryInTx(
+  tx: Pick<Database, 'insert' | 'execute'>,
+  orderId: string,
+  eventId: string,
+  toStatus: OrderStatus,
+): Promise<boolean> {
+  const marked = await tx
+    .insert(orderInventoryRestorations)
+    .values({ orderId, eventId, toStatus })
+    .onConflictDoNothing({ target: orderInventoryRestorations.orderId })
+    .returning({ orderId: orderInventoryRestorations.orderId });
+  if (marked.length === 0) return false;
+  // Lock the affected listings in primary-key order before updating them.
+  // An `UPDATE … FROM (subquery)` takes row locks in plan order, so two
+  // restores (or a restore and a checkout) over overlapping listings could
+  // lock them in opposite orders and deadlock (40P01). Checkout's
+  // `findManyByIdsForUpdate` locks in the same `ORDER BY id`.
+  await tx.execute(sql`
+    SELECT l.id
+    FROM dispensary_listings AS l
+    WHERE l.id IN (SELECT listing_id FROM order_items WHERE order_id = ${orderId})
+    ORDER BY l.id
+    FOR UPDATE OF l
+  `);
+  await tx.execute(sql`
+    UPDATE dispensary_listings AS l
+    SET quantity_available = l.quantity_available + r.qty,
+        updated_at = now()
+    FROM (
+      SELECT listing_id, SUM(quantity)::int AS qty
+      FROM order_items
+      WHERE order_id = ${orderId}
+      GROUP BY listing_id
+    ) AS r
+    WHERE l.id = r.listing_id
+  `);
+  return true;
 }
 
 export class OrderItemsRepository extends BaseRepository {

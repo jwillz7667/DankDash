@@ -247,48 +247,47 @@ export class OrdersService {
    * `rated_at = NOW()` so the dispute window logic in Phase 14 can
    * answer "did the customer rate before complaining?".
    *
-   * Rating is one-shot per order: `rated_at IS NOT NULL` short-circuits
-   * with 409. This guard is what lets us fold the driver/dispensary rating
-   * into their running aggregates exactly once — the aggregate updates run
-   * in the same transaction as the order write (all-or-nothing), each as a
-   * single race-safe SQL UPDATE that computes the new average on the row.
-   * The driver aggregate is only touched when the order actually had a
-   * driver and a driver rating was submitted; likewise the dispensary
-   * aggregate only when a dispensary rating was submitted — a customer who
-   * rates just one of the two never perturbs the other.
+   * Rating is one-shot per order, including under concurrency (audit
+   * M-28). The write is a single conditional UPDATE (`rated_at IS NULL`,
+   * owner, delivered/disputed) in `OrdersRepository.recordRating`; two
+   * parallel POSTs serialise on the row and only one gets a row back. The
+   * driver/dispensary aggregates are folded in only when this call's
+   * UPDATE returned a row, in the same transaction (all-or-nothing), each
+   * as a single race-safe SQL UPDATE that computes the new average on the
+   * row. The driver aggregate is only touched when the order actually had
+   * a driver and a driver rating was submitted; likewise the dispensary
+   * aggregate only when a dispensary rating was submitted.
+   *
+   * When the UPDATE matched nothing, the order is re-read to return the
+   * precise error: not found (or not the caller's), not delivered, or
+   * already rated.
    */
   async recordRating(userId: string, orderId: string, req: RateOrderRequest): Promise<Order> {
     return this.db.transaction(async (tx) => {
       const repos = this.reposFactory(tx);
-      const order = await repos.orders.findById(orderId);
-      if (order?.userId !== userId) {
-        throw OrderError.notFound(orderId);
-      }
-      if (order.status !== 'delivered' && order.status !== 'disputed') {
-        throw OrderError.rateNotDelivered(order.status);
-      }
-      if (order.ratedAt !== null) {
+      const ratings: Parameters<OrdersRepository['recordRating']>[2] = {};
+      if (req.rating !== undefined) ratings.customerRating = req.rating;
+      if (req.review !== undefined) ratings.customerReview = req.review;
+      if (req.driverRating !== undefined) ratings.driverRating = req.driverRating;
+      if (req.dispensaryRating !== undefined) ratings.dispensaryRating = req.dispensaryRating;
+
+      const updated = await repos.orders.recordRating(orderId, userId, ratings, new Date());
+      if (updated === null) {
+        const order = await repos.orders.findById(orderId);
+        if (order?.userId !== userId) {
+          throw OrderError.notFound(orderId);
+        }
+        if (order.status !== 'delivered' && order.status !== 'disputed') {
+          throw OrderError.rateNotDelivered(order.status);
+        }
         throw OrderError.alreadyRated(orderId);
       }
 
-      const patch: Partial<Order> = { ratedAt: new Date() };
-      if (req.rating !== undefined) patch.customerRating = req.rating;
-      if (req.review !== undefined) patch.customerReview = req.review;
-      if (req.driverRating !== undefined) patch.driverRating = req.driverRating;
-      if (req.dispensaryRating !== undefined) patch.dispensaryRating = req.dispensaryRating;
-
-      const updated = await repos.orders.update(orderId, patch);
-      if (updated === null) {
-        // findById succeeded inside the same tx; UPDATE returning no row
-        // would be an invariant violation, not a user error.
-        throw OrderError.notFound(orderId);
-      }
-
-      if (req.driverRating !== undefined && order.driverId !== null) {
-        await repos.drivers.applyRatingByUserId(order.driverId, req.driverRating);
+      if (req.driverRating !== undefined && updated.driverId !== null) {
+        await repos.drivers.applyRatingByUserId(updated.driverId, req.driverRating);
       }
       if (req.dispensaryRating !== undefined) {
-        await repos.dispensaries.applyRating(order.dispensaryId, req.dispensaryRating);
+        await repos.dispensaries.applyRating(updated.dispensaryId, req.dispensaryRating);
       }
 
       return updated;

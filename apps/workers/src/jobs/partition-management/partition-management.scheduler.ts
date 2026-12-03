@@ -20,6 +20,7 @@
  * blocking DDL outside the chosen window.
  */
 import { type ScheduledTask, schedule } from 'node-cron';
+import { nonOverlappingTick } from '../../shared/non-overlapping-tick.js';
 import {
   type PartitionLifecycleDeps,
   PartitionLifecycleService,
@@ -32,8 +33,8 @@ export function schedulePartitionManagementJob(deps: PartitionLifecycleDeps): Sc
   const service = new PartitionLifecycleService(deps);
   return schedule(
     PARTITION_MANAGEMENT_CRON_EXPRESSION,
-    () => {
-      void service.runOnce().catch((err: unknown) => {
+    nonOverlappingTick('partition-management', deps.logger, async () => {
+      await service.runOnce().catch((err: unknown) => {
         // Same posture as the other schedulers: the runOnce method
         // already swallows per-partition errors and logs them with
         // context. Anything that escapes here is a programming bug
@@ -46,7 +47,7 @@ export function schedulePartitionManagementJob(deps: PartitionLifecycleDeps): Sc
           'partition management orchestration failed',
         );
       });
-    },
+    }).run,
     { timezone: PARTITION_MANAGEMENT_CRON_TIMEZONE },
   );
 }

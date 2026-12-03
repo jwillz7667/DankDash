@@ -40,6 +40,12 @@ export const orderCreatedPayloadSchema = z.object({
 });
 export type OrderCreatedPayload = z.infer<typeof orderCreatedPayloadSchema>;
 
+/**
+ * `order:status_changed`. Delivery is at-least-once and NOT ordered: the
+ * API's outbox drain can publish a worker-originated transition after a
+ * later inline one for the same order. Consumers order by `changedAt` (the
+ * transition time) and drop an envelope older than the status they hold.
+ */
 export const orderStatusChangedPayloadSchema = z.object({
   orderId: uuid,
   customerId: uuid,

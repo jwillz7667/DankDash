@@ -84,6 +84,7 @@ function buildOrder(overrides: Partial<Order> = {}): Order {
 
 function buildEvent(overrides: Partial<OrderTransitionedEvent> = {}): OrderTransitionedEvent {
   return new OrderTransitionedEvent({
+    eventId: ENVELOPE_ID,
     orderId: ORDER_ID,
     fromStatus: 'placed',
     toStatus: 'accepted',
@@ -118,7 +119,6 @@ function buildHarness(): Harness {
   const listener = new OrderRealtimeListener({
     redis: redis as unknown as Redis,
     orders: orders as unknown as OrdersRepository,
-    idGen: () => ENVELOPE_ID,
     now: () => PINNED_NOW,
   });
   return { listener, redis, orders };
@@ -174,6 +174,17 @@ describe('OrderRealtimeListener', () => {
         },
       },
     });
+  });
+
+  it('a redelivered transition (inline emit + outbox drain) publishes the same envelope id', async () => {
+    const eventId = '01935f3d-0000-7000-8000-00000000e0e0';
+    await h.listener.onOrderTransitioned(buildEvent({ eventId }));
+    await h.listener.onOrderTransitioned(buildEvent({ eventId }));
+
+    const ids = h.redis.xadd.mock.calls.map(
+      (call) => (JSON.parse((call as string[])[6] ?? '{}') as { id: string }).id,
+    );
+    expect(ids).toEqual([eventId, eventId]);
   });
 
   it('sources driverId from the order row when one is assigned', async () => {
@@ -234,7 +245,7 @@ describe('OrderRealtimeListener', () => {
     await expect(h.listener.onOrderTransitioned(buildEvent())).resolves.toBeUndefined();
   });
 
-  it('defaults idGen + now when callers omit them', () => {
+  it('defaults now when callers omit it', () => {
     const listener = new OrderRealtimeListener({
       redis: {} as Redis,
       orders: {} as OrdersRepository,

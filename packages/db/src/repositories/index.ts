@@ -62,10 +62,17 @@ export {
   PushTokensRepository,
 } from './notifications.repo.js';
 export {
+  type AppliedTransition,
+  type ApplyTransitionOptions,
+  INVENTORY_RESTORE_STATUSES,
   type LockedOrderSnapshot,
   OrderEventsRepository,
   OrderItemsRepository,
   OrdersRepository,
+  OUTBOX_CALLER_EMIT_GRACE_MS,
+  type OrderStatusTimestampColumn,
+  type OrderTransitionPatch,
+  type OrderUpdatePatch,
   type OrderStatusTransitionInput,
   type TransitionDecision,
   type TransitionResolver,

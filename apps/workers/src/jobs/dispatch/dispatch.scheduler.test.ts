@@ -41,4 +41,46 @@ describe('scheduleDispatchJob', () => {
     // parser disambiguates on the absence of options).
     expect(scheduleMock.mock.calls[0]?.[2]).toBeUndefined();
   });
+
+  it('skips a tick while the previous dispatch tick is still running (audit L-19)', async () => {
+    scheduleMock.mockReset();
+    scheduleMock.mockReturnValue({ stop: vi.fn(), start: vi.fn() });
+    let release: (rows: never[]) => void = () => undefined;
+    const listInStatus = vi.fn(
+      () =>
+        new Promise<never[]>((resolve) => {
+          release = resolve;
+        }),
+    );
+    const logger = {
+      error: vi.fn(),
+      info: vi.fn(),
+      warn: vi.fn(),
+      debug: vi.fn(),
+      child: () => logger,
+    };
+    const deps = {
+      orders: { listInStatus } as never,
+      drivers: {} as never,
+      dispatchOffers: {} as never,
+      logger: logger as never,
+    };
+
+    scheduleDispatchJob(deps);
+    const tick = scheduleMock.mock.calls[0]?.[1] as () => void;
+    tick();
+    tick();
+
+    expect(listInStatus).toHaveBeenCalledTimes(1);
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ job: 'dispatch', event: 'cron.tick_skipped_overlap' }),
+      expect.any(String),
+    );
+
+    release([]);
+    await vi.waitFor(() => {
+      tick();
+      expect(listInStatus).toHaveBeenCalledTimes(2);
+    });
+  });
 });

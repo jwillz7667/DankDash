@@ -9,6 +9,7 @@ import {
   smallint,
   text,
   timestamp,
+  uniqueIndex,
   uuid,
 } from 'drizzle-orm/pg-core';
 import { bytea, geographyPoint, type GeoPoint } from './custom-types.js';
@@ -138,6 +139,12 @@ export const dispatchOffers = pgTable(
     index('dispatch_offers_driver_idx').on(table.driverId, table.offeredAt),
     index('dispatch_offers_active_idx')
       .on(table.expiresAt)
+      .where(sql`${table.status} = 'offered'`),
+    // At most one live offer per order (migration 0029, audit L-19). An
+    // overlapping dispatch tick or a second worker replica that races the
+    // INSERT gets a unique violation instead of a duplicate offer.
+    uniqueIndex('dispatch_offers_one_live_per_order_uq')
+      .on(table.orderId)
       .where(sql`${table.status} = 'offered'`),
   ],
 );

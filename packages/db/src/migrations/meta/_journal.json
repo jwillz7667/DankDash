@@ -157,6 +157,13 @@
       "breakpoints": true
     },
     {
+      "idx": 29,
+      "version": "7",
+      "when": 1751500000029,
+      "tag": "0029_order_transition_outbox",
+      "breakpoints": true
+    },
+    {
       "idx": 33,
       "version": "7",
       "when": 1751472000033,

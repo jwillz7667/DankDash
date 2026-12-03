@@ -25,9 +25,13 @@
  * a template in @dankdash/notifications.
  *
  * Idempotency: each call to the dispatcher includes
- * `${orderId}:${toStatus}` as the idempotency key. A duplicate
- * `ORDER_TRANSITIONED_EVENT` for the same transition reaches the Redis
- * SETNX inside the dispatcher and bails before any provider is touched.
+ * `${orderId}:${toStatus}:${eventId}` as the idempotency key. The same
+ * transition can be delivered twice (inline post-commit emit, then the
+ * outbox drain); the redelivery carries the same `eventId`, reaches the
+ * Redis SETNX inside the dispatcher and bails before any provider is
+ * touched. A genuinely new transition into the same status (a second
+ * `driver_assigned` after the first driver canceled) has a new `eventId`
+ * and is notified.
  */
 import {
   type DriversRepository,
@@ -89,7 +93,7 @@ export class OrderNotificationsListener {
       return;
     }
     const dispensaryName = dispensary.dba ?? dispensary.legalName;
-    const idempotencyKey = `${order.id}:${event.toStatus}`;
+    const idempotencyKey = `${order.id}:${event.toStatus}:${event.eventId}`;
 
     switch (event.toStatus) {
       case 'accepted': {

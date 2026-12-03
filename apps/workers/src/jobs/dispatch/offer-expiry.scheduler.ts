@@ -20,15 +20,19 @@
  * wrong with the dispatch path.
  */
 import { type ScheduledTask, schedule } from 'node-cron';
+import { nonOverlappingTick } from '../../shared/non-overlapping-tick.js';
 import { runOfferExpiryJob, type OfferExpiryJobDeps } from './offer-expiry.job.js';
 
 export const OFFER_EXPIRY_CRON_EXPRESSION = '*/10 * * * * *';
 
 export function scheduleOfferExpiryJob(deps: OfferExpiryJobDeps): ScheduledTask {
-  return schedule(OFFER_EXPIRY_CRON_EXPRESSION, () => {
-    void runOfferExpiryJob({ now: new Date(), deps }).catch((err: unknown) => {
-      const message = err instanceof Error ? err.message : 'unknown error';
-      deps.logger.error({ err: message }, 'dispatch offer expiry orchestration failed');
-    });
-  });
+  return schedule(
+    OFFER_EXPIRY_CRON_EXPRESSION,
+    nonOverlappingTick('dispatch-offer-expiry', deps.logger, async () => {
+      await runOfferExpiryJob({ now: new Date(), deps }).catch((err: unknown) => {
+        const message = err instanceof Error ? err.message : 'unknown error';
+        deps.logger.error({ err: message }, 'dispatch offer expiry orchestration failed');
+      });
+    }).run,
+  );
 }

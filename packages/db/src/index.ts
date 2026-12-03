@@ -57,3 +57,4 @@ export {
   type DocumentHashContext,
   type DocumentHasher,
 } from './document-hash.js';
+export { isPgUniqueViolation } from './pg-errors.js';

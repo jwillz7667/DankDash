@@ -1575,6 +1575,23 @@ describe('repository coverage', () => {
         RETURNING id
       `;
       const orderId = order!.id;
+      // A second order for the stale offer: since migration 0029 an order
+      // carries at most one live (`offered`) offer.
+      const [staleOrder] = await pool.sql<{ id: string }[]>`
+        INSERT INTO orders (
+          short_code, user_id, dispensary_id, delivery_address_id,
+          subtotal_cents, cannabis_tax_cents, sales_tax_cents,
+          delivery_fee_cents, total_cents,
+          compliance_check_payload, delivery_address_snapshot
+        )
+        VALUES (
+          ${`${shortCode}S`}, ${ALICE}, ${MPLS}, ${ADDR_ALICE},
+          1_000, 0, 0, 0, 1_000,
+          '{}'::jsonb, '{}'::jsonb
+        )
+        RETURNING id
+      `;
+      const staleOrderId = staleOrder!.id;
 
       const future = new Date(Date.now() + 60_000);
       const past = new Date(Date.now() - 60_000);
@@ -1587,7 +1604,7 @@ describe('repository coverage', () => {
         distanceMiles: '2.50',
       });
       const stale = await offers.create({
-        orderId,
+        orderId: staleOrderId,
         driverId,
         expiresAt: past,
         payoutEstimateCents: 1_000,
@@ -1612,12 +1629,14 @@ describe('repository coverage', () => {
       const expired = await offers.expireStale(new Date());
       expect(expired.length).toBeGreaterThanOrEqual(1);
       // The returned rows carry who to notify for the `offer:expired` fan-out.
-      expect(expired.every((row) => row.orderId === orderId && row.driverId === driverId)).toBe(
-        true,
-      );
+      expect(
+        expired.every((row) => row.orderId === staleOrderId && row.driverId === driverId),
+      ).toBe(true);
 
       const forOrder = await offers.listForOrder(orderId);
-      expect(forOrder.length).toBeGreaterThanOrEqual(2);
+      expect(forOrder.map((o) => o.id)).toEqual([live.id]);
+      const forStaleOrder = await offers.listForOrder(staleOrderId);
+      expect(forStaleOrder.map((o) => o.id)).toEqual([stale.id]);
     });
 
     it('listAvailableDeliveries: returns awaiting_driver orders within radius with pickup/dropoff coords + tip', async () => {
