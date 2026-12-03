@@ -4,7 +4,10 @@ import {
   ComplianceError,
   ConfigError,
   ConflictError,
+  DisputeError,
   DomainError,
+  DriverError,
+  EncryptionError,
   ExternalServiceError,
   FeatureDisabledError,
   ForbiddenError,
@@ -12,7 +15,9 @@ import {
   KycError,
   type KycErrorCode,
   NotFoundError,
+  PasswordError,
   PaymentError,
+  PromoError,
   RateLimitError,
   RepositoryError,
   ValidationError,
@@ -179,5 +184,32 @@ describe('toErrorEnvelope', () => {
     const envelope = toErrorEnvelope(new NotFoundError('Order', 'ord_404'));
     expect(envelope.error).not.toHaveProperty('request_id');
     expect(envelope.error.code).toBe('NOT_FOUND');
+  });
+});
+
+describe('coded DomainError subclasses', () => {
+  it.each([
+    [new PromoError('PROMO_EXPIRED', 'expired', { code: 'SAVE10' }), 'PROMO_EXPIRED', 422],
+    [new EncryptionError('DECRYPTION_FAILED', 'bad tag'), 'DECRYPTION_FAILED', 500],
+    [new DriverError('DRIVER_NOT_FOUND', 'no driver'), 'DRIVER_NOT_FOUND', 404],
+    [
+      new DriverError('DRIVER_SHIFT_ALREADY_ACTIVE', 'on shift'),
+      'DRIVER_SHIFT_ALREADY_ACTIVE',
+      409,
+    ],
+    [new DisputeError('DISPUTE_NOT_FOUND', 'no dispute'), 'DISPUTE_NOT_FOUND', 404],
+    [new PasswordError('PASSWORD_HASH_MALFORMED', 'corrupt'), 'PASSWORD_HASH_MALFORMED', 500],
+  ] as const)('%s carries its code and status', (err, code, status) => {
+    expect(err).toBeInstanceOf(DomainError);
+    expect(err.code).toBe(code);
+    expect(err.statusCode).toBe(status);
+    expect(toErrorEnvelope(err).error.code).toBe(code);
+  });
+
+  it('keeps the cause and details it was built with', () => {
+    const cause = new SyntaxError('bad');
+    const err = new PromoError('PROMO_NOT_FOUND', 'unknown', { code: 'X' }, cause);
+    expect(err.details).toEqual({ code: 'X' });
+    expect(err.cause).toBe(cause);
   });
 });
