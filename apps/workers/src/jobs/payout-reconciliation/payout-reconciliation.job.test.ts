@@ -16,7 +16,7 @@
  */
 import { type AeropayPayout } from '@dankdash/aeropay';
 import { type Payout, type PayoutStatus } from '@dankdash/db';
-import { PaymentError } from '@dankdash/types';
+import { ConfigError, PaymentError } from '@dankdash/types';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_ORPHAN_AFTER_HOURS,
@@ -375,20 +375,20 @@ describe('runPayoutReconciliationJob', () => {
     const { deps } = build();
     await expect(
       runPayoutReconciliationJob({ now: NOW, deps: { ...deps, stuckAfterMinutes: -1 } }),
-    ).rejects.toBeInstanceOf(RangeError);
+    ).rejects.toBeInstanceOf(ConfigError);
   });
 
   it('rejects a negative orphan threshold', async () => {
     const { deps } = build();
     await expect(
       runPayoutReconciliationJob({ now: NOW, deps: { ...deps, orphanAfterHours: -1 } }),
-    ).rejects.toBeInstanceOf(RangeError);
+    ).rejects.toBeInstanceOf(ConfigError);
   });
 
   it('rejects a non-positive batch limit', async () => {
     const { deps } = build();
     await expect(
       runPayoutReconciliationJob({ now: NOW, deps: { ...deps, batchLimit: 0 } }),
-    ).rejects.toBeInstanceOf(RangeError);
+    ).rejects.toBeInstanceOf(ConfigError);
   });
 });

@@ -57,7 +57,7 @@
 import { type AeropayClient } from '@dankdash/aeropay';
 import { type Logger } from '@dankdash/config';
 import { type Payout, type PayoutsRepository } from '@dankdash/db';
-import { PaymentError } from '@dankdash/types';
+import { ConfigError, PaymentError } from '@dankdash/types';
 
 /**
  * Grace period before a `processing` payout is eligible for
@@ -139,17 +139,22 @@ export async function runPayoutReconciliationJob(
   const log = deps.logger.child({ job: 'payout-reconciliation' });
 
   if (!Number.isFinite(stuckAfterMinutes) || stuckAfterMinutes < 0) {
-    throw new RangeError(
+    throw new ConfigError(
+      'CONFIG_INVALID',
       `stuckAfterMinutes must be a non-negative number, got ${String(stuckAfterMinutes)}`,
     );
   }
   if (!Number.isFinite(orphanAfterHours) || orphanAfterHours < 0) {
-    throw new RangeError(
+    throw new ConfigError(
+      'CONFIG_INVALID',
       `orphanAfterHours must be a non-negative number, got ${String(orphanAfterHours)}`,
     );
   }
   if (!Number.isInteger(batchLimit) || batchLimit < 1) {
-    throw new RangeError(`batchLimit must be a positive integer, got ${String(batchLimit)}`);
+    throw new ConfigError(
+      'CONFIG_INVALID',
+      `batchLimit must be a positive integer, got ${String(batchLimit)}`,
+    );
   }
 
   const stuckBefore = new Date(now.getTime() - stuckAfterMinutes * 60_000);

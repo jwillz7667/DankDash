@@ -1,3 +1,4 @@
+import { ConfigError } from '@dankdash/types';
 import { describe, expect, it, vi } from 'vitest';
 import { LocationBatcher } from './location-ingest.batcher.js';
 
@@ -113,7 +114,11 @@ describe('LocationBatcher', () => {
 
   it('rejects non-positive limits at construction', () => {
     const onFlush = (): Promise<void> => Promise.resolve();
-    expect(() => new LocationBatcher({ maxSize: 0, maxLatencyMs: 100, onFlush })).toThrow();
-    expect(() => new LocationBatcher({ maxSize: 10, maxLatencyMs: 0, onFlush })).toThrow();
+    expect(() => new LocationBatcher({ maxSize: 0, maxLatencyMs: 100, onFlush })).toThrow(
+      ConfigError,
+    );
+    expect(() => new LocationBatcher({ maxSize: 10, maxLatencyMs: 0, onFlush })).toThrow(
+      ConfigError,
+    );
   });
 });

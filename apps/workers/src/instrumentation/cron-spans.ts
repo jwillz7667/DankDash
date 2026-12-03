@@ -101,7 +101,7 @@ export async function runWithCronSpan<T>(
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       span.setStatus({ code: SpanStatusCode.ERROR, message });
-      span.recordException(err instanceof Error ? err : new Error(message));
+      span.recordException(err instanceof Error ? err : message);
       options.metrics.runsTotal.inc({ job: options.name, outcome: 'failure' });
       throw err;
     } finally {

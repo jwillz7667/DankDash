@@ -604,7 +604,8 @@ async function main(): Promise<void> {
     logger.fatal(
       {
         event: 'workers.unhandled_rejection',
-        err: reason instanceof Error ? reason : new Error(String(reason)),
+        // A non-Error rejection has no stack; log its string form instead.
+        ...(reason instanceof Error ? { err: reason } : { reason: String(reason) }),
       },
       'workers: unhandled promise rejection — exiting for restart',
     );

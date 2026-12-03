@@ -25,6 +25,7 @@
  * free to test its XREADGROUP loop against a real Redis without dragging
  * the batching cadence into that test surface.
  */
+import { ConfigError } from '@dankdash/types';
 
 export interface BatcherOptions<T> {
   /** Maximum number of items before a size-triggered flush. */
@@ -46,10 +47,13 @@ export class LocationBatcher<T> {
 
   constructor(options: BatcherOptions<T>) {
     if (options.maxSize <= 0) {
-      throw new RangeError(`maxSize must be > 0; got ${options.maxSize}`);
+      throw new ConfigError('CONFIG_INVALID', `maxSize must be > 0; got ${options.maxSize}`);
     }
     if (options.maxLatencyMs <= 0) {
-      throw new RangeError(`maxLatencyMs must be > 0; got ${options.maxLatencyMs}`);
+      throw new ConfigError(
+        'CONFIG_INVALID',
+        `maxLatencyMs must be > 0; got ${options.maxLatencyMs}`,
+      );
     }
     this.options = options;
   }
