@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   confirmationMaxAgeSeconds,
   decideHandoff,
+  decideSessionReplacement,
   digestHandoff,
   parseConfirmation,
   parseSession,
@@ -16,6 +17,7 @@ const SESSION: CheckoutSession = {
   handoffDigest: 'a'.repeat(64),
   driverTipCents: 700,
   expiresAt: 1_900_000_000_000,
+  userId: '00000000-0000-4000-8000-0000000000e1',
 };
 
 describe('session (de)serialization', () => {
@@ -66,7 +68,36 @@ describe('session (de)serialization', () => {
   });
 });
 
+describe('session userId', () => {
+  it('treats a cookie without a user id as no session', () => {
+    const { userId: _dropped, ...legacy } = SESSION;
+    expect(parseSession(JSON.stringify(legacy))).toBeNull();
+  });
+});
+
+describe('decideSessionReplacement (L-9 login CSRF)', () => {
+  it('replaces directly when there is no session', () => {
+    expect(decideSessionReplacement(null, SESSION.userId)).toBe('replace');
+  });
+
+  it('replaces directly for the same user', () => {
+    expect(decideSessionReplacement(SESSION, SESSION.userId)).toBe('replace');
+  });
+
+  it('asks for confirmation when the hand-off is for a different user', () => {
+    expect(decideSessionReplacement(SESSION, '00000000-0000-4000-8000-0000000000e2')).toBe(
+      'confirm',
+    );
+  });
+});
+
 describe('decideHandoff (L-9)', () => {
+  it('goes to the account-switch step for the hand-off already pending confirmation', () => {
+    const pending = { ...SESSION, handoffDigest: 'c'.repeat(64) };
+    expect(decideHandoff(SESSION, 'c'.repeat(64), pending)).toBe('confirm');
+    expect(decideHandoff(SESSION, 'd'.repeat(64), pending)).toBe('exchange');
+  });
+
   it('exchanges a new hand-off even when a session cookie exists', () => {
     expect(decideHandoff(SESSION, 'b'.repeat(64))).toBe('exchange');
   });

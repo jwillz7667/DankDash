@@ -26,12 +26,17 @@ vi.mock('next/headers', () => ({
 const {
   CONFIRMATION_COOKIE,
   CONFIRMATION_PATH,
+  PENDING_COOKIE,
+  PENDING_MAX_AGE_SECONDS,
   SESSION_COOKIE,
   clearCheckoutSession,
+  clearPendingSession,
   getCheckoutSession,
   getConfirmationSession,
+  getPendingSession,
   setCheckoutSession,
   setConfirmationSession,
+  setPendingSession,
 } = await import('./session.js');
 
 const SESSION = {
@@ -41,6 +46,7 @@ const SESSION = {
   handoffDigest: 'a'.repeat(64),
   driverTipCents: 700,
   expiresAt: 1_900_000_000_000,
+  userId: '00000000-0000-4000-8000-0000000000e1',
 };
 
 beforeEach(() => {
@@ -73,6 +79,34 @@ describe('checkout session cookie', () => {
     await clearCheckoutSession();
     expect(writes[1]).toMatchObject({ name: SESSION_COOKIE, value: '', options: { maxAge: 0 } });
     await expect(getCheckoutSession()).resolves.toBeNull();
+  });
+});
+
+describe('pending account-switch cookie', () => {
+  it('is httpOnly, scoped to /checkout, capped in lifetime, and readable back', async () => {
+    await setPendingSession(SESSION, 900);
+    expect(writes[0]).toMatchObject({
+      name: PENDING_COOKIE,
+      options: {
+        httpOnly: true,
+        sameSite: 'lax',
+        path: '/checkout',
+        maxAge: PENDING_MAX_AGE_SECONDS,
+      },
+    });
+    await expect(getPendingSession()).resolves.toEqual(SESSION);
+  });
+
+  it('does not touch the checkout session cookie', async () => {
+    await setPendingSession(SESSION, 900);
+    await expect(getCheckoutSession()).resolves.toBeNull();
+  });
+
+  it('clears with an immediately expiring empty cookie', async () => {
+    await setPendingSession(SESSION, 900);
+    await clearPendingSession();
+    expect(writes[1]).toMatchObject({ name: PENDING_COOKIE, value: '', options: { maxAge: 0 } });
+    await expect(getPendingSession()).resolves.toBeNull();
   });
 });
 

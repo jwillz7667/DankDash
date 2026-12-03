@@ -6,13 +6,19 @@ import { CheckoutError } from '@/lib/errors';
 import { isValidTipCents, MIN_DRIVER_TIP_CENTS, MAX_DELIVERY_INSTRUCTIONS } from '@/lib/format';
 import { createLogger } from '@/lib/log';
 import {
+  type CheckoutSession,
   clearCheckoutSession,
+  clearPendingSession,
   confirmationMaxAgeSeconds,
   decideHandoff,
+  decideSessionReplacement,
   digestHandoff,
   getCheckoutSession,
+  getPendingSession,
   setCheckoutSession,
   setConfirmationSession,
+  setPendingSession,
+  SWITCH_ACCOUNT_PATH,
 } from '@/lib/session';
 
 const log = createLogger('checkout-actions');
@@ -20,13 +26,18 @@ const log = createLogger('checkout-actions');
 /**
  * Exchange the one-shot hand-off token for a session and move to review.
  *
- * L-9: a hand-off always wins over an existing `dd_checkout` cookie unless it
- * is the *same* hand-off that cookie came from (a reload or React strict-mode
- * double submit), which is recognised by its SHA-256 digest and sent straight
- * to review without a second exchange (the API's `jti` is single-use). A new
- * hand-off is exchanged and replaces the cookie, so an old cart or address
- * can never ride along into a new checkout, and a crafted page cannot pin
- * the victim to an attacker's session. A failed exchange clears the cookie.
+ * L-9: the *same* hand-off an existing `dd_checkout` cookie came from (a
+ * reload or React strict-mode double submit) is recognised by its SHA-256
+ * digest and sent straight to review without a second exchange (the API's
+ * `jti` is single-use). A new hand-off is exchanged, so an old cart or
+ * address can never ride along into a new checkout. The exchanged session
+ * replaces the cookie directly only when there is no session or the
+ * hand-off is for the same user. A hand-off for a *different* user could
+ * come from a crafted page (`?handoff=` is a login CSRF vector: anyone can
+ * mint a hand-off for their own account and send the link to a victim), so
+ * it is parked in the pending cookie and the customer must confirm the
+ * account switch on `/checkout/switch-account` first. A failed exchange
+ * clears the cookie.
  *
  * The hand-off token itself is never logged. All `redirect()` calls sit
  * outside try/catch so the framework's redirect signal is never swallowed.
@@ -39,24 +50,35 @@ export async function startCheckout(formData: FormData): Promise<void> {
   }
 
   const digest = await digestHandoff(handoff);
-  if (decideHandoff(await getCheckoutSession(), digest) === 'review') {
+  const existing = await getCheckoutSession();
+  const decision = decideHandoff(existing, digest, await getPendingSession());
+  if (decision === 'review') {
     redirect('/checkout/review');
+  }
+  if (decision === 'confirm') {
+    redirect(SWITCH_ACCOUNT_PATH);
   }
 
   let target = '/checkout/review';
   try {
-    const session = await exchangeHandoff(handoff);
-    await setCheckoutSession(
-      {
-        accessToken: session.accessToken,
-        cartId: session.cartId,
-        deliveryAddressId: session.deliveryAddressId,
-        handoffDigest: digest,
-        driverTipCents: session.driverTipCents,
-        expiresAt: Date.now() + session.expiresInSeconds * 1000,
-      },
-      session.expiresInSeconds,
-    );
+    const exchanged = await exchangeHandoff(handoff);
+    const session: CheckoutSession = {
+      accessToken: exchanged.accessToken,
+      cartId: exchanged.cartId,
+      deliveryAddressId: exchanged.deliveryAddressId,
+      handoffDigest: digest,
+      driverTipCents: exchanged.driverTipCents,
+      expiresAt: Date.now() + exchanged.expiresInSeconds * 1000,
+      userId: exchanged.userId,
+    };
+    if (decideSessionReplacement(existing, exchanged.userId) === 'confirm') {
+      log.warn('checkout hand-off is for a different account; asking for confirmation');
+      await setPendingSession(session, exchanged.expiresInSeconds);
+      target = SWITCH_ACCOUNT_PATH;
+    } else {
+      await setCheckoutSession(session, exchanged.expiresInSeconds);
+      await clearPendingSession();
+    }
   } catch (err) {
     log.warn('checkout hand-off exchange failed', {
       code: err instanceof CheckoutError ? err.code : 'unknown',
@@ -66,6 +88,31 @@ export async function startCheckout(formData: FormData): Promise<void> {
     target = `/checkout/error?reason=${err instanceof CheckoutError ? err.code : 'unknown'}`;
   }
   redirect(target);
+}
+
+/**
+ * The customer confirmed the account switch (L-9): the pending session
+ * replaces the current one. Server Actions only accept same-origin posts,
+ * so a cross-site page cannot submit this for the victim.
+ */
+export async function confirmAccountSwitch(): Promise<void> {
+  const pending = await getPendingSession();
+  if (pending === null) {
+    redirect('/checkout');
+  }
+  const remainingSeconds = Math.floor((pending.expiresAt - Date.now()) / 1000);
+  await clearPendingSession();
+  if (remainingSeconds <= 0) {
+    redirect('/checkout/error?reason=session');
+  }
+  await setCheckoutSession(pending, remainingSeconds);
+  redirect('/checkout/review');
+}
+
+/** The customer declined the account switch: drop the pending session. */
+export async function keepCurrentAccount(): Promise<void> {
+  await clearPendingSession();
+  redirect('/checkout');
 }
 
 /** Statuses after which the checkout session cannot be reused. */

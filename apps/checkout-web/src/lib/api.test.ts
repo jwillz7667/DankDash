@@ -38,6 +38,7 @@ const EXCHANGE_OK = {
   expiresInSeconds: 900,
   cartId: '00000000-0000-0000-0000-0000000000c1',
   deliveryAddressId: '00000000-0000-0000-0000-0000000000a1',
+  userId: '00000000-0000-4000-8000-0000000000e1',
 };
 
 describe('exchangeHandoff', () => {
@@ -46,6 +47,7 @@ describe('exchangeHandoff', () => {
     const result = await exchangeHandoff('handoff-jwt', { fetchImpl, baseUrl: BASE });
 
     expect(result.cartId).toBe(EXCHANGE_OK.cartId);
+    expect(result.userId).toBe(EXCHANGE_OK.userId);
     expect(calls[0]?.url).toBe(`${BASE}/v1/auth/checkout-handoff/exchange`);
     expect(calls[0]?.init.method).toBe('POST');
     expect(JSON.parse(String(calls[0]?.init.body))).toEqual({ handoff: 'handoff-jwt' });

@@ -8,12 +8,21 @@ class RedirectSignal extends Error {
   }
 }
 
-const cookieState: { session: CheckoutSession | null } = { session: null };
+const cookieState: { session: CheckoutSession | null; pending: CheckoutSession | null } = {
+  session: null,
+  pending: null,
+};
 const setCheckoutSession = vi.fn(async (s: CheckoutSession) => {
   cookieState.session = s;
 });
 const clearCheckoutSession = vi.fn(async () => {
   cookieState.session = null;
+});
+const setPendingSession = vi.fn(async (s: CheckoutSession) => {
+  cookieState.pending = s;
+});
+const clearPendingSession = vi.fn(async () => {
+  cookieState.pending = null;
 });
 const setConfirmationSession = vi.fn(async () => undefined);
 const exchangeHandoff = vi.fn();
@@ -31,6 +40,9 @@ vi.mock('@/lib/session', async (importOriginal) => {
     getCheckoutSession: async () => cookieState.session,
     setCheckoutSession: (s: CheckoutSession) => setCheckoutSession(s),
     clearCheckoutSession: () => clearCheckoutSession(),
+    getPendingSession: async () => cookieState.pending,
+    setPendingSession: (s: CheckoutSession) => setPendingSession(s),
+    clearPendingSession: () => clearPendingSession(),
     setConfirmationSession: (...args: unknown[]) => setConfirmationSession(...(args as [])),
   };
 });
@@ -39,10 +51,13 @@ vi.mock('@/lib/api', () => ({
   placeCheckout: (...args: unknown[]) => placeCheckout(...args),
 }));
 
-const { startCheckout, placeOrder, cancelCheckout } = await import('./actions.js');
+const { startCheckout, placeOrder, cancelCheckout, confirmAccountSwitch, keepCurrentAccount } =
+  await import('./actions.js');
 
 const CART = '00000000-0000-0000-0000-0000000000c1';
 const ADDRESS = '00000000-0000-0000-0000-0000000000a1';
+const USER_A = '00000000-0000-4000-8000-0000000000e1';
+const USER_B = '00000000-0000-4000-8000-0000000000e2';
 
 async function run(fn: () => Promise<void>): Promise<string> {
   try {
@@ -60,7 +75,11 @@ function form(entries: Record<string, string>): FormData {
   return fd;
 }
 
-async function sessionFor(handoff: string, cartId = CART): Promise<CheckoutSession> {
+async function sessionFor(
+  handoff: string,
+  cartId = CART,
+  userId = USER_A,
+): Promise<CheckoutSession> {
   return {
     accessToken: 'old-token',
     cartId,
@@ -68,26 +87,33 @@ async function sessionFor(handoff: string, cartId = CART): Promise<CheckoutSessi
     handoffDigest: await digestHandoff(handoff),
     driverTipCents: null,
     expiresAt: Date.now() + 600_000,
+    userId,
+  };
+}
+
+function exchanged(userId: string): Record<string, unknown> {
+  return {
+    accessToken: 'new-token',
+    tokenType: 'Bearer',
+    expiresInSeconds: 900,
+    cartId: CART,
+    deliveryAddressId: ADDRESS,
+    driverTipCents: 700,
+    userId,
   };
 }
 
 describe('startCheckout (L-9)', () => {
   beforeEach(() => {
     cookieState.session = null;
+    cookieState.pending = null;
     vi.clearAllMocks();
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
   });
 
-  it('exchanges a new hand-off and REPLACES an existing session cookie', async () => {
+  it('exchanges a new hand-off for the SAME user and replaces the session cookie', async () => {
     cookieState.session = await sessionFor('old-handoff', '00000000-0000-0000-0000-0000000000c9');
-    exchangeHandoff.mockResolvedValue({
-      accessToken: 'new-token',
-      tokenType: 'Bearer',
-      expiresInSeconds: 900,
-      cartId: CART,
-      deliveryAddressId: ADDRESS,
-      driverTipCents: 700,
-    });
+    exchangeHandoff.mockResolvedValue(exchanged(USER_A));
     const to = await run(() => startCheckout(form({ handoff: 'new-handoff' })));
     expect(to).toBe('/checkout/review');
     expect(exchangeHandoff).toHaveBeenCalledWith('new-handoff');
@@ -95,8 +121,42 @@ describe('startCheckout (L-9)', () => {
       accessToken: 'new-token',
       cartId: CART,
       driverTipCents: 700,
+      userId: USER_A,
       handoffDigest: await digestHandoff('new-handoff'),
     });
+    expect(setPendingSession).not.toHaveBeenCalled();
+  });
+
+  it('sets the session directly when there is no existing session', async () => {
+    exchangeHandoff.mockResolvedValue(exchanged(USER_B));
+    const to = await run(() => startCheckout(form({ handoff: 'first-handoff' })));
+    expect(to).toBe('/checkout/review');
+    expect(cookieState.session).toMatchObject({ accessToken: 'new-token', userId: USER_B });
+    expect(setPendingSession).not.toHaveBeenCalled();
+  });
+
+  it('does NOT replace the session for a DIFFERENT user: it asks for confirmation', async () => {
+    const existing = await sessionFor('victim-handoff');
+    cookieState.session = existing;
+    exchangeHandoff.mockResolvedValue(exchanged(USER_B));
+    const to = await run(() => startCheckout(form({ handoff: 'attacker-handoff' })));
+    expect(to).toBe('/checkout/switch-account');
+    // The victim's session is untouched until they confirm.
+    expect(cookieState.session).toBe(existing);
+    expect(setCheckoutSession).not.toHaveBeenCalled();
+    expect(cookieState.pending).toMatchObject({
+      accessToken: 'new-token',
+      userId: USER_B,
+      handoffDigest: await digestHandoff('attacker-handoff'),
+    });
+  });
+
+  it('returns to the confirmation step on a reload of the pending hand-off', async () => {
+    cookieState.session = await sessionFor('victim-handoff');
+    cookieState.pending = await sessionFor('pending-handoff', CART, USER_B);
+    const to = await run(() => startCheckout(form({ handoff: 'pending-handoff' })));
+    expect(to).toBe('/checkout/switch-account');
+    expect(exchangeHandoff).not.toHaveBeenCalled();
   });
 
   it('does not re-exchange the same hand-off (reload / double submit)', async () => {
@@ -118,6 +178,51 @@ describe('startCheckout (L-9)', () => {
       .mock.calls.map((c) => String(c[0]))
       .join('\n');
     expect(logged).not.toContain('bad-handoff');
+  });
+});
+
+describe('account switch confirmation (L-9)', () => {
+  beforeEach(() => {
+    cookieState.session = null;
+    cookieState.pending = null;
+    vi.clearAllMocks();
+  });
+
+  it('confirming moves the pending session into place', async () => {
+    cookieState.session = await sessionFor('victim-handoff');
+    const pending = await sessionFor('new-handoff', CART, USER_B);
+    cookieState.pending = pending;
+    const to = await run(() => confirmAccountSwitch());
+    expect(to).toBe('/checkout/review');
+    expect(cookieState.session).toEqual(pending);
+    expect(cookieState.pending).toBeNull();
+  });
+
+  it('confirming without a pending session changes nothing', async () => {
+    const existing = await sessionFor('victim-handoff');
+    cookieState.session = existing;
+    const to = await run(() => confirmAccountSwitch());
+    expect(to).toBe('/checkout');
+    expect(cookieState.session).toBe(existing);
+    expect(setCheckoutSession).not.toHaveBeenCalled();
+  });
+
+  it('confirming an expired pending session discards it', async () => {
+    cookieState.pending = { ...(await sessionFor('new-handoff', CART, USER_B)), expiresAt: 1 };
+    const to = await run(() => confirmAccountSwitch());
+    expect(to).toBe('/checkout/error?reason=session');
+    expect(cookieState.pending).toBeNull();
+    expect(setCheckoutSession).not.toHaveBeenCalled();
+  });
+
+  it('keeping the current account discards the pending session', async () => {
+    const existing = await sessionFor('victim-handoff');
+    cookieState.session = existing;
+    cookieState.pending = await sessionFor('new-handoff', CART, USER_B);
+    const to = await run(() => keepCurrentAccount());
+    expect(to).toBe('/checkout');
+    expect(cookieState.session).toBe(existing);
+    expect(cookieState.pending).toBeNull();
   });
 });
 

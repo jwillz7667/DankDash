@@ -3,13 +3,19 @@
  * browser as JS-readable state — it lives in httpOnly cookies set by Server
  * Actions and read back only on the server.
  *
- * Two cookies (L-9):
+ * Three cookies (L-9):
  *
- *   - `dd_checkout` — the in-progress checkout: token, cart, address, the
- *     tip handed off from the app, and a SHA-256 digest of the hand-off token
- *     it came from. A *different* hand-off always replaces it (the digest is
+ *   - `dd_checkout`: the in-progress checkout: token, cart, address, the
+ *     tip handed off from the app, the user it belongs to, and a SHA-256
+ *     digest of the hand-off token it came from. A *different* hand-off for
+ *     the same user (or with no session) replaces it directly; the digest is
  *     how a reload or strict-mode double submit of the *same* link is told
- *     apart from a new link). Cleared on success, cancel and fatal errors.
+ *     apart from a new link. Cleared on success, cancel and fatal errors.
+ *   - `dd_checkout_pending`: a hand-off for a *different* user than the
+ *     current session, already exchanged but held back until the customer
+ *     confirms the account switch. Without this step a crafted
+ *     `?handoff=` link could silently swap the victim's checkout for the
+ *     attacker's session (login CSRF). Short-lived and scoped to /checkout.
  *   - `dd_checkout_done` — a read-only, short-lived (≤ 10 min) confirmation
  *     session set after an order is placed, scoped to the confirmation path.
  *     The confirmation page loads the order's code and total from the API
@@ -25,6 +31,12 @@ import { createLogger } from './log.js';
 
 export const SESSION_COOKIE = 'dd_checkout';
 export const CONFIRMATION_COOKIE = 'dd_checkout_done';
+export const PENDING_COOKIE = 'dd_checkout_pending';
+export const PENDING_PATH = '/checkout';
+/** Where the customer confirms or declines an account switch (L-9). */
+export const SWITCH_ACCOUNT_PATH = '/checkout/switch-account';
+/** Upper bound on how long an account switch may wait for confirmation. */
+export const PENDING_MAX_AGE_SECONDS = 300;
 
 const log = createLogger('session');
 export const CONFIRMATION_PATH = '/checkout/confirmation';
@@ -41,6 +53,8 @@ const sessionSchema = z.object({
   driverTipCents: z.number().int().nullable(),
   /** Epoch ms when the access token expires. */
   expiresAt: z.number().int().positive(),
+  /** The user the access token belongs to (from the verified exchange). */
+  userId: z.string().uuid(),
 });
 
 export type CheckoutSession = z.infer<typeof sessionSchema>;
@@ -93,23 +107,44 @@ export async function digestHandoff(handoff: string): Promise<string> {
   return Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-export type HandoffDecision = 'exchange' | 'review' | 'expired';
+export type HandoffDecision = 'exchange' | 'review' | 'confirm' | 'expired';
 
 /**
  * What to do with an incoming request (L-9):
- *   - a hand-off token that differs from the one behind the current session
- *     (or no session) → exchange it and replace the cookie;
- *   - the same hand-off again (reload, double submit) → go to review;
+ *   - the same hand-off as the current session (reload, double submit) →
+ *     go to review;
+ *   - the same hand-off as the one pending an account-switch confirmation →
+ *     back to the confirmation step (the token is single-use, so it cannot
+ *     be exchanged again);
+ *   - any other hand-off → exchange it (`decideSessionReplacement` then
+ *     says whether the result replaces the cookie or waits for consent);
  *   - no hand-off → review if a session exists, otherwise the link expired.
  */
 export function decideHandoff(
   existing: CheckoutSession | null,
   handoffDigest: string | null,
+  pending: CheckoutSession | null = null,
 ): HandoffDecision {
   if (handoffDigest !== null) {
-    return existing !== null && existing.handoffDigest === handoffDigest ? 'review' : 'exchange';
+    if (existing !== null && existing.handoffDigest === handoffDigest) return 'review';
+    if (pending !== null && pending.handoffDigest === handoffDigest) return 'confirm';
+    return 'exchange';
   }
   return existing !== null ? 'review' : 'expired';
+}
+
+export type ReplacementDecision = 'replace' | 'confirm';
+
+/**
+ * Whether a freshly exchanged session may replace the current one without
+ * asking (L-9): yes when there is no session or it belongs to the same
+ * user; otherwise the customer confirms the account switch first.
+ */
+export function decideSessionReplacement(
+  existing: CheckoutSession | null,
+  exchangedUserId: string,
+): ReplacementDecision {
+  return existing === null || existing.userId === exchangedUserId ? 'replace' : 'confirm';
 }
 
 export function confirmationMaxAgeSeconds(
@@ -146,6 +181,36 @@ export async function clearCheckoutSession(): Promise<void> {
     secure: cookieSecure(),
     sameSite: 'lax',
     path: '/',
+    maxAge: 0,
+  });
+}
+
+export async function setPendingSession(
+  session: CheckoutSession,
+  maxAgeSeconds: number,
+): Promise<void> {
+  const store = await cookies();
+  store.set(PENDING_COOKIE, serializeSession(session), {
+    httpOnly: true,
+    secure: cookieSecure(),
+    sameSite: 'lax',
+    path: PENDING_PATH,
+    maxAge: Math.max(0, Math.min(PENDING_MAX_AGE_SECONDS, maxAgeSeconds)),
+  });
+}
+
+export async function getPendingSession(): Promise<CheckoutSession | null> {
+  const store = await cookies();
+  return parseSession(store.get(PENDING_COOKIE)?.value);
+}
+
+export async function clearPendingSession(): Promise<void> {
+  const store = await cookies();
+  store.set(PENDING_COOKIE, '', {
+    httpOnly: true,
+    secure: cookieSecure(),
+    sameSite: 'lax',
+    path: PENDING_PATH,
     maxAge: 0,
   });
 }

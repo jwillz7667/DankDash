@@ -25,6 +25,11 @@ export const exchangeResponseSchema = z.object({
    * predates the field still parses.
    */
   driverTipCents: z.number().int().nullable().default(null),
+  /**
+   * Verified subject of the hand-off (L-9). Compared with the user behind an
+   * existing session before that session is replaced.
+   */
+  userId: z.string().uuid(),
 });
 export type ExchangeResponse = z.infer<typeof exchangeResponseSchema>;
 

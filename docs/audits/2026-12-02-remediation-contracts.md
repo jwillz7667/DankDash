@@ -112,7 +112,12 @@ Privileged roles = `manager`, `owner`, `admin`, `superadmin` (budtender, custome
   checkout-web. A token without the claim is treated as `['pwd']`.
 - `POST /v1/auth/checkout-handoff/exchange` response adds `driverTipCents: number | null`.
   checkout-web pre-selects it.
-- A handoff `?handoff=` parameter always replaces any existing `dd_checkout` session cookie.
+- `POST /v1/auth/checkout-handoff/exchange` response adds `userId` (uuid, the verified hand-off
+  subject).
+- A handoff `?handoff=` parameter replaces an existing `dd_checkout` session cookie directly only
+  when there is no session or the exchanged `userId` matches the session's user. A hand-off for a
+  different user is held in `dd_checkout_pending` until the customer confirms the account switch
+  on `/checkout/switch-account` (L-9, login CSRF).
 
 ## Checkout, cart and addresses (owner: checkout; consumers: checkout-web, ios)
 
