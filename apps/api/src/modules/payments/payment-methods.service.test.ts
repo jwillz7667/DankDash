@@ -481,6 +481,24 @@ class FakePaymentTransactionsRepo {
     row.updatedAt = new Date('2026-05-02T13:00:00.000Z');
     return Promise.resolve(row);
   };
+
+  closeOutcomeUnknownCheckoutCharge = (
+    id: string,
+    status: 'canceled' | 'refunded',
+    patch: Pick<TxStatusPatch, 'canceledAt' | 'rawResponse'> = {},
+  ): Promise<PaymentTransaction | null> => {
+    this.updateStatusCalls.push({ id, status, patch });
+    const row = this.rows.find((r) => r.id === id);
+    // Mirrors the repo's compare-and-set on an outcome-unknown failed row.
+    if (row?.status !== 'failed' || row.failureCode !== 'CHARGE_OUTCOME_UNKNOWN') {
+      return Promise.resolve(null);
+    }
+    row.status = status;
+    if (patch.canceledAt !== undefined) row.canceledAt = patch.canceledAt;
+    if (patch.rawResponse !== undefined) row.rawResponse = patch.rawResponse;
+    row.updatedAt = new Date('2026-05-02T13:00:00.000Z');
+    return Promise.resolve(row);
+  };
 }
 
 class FakeOrdersRepo {

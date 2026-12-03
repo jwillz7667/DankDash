@@ -519,7 +519,7 @@ export class PaymentMethodsService {
     };
     if (live.status === 'initiated' || live.status === 'authorized') {
       await this.aeropay.cancelPayment(live.id);
-      await this.paymentTransactions.updateStatus(tx.id, 'canceled', {
+      await this.paymentTransactions.closeOutcomeUnknownCheckoutCharge(tx.id, 'canceled', {
         canceledAt: new Date(),
         rawResponse: { ...reversal, reversal: 'canceled' },
       });
@@ -530,7 +530,7 @@ export class PaymentMethodsService {
         reasonCode: 'checkout_outcome_unknown',
         idempotencyKey: `checkout-reversal:${tx.id}`,
       });
-      await this.paymentTransactions.updateStatus(tx.id, 'refunded', {
+      await this.paymentTransactions.closeOutcomeUnknownCheckoutCharge(tx.id, 'refunded', {
         rawResponse: { ...reversal, reversal: 'refunded' },
       });
     } else {

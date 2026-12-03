@@ -1,5 +1,19 @@
 import { RepositoryError } from '@dankdash/types';
-import { and, asc, desc, eq, gt, inArray, isNull, like, lt, or, sql, sum, type SQL } from 'drizzle-orm';
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  gt,
+  inArray,
+  isNull,
+  like,
+  lt,
+  or,
+  sql,
+  sum,
+  type SQL,
+} from 'drizzle-orm';
 import { type AnyPgColumn } from 'drizzle-orm/pg-core';
 import {
   FAILED_TERMINAL_ORDER_STATUSES,
@@ -302,6 +316,35 @@ export class PaymentTransactionsRepository extends BaseRepository {
       .update(paymentTransactions)
       .set({ providerRef, updatedAt: new Date() })
       .where(and(eq(paymentTransactions.id, id), eq(paymentTransactions.providerRef, expectedRef)))
+      .returning();
+    return row ?? null;
+  }
+
+  /**
+   * Closes out an outcome-unknown checkout charge (audit M-4 review) after
+   * the late Aeropay payment it turned out to have was canceled or refunded.
+   * This is the one sanctioned exit from `failed`, so it is not a general
+   * {@link updateStatus} edge: the forward-only table (M-9) keeps refusing
+   * `failed → canceled/refunded` for every other writer. The UPDATE is a
+   * compare-and-set on `status = 'failed'` AND
+   * `failure_code = CHECKOUT_OUTCOME_UNKNOWN_CODE`, so a replay after the
+   * reversal, or any ordinary failed row, matches nothing and gets `null`.
+   */
+  async closeOutcomeUnknownCheckoutCharge(
+    id: string,
+    status: 'canceled' | 'refunded',
+    patch: Partial<Pick<NewPaymentTransaction, 'canceledAt' | 'rawResponse'>> = {},
+  ): Promise<PaymentTransaction | null> {
+    const [row] = await this.db
+      .update(paymentTransactions)
+      .set({ ...patch, status, updatedAt: new Date() })
+      .where(
+        and(
+          eq(paymentTransactions.id, id),
+          eq(paymentTransactions.status, 'failed'),
+          eq(paymentTransactions.failureCode, CHECKOUT_OUTCOME_UNKNOWN_CODE),
+        ),
+      )
       .returning();
     return row ?? null;
   }

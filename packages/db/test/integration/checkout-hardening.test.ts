@@ -361,6 +361,46 @@ describe('checkout hardening (migration 0036)', () => {
       expect((await payments.findByProviderRef('aeropay', 'pay_late_1'))?.id).toBe(id);
     });
 
+    it('closes only an outcome-unknown failed charge, once, past the forward-only rule', async () => {
+      const pool = getPool();
+      const orders = new OrdersRepository(pool.db);
+      const payments = new PaymentTransactionsRepository(pool.db);
+      const order = await orders.createWithUniqueShortCode(orderInput(), () => 'UNKN02');
+      const base = {
+        orderId: order.id,
+        paymentMethodId: null,
+        provider: 'aeropay' as const,
+        amountCents: 1200,
+        status: 'initiated' as const,
+        initiatedAt: new Date(),
+        rawResponse: {},
+      };
+      const unknownId = newId();
+      await payments.create({ ...base, id: unknownId, providerRef: 'pay_unknown_1' });
+      await payments.completeInitiated(unknownId, {
+        status: 'failed',
+        failedAt: new Date(),
+        failureCode: CHECKOUT_OUTCOME_UNKNOWN_CODE,
+      });
+      const declinedId = newId();
+      await payments.create({ ...base, id: declinedId, providerRef: 'pay_declined_1' });
+      await payments.completeInitiated(declinedId, {
+        status: 'failed',
+        failedAt: new Date(),
+        failureCode: 'INSUFFICIENT_FUNDS',
+      });
+
+      // The general forward-only write still refuses failed -> refunded.
+      expect(await payments.updateStatus(unknownId, 'refunded')).toBeNull();
+      // An ordinary decline cannot be closed through the reversal exit.
+      expect(await payments.closeOutcomeUnknownCheckoutCharge(declinedId, 'canceled')).toBeNull();
+
+      const closed = await payments.closeOutcomeUnknownCheckoutCharge(unknownId, 'refunded');
+      expect(closed?.status).toBe('refunded');
+      // A replayed reversal matches nothing.
+      expect(await payments.closeOutcomeUnknownCheckoutCharge(unknownId, 'canceled')).toBeNull();
+    });
+
     it('restores a failed checkout order stock exactly once through the shared ledger', async () => {
       const pool = getPool();
       const orders = new OrdersRepository(pool.db);
