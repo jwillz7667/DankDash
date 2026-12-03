@@ -24,11 +24,12 @@
  * (payout from another environment, or a replay after a purge) is a benign
  * no-op — surfacing an error would only trigger Aeropay's retry storm.
  *
- * This service performs no ledger writes: the settlement ledger already
- * credited the dispensary at `payment.settled` time (Phase 6.4). The payout
- * simply moves funds Aeropay already holds; reconciling the payout leg
- * against the ledger is a separate reporting concern, not a state change
- * here.
+ * Both writes are compare-and-set (`WHERE status = 'processing'`), so a
+ * webhook racing the reconciliation cron cannot clobber its result. A failed
+ * payout goes through `PayoutsRepository.failAndRelease`: its ledger
+ * allocations are deleted so the entries it was paying become unpaid again and
+ * the next payout run pays them, and a failed driver cashout's ledger debit is
+ * reversed so the driver's balance is restored (C-2, H-14).
  */
 import { resolvePayoutTerminalTransition, type Payout, type PayoutsRepository } from '@dankdash/db';
 import { Injectable, Logger } from '@nestjs/common';
@@ -51,7 +52,10 @@ export class PayoutWebhookService {
       this.logUnexpected('payout.paid', payout);
       return;
     }
-    await this.payouts.updateStatus(payout.id, 'completed', { completedAt: occurredAt });
+    const applied = await this.payouts.transitionStatus(payout.id, ['processing'], 'completed', {
+      completedAt: occurredAt,
+    });
+    if (applied === null) this.logUnexpected('payout.paid', payout);
   }
 
   async applyFailed(
@@ -71,9 +75,12 @@ export class PayoutWebhookService {
       this.logUnexpected('payout.failed', payout);
       return;
     }
-    await this.payouts.updateStatus(payout.id, 'failed', {
-      failureReason: extractFailureReason(raw),
-    });
+    const applied = await this.payouts.failAndRelease(
+      payout.id,
+      ['processing'],
+      extractFailureReason(raw),
+    );
+    if (applied === null) this.logUnexpected('payout.failed', payout);
   }
 
   private logUnexpected(event: string, payout: Payout): void {

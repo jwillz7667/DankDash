@@ -649,6 +649,8 @@ class FakePaymentTransactionsRepo implements Pick<PaymentTransactionsRepository,
       failedAt: input.failedAt ?? null,
       canceledAt: input.canceledAt ?? null,
       rawResponse: input.rawResponse ?? null,
+      reviewRequiredAt: null,
+      reviewReason: null,
       createdAt: input.createdAt ?? now,
       updatedAt: input.updatedAt ?? now,
     };
@@ -1910,12 +1912,12 @@ describe('CheckoutService.checkout — promo codes', () => {
     expect(rig.orders.rows.get(res.order.id)?.discountFundedBy).toBe('dispensary');
   });
 
-  it('rolls back with PROMO_EXPIRED when the applied promo lapsed before checkout', async () => {
+  it('rolls back with the uniform PROMO_NOT_FOUND when the applied promo lapsed before checkout', async () => {
     rig.promoCodes.seed(makeCheckoutPromo({ endsAt: new Date('2026-05-01T00:00:00.000Z') }));
 
     await expect(
       rig.service.checkout(USER_ID, CART_ID, { deliveryAddressId: ADDRESS_ID, driverTipCents: 0 }),
-    ).rejects.toMatchObject({ code: 'PROMO_EXPIRED', statusCode: 422 });
+    ).rejects.toMatchObject({ code: 'PROMO_NOT_FOUND', statusCode: 422 });
 
     // No order, no redemption — the whole transaction rolled back.
     expect(rig.orders.rows.size).toBe(0);

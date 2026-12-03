@@ -22,14 +22,27 @@
  *     a forged or expired signature is permanent, not transient.
  *   - 5xx (genuine bugs) goes through to Aeropay's retry queue.
  *
- * Idempotency (Phase 6.7): after signature + envelope validation we
- * INSERT a row into `webhook_events_processed` keyed by Aeropay's
- * `eventId`. ON CONFLICT short-circuits the request — we ack the
- * redelivery with 204 and skip the service call. Rows are TTL'd at 30
- * days by the nightly cron in apps/workers (covers Aeropay's 72h retry
- * window with comfortable slack for human-driven replays). Recording
- * AFTER signature verification means a forged signature never plants a
- * dedup row that would silence a future legitimate event with that id.
+ * Idempotency (Phase 6.7, H-11): after signature + envelope validation we
+ * CLAIM the event in `webhook_events_processed` (keyed by Aeropay's
+ * `eventId`) as `processing`, run the handler, and record the outcome:
+ *
+ *   - handler returned → row `processed`; redeliveries ack with 204 and skip.
+ *   - handler threw    → row `failed` and the error propagates (5xx), so
+ *                        Aeropay's retry RECLAIMS the event and reprocesses
+ *                        it. Previously the dedup row was committed before
+ *                        the handler ran, so a failed handler's retry was
+ *                        acked as a replay and the event was lost.
+ *   - process died mid-handler → the row stays `processing`; a retry after
+ *                        {@link STALE_CLAIM_MS} reclaims it.
+ *
+ * A redelivery that arrives while the first attempt is still running sees a
+ * fresh `processing` claim and is acked; if that attempt then fails, its 5xx
+ * makes Aeropay retry it. Every handler behind `applyWebhook` is idempotent
+ * (forward-only status writes, ledger writes guarded by the payment row lock),
+ * so a reclaim after partial progress is safe. Rows are TTL'd at 30 days by
+ * the nightly cron in apps/workers. Claiming AFTER signature verification
+ * means a forged signature never plants a row that would silence a future
+ * legitimate event with that id.
  */
 import { WebhookEventsProcessedRepository } from '@dankdash/db';
 import { PaymentError } from '@dankdash/types';
@@ -51,6 +64,8 @@ import type { FastifyRequest } from 'fastify';
 const SIGNATURE_HEADER = 'aeropay-signature';
 const AEROPAY_PROVIDER = 'aeropay';
 const DEDUP_TTL_MS = 30 * 24 * 60 * 60 * 1_000;
+/** A `processing` claim older than this is treated as abandoned and reclaimed. */
+export const STALE_CLAIM_MS = 5 * 60 * 1_000;
 
 @Controller('payment-methods/aeropay')
 export class AeropayWebhookController {
@@ -82,19 +97,39 @@ export class AeropayWebhookController {
     const outcome = this.verifier.verify(raw.toString('utf8'), signature);
     const eventType = outcome.type === 'ignored' ? outcome.eventName : outcome.type;
 
-    const { recorded } = await this.webhookEvents.recordIfAbsent({
+    const { claimed, existing } = await this.webhookEvents.claim({
       eventId: outcome.eventId,
       provider: AEROPAY_PROVIDER,
       eventType,
       expiresAt: new Date(Date.now() + DEDUP_TTL_MS),
+      staleAfterMs: STALE_CLAIM_MS,
     });
-    if (!recorded) {
+    if (!claimed) {
       this.logger.log(
-        `aeropay webhook replay ignored event_id=${outcome.eventId} type=${eventType}`,
+        `aeropay webhook replay ignored event_id=${outcome.eventId} type=${eventType} ` +
+          `status=${existing?.status ?? 'unknown'}`,
       );
       return;
     }
 
-    await this.service.applyWebhook(outcome);
+    try {
+      await this.service.applyWebhook(outcome);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      try {
+        await this.webhookEvents.markFailed(outcome.eventId, message);
+      } catch (markErr) {
+        // The stale-claim rule still reclaims the event after STALE_CLAIM_MS.
+        this.logger.error(
+          `aeropay webhook could not record failure event_id=${outcome.eventId}: ` +
+            (markErr instanceof Error ? markErr.message : String(markErr)),
+        );
+      }
+      this.logger.error(
+        `aeropay webhook handler failed event_id=${outcome.eventId} type=${eventType}: ${message}`,
+      );
+      throw err;
+    }
+    await this.webhookEvents.markProcessed(outcome.eventId);
   }
 }

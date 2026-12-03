@@ -1,23 +1,21 @@
 /**
- * runPayoutJob — integration test against a real Postgres+PostGIS
- * testcontainer.
+ * runPayoutJob — integration test against a real Postgres+PostGIS database.
  *
- * Phase 6.8 coverage map (see CLAUDE-CODE-PHASES.md §6.8):
- *   - Drives the job with a real DB pool and the production
- *     DispensariesRepository / LedgerEntriesRepository / PayoutsRepository
- *     wiring, so any schema↔code drift surfaces here (the unit suite uses
- *     in-memory fakes and would not).
- *   - Seeds dispensary ledger CR entries inside the previous Central-day
- *     window, dispensary refund_reserve DR entries inside the same
- *     window, and a driver CR entry — verifies the job nets, dispatches
- *     to the fake Aeropay, and persists the payout rows.
- *   - Idempotency: a second run with the same `now` finds the rows
- *     already present and short-circuits (no duplicate insert, no second
- *     Aeropay call).
+ * Drives the job with the production repositories and the real
+ * `claimUnpaidEntriesForPayout`, so the allocation SQL, the recipient lock and
+ * the compare-and-set status writes are exercised end to end. Aeropay is faked
+ * at the deps level (only `createPayout`).
  *
- * Aeropay is faked at the deps level (we only need `createPayout`).
- * Everything else is real: Drizzle, postgres-js, Drizzle migrations
- * applied by the @dankdash/db testing harness.
+ * Coverage (2026-12-02 audit):
+ *   - H-14: a settlement that lands after a run (with an old occurred_at) is
+ *     paid by the next run instead of falling into an already-paid window.
+ *   - M-3: a refund-only balance carries forward and draws down the next
+ *     positive balance.
+ *   - M-26: a definitive Aeropay rejection releases the entries for the next
+ *     run; an indeterminate failure leaves the payout pending and the
+ *     stale-pending sweep re-dispatches it with the same idempotency key.
+ *   - Idempotency: a re-run pays nothing twice.
+ *   - No bank: nothing is created until the bank is linked.
  */
 import { randomUUID } from 'node:crypto';
 import { type CreatePayoutInput, type AeropayPayout } from '@dankdash/aeropay';
@@ -26,36 +24,35 @@ import {
   DriversRepository,
   LedgerEntriesRepository,
   PayoutsRepository,
+  claimUnpaidEntriesForPayout,
   createPool,
   stableUuid,
   type Pool,
 } from '@dankdash/db';
+import { ExternalServiceError, PaymentError } from '@dankdash/types';
 import { pino } from 'pino';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { runPayoutJob, type PayoutJobDeps } from '../../src/jobs/payouts/payout.job.js';
 
 const LOGGER = pino({ level: 'silent' });
 
-// 03:00 America/Chicago on 2026-05-18 (CDT, UTC-5). The job covers the
-// previous Central day, so the window is:
-//   periodStart = 2026-05-17 00:00 CDT  → 2026-05-17 05:00 UTC
-//   periodEnd   = 2026-05-18 00:00 CDT  → 2026-05-18 05:00 UTC
-const NOW = new Date('2026-05-18T08:00:00.000Z');
-const IN_WINDOW = new Date('2026-05-17T12:00:00.000Z'); // 07:00 CDT — inside
-const PERIOD_START_DATE = '2026-05-17';
-const PERIOD_END_DATE = '2026-05-18';
+const NOW = new Date('2026-05-18T08:00:00.000Z'); // 03:00 CDT
+const YESTERDAY = new Date('2026-05-17T12:00:00.000Z');
 
 class FakeAeropayPayoutsClient {
   public readonly calls: CreatePayoutInput[] = [];
+  public failWith: Error | null = null;
   private seq = 1;
 
   createPayout = (input: CreatePayoutInput): Promise<AeropayPayout> => {
     this.calls.push(input);
+    if (this.failWith !== null) {
+      const err = this.failWith;
+      this.failWith = null;
+      return Promise.reject(err);
+    }
     return Promise.resolve({
       id: `pyt_test_${String(this.seq++).padStart(6, '0')}`,
-      // Aeropay returns 'pending' on accept; the job maps that to the DB
-      // 'processing' state via updateStatus(... 'processing' ...). The
-      // upstream status value is only logged.
       status: 'pending',
       amountCents: input.amountCents,
       bankAccountId: input.bankAccountId,
@@ -79,7 +76,46 @@ let deps: PayoutJobDeps;
 let aeropay: FakeAeropayPayoutsClient;
 let dispensaryId: string;
 
-describe('runPayoutJob — Phase 6.8 integration', () => {
+interface PayoutRow {
+  readonly id: string;
+  readonly net_cents: number | string;
+  readonly status: string;
+  readonly aeropay_payout_ref: string | null;
+}
+
+async function payoutsFor(recipientId: string): Promise<readonly PayoutRow[]> {
+  return pool.sql.unsafe<PayoutRow[]>(
+    `SELECT id, net_cents, status, aeropay_payout_ref FROM payouts
+     WHERE recipient_id = $1 ORDER BY created_at, id`,
+    [recipientId],
+  );
+}
+
+async function credit(cents: number, occurredAt: Date = YESTERDAY): Promise<void> {
+  await insertLedger({
+    orderId: null,
+    accountType: 'dispensary',
+    accountRef: dispensaryId,
+    debitCents: 0,
+    creditCents: cents,
+    occurredAt,
+    description: 'dispensary share',
+  });
+}
+
+async function refundDrawdown(cents: number, occurredAt: Date = YESTERDAY): Promise<void> {
+  await insertLedger({
+    orderId: null,
+    accountType: 'refund_reserve',
+    accountRef: dispensaryId,
+    debitCents: cents,
+    creditCents: 0,
+    occurredAt,
+    description: 'refund drawdown',
+  });
+}
+
+describe('runPayoutJob — unpaid-ledger integration', () => {
   beforeAll(() => {
     const url = process.env['TEST_DATABASE_URL'];
     if (url === undefined || url.length === 0) throw new TestEnvNotSetError();
@@ -96,6 +132,7 @@ describe('runPayoutJob — Phase 6.8 integration', () => {
       drivers: new DriversRepository(pool.db),
       ledger: new LedgerEntriesRepository(pool.db),
       payouts: new PayoutsRepository(pool.db),
+      claimPayout: (input) => claimUnpaidEntriesForPayout(pool.db, input),
       aeropay,
       logger: LOGGER,
     };
@@ -106,186 +143,133 @@ describe('runPayoutJob — Phase 6.8 integration', () => {
   });
 
   beforeEach(async () => {
-    // Wipe just the tables this suite touches — leave the rest of the
-    // schema intact so concurrent suites don't trip over each other in CI.
-    // RESTART IDENTITY isn't needed; all PKs are UUIDs.
     await pool.sql.unsafe(`TRUNCATE TABLE payouts, ledger_entries, dispensaries CASCADE`);
     dispensaryId = await insertDispensary({ withAeropayBank: true });
     aeropay.calls.length = 0;
+    aeropay.failWith = null;
   });
 
-  it('nets gross − refund_reserve and dispatches a processing payout with the right idempotency key', async () => {
-    // Gross: two dispensary CR entries totaling 10000 cents.
-    await insertLedger({
-      orderId: null,
-      accountType: 'dispensary',
-      accountRef: dispensaryId,
-      debitCents: 0,
-      creditCents: 7_000,
-      occurredAt: IN_WINDOW,
-      description: 'order-1 dispensary share',
-    });
-    await insertLedger({
-      orderId: null,
-      accountType: 'dispensary',
-      accountRef: dispensaryId,
-      debitCents: 0,
-      creditCents: 3_000,
-      occurredAt: IN_WINDOW,
-      description: 'order-2 dispensary share',
-    });
-    // Refund reserve: 2500 cents DR in the same window.
-    await insertLedger({
-      orderId: null,
-      accountType: 'refund_reserve',
-      accountRef: dispensaryId,
-      debitCents: 2_500,
-      creditCents: 0,
-      occurredAt: IN_WINDOW,
-      description: 'refund draw',
-    });
+  it('nets credits against refund drawdowns, dispatches once, and pays nothing twice', async () => {
+    await credit(7_000);
+    await credit(3_000);
+    await refundDrawdown(2_500);
 
-    const summary = await runPayoutJob({ now: NOW, deps });
+    const first = await runPayoutJob({ now: NOW, deps });
+    const second = await runPayoutJob({ now: NOW, deps });
 
-    expect(summary.periodStartDate).toBe(PERIOD_START_DATE);
-    expect(summary.periodEndDate).toBe(PERIOD_END_DATE);
-    expect(summary.dispensariesProcessed).toBe(1);
-    expect(summary.dispensariesDispatched).toBe(1);
-    expect(summary.dispensariesFailed).toBe(0);
-    expect(summary.dispensariesSkippedNoEarnings).toBe(0);
-    expect(summary.dispensariesSkippedNoBank).toBe(0);
-
-    // One Aeropay call with net = 10000 − 2500 = 7500.
+    expect(first.dispensaries.dispatched).toBe(1);
+    expect(second.dispensaries.dispatched).toBe(0);
     expect(aeropay.calls).toHaveLength(1);
     expect(aeropay.calls[0]?.amountCents).toBe(7_500);
-    expect(aeropay.calls[0]?.bankAccountId).toBe('ba_test_mpls');
-    expect(aeropay.calls[0]?.recipientRef).toBe(`dispensary:${dispensaryId}`);
-
-    // Payout row landed with the dispatched ref and the upstream id; the
-    // idempotency key sent to Aeropay matches `payout:<payouts.id>` so a
-    // network retry coalesces upstream.
-    const rows = await pool.sql.unsafe<
-      Array<{
-        readonly id: string;
-        readonly net_cents: number | string;
-        readonly gross_cents: number | string;
-        readonly status: string;
-        readonly aeropay_payout_ref: string | null;
-      }>
-    >(
-      `SELECT id, net_cents, gross_cents, status, aeropay_payout_ref FROM payouts WHERE recipient_id = $1`,
-      [dispensaryId],
-    );
+    const rows = await payoutsFor(dispensaryId);
     expect(rows).toHaveLength(1);
     expect(rows[0]?.status).toBe('processing');
-    expect(Number(rows[0]?.net_cents)).toBe(7_500);
-    expect(Number(rows[0]?.gross_cents)).toBe(10_000);
-    expect(rows[0]?.aeropay_payout_ref).toMatch(/^pyt_test_\d{6}$/);
-    const payoutId = rows[0]?.id;
-    expect(payoutId).toBeDefined();
-    expect(aeropay.calls[0]?.idempotencyKey).toBe(`payout:${payoutId ?? ''}`);
+    expect(aeropay.calls[0]?.idempotencyKey).toBe(`payout:${rows[0]?.id ?? ''}`);
+    const [alloc] = await pool.sql.unsafe<Array<{ n: string }>>(
+      `SELECT COUNT(*)::text AS n FROM payout_ledger_allocations WHERE payout_id = $1`,
+      [rows[0]?.id ?? ''],
+    );
+    expect(alloc?.n).toBe('3');
   });
 
-  it('skips dispensaries with no bank account and marks them failed without calling Aeropay', async () => {
+  it('pays a late settlement for an already-paid day on the next run (H-14)', async () => {
+    await credit(5_000);
+    await runPayoutJob({ now: NOW, deps });
+
+    // The settlement webhook for yesterday arrives after the 03:00 run.
+    await credit(1_234, YESTERDAY);
+    await runPayoutJob({ now: new Date(NOW.getTime() + 24 * 3_600_000), deps });
+
+    expect(aeropay.calls.map((c) => c.amountCents)).toEqual([5_000, 1_234]);
+  });
+
+  it('carries a refund-only balance forward and draws down the next positive one (M-3)', async () => {
+    await credit(10_000);
+    await runPayoutJob({ now: NOW, deps });
+
+    await refundDrawdown(3_000);
+    const refundOnly = await runPayoutJob({ now: NOW, deps });
+    expect(refundOnly.dispensaries.carriedForward).toBe(1);
+
+    await credit(5_000);
+    await runPayoutJob({ now: NOW, deps });
+
+    expect(aeropay.calls.map((c) => c.amountCents)).toEqual([10_000, 2_000]);
+  });
+
+  it('releases the entries on a definitive rejection so the next run pays them (M-26)', async () => {
+    await credit(4_000);
+    aeropay.failWith = new PaymentError('PAYMENT_DECLINED', 'account closed', {}, 402);
+
+    const rejected = await runPayoutJob({ now: NOW, deps });
+    const retried = await runPayoutJob({ now: NOW, deps });
+
+    expect(rejected.dispensaries.failed).toBe(1);
+    expect(retried.dispensaries.dispatched).toBe(1);
+    const rows = await payoutsFor(dispensaryId);
+    expect(rows.map((r) => r.status)).toEqual(['failed', 'processing']);
+    expect(aeropay.calls.map((c) => c.amountCents)).toEqual([4_000, 4_000]);
+  });
+
+  it('leaves an indeterminate failure pending and the stale sweep re-sends the SAME key (M-26)', async () => {
+    await credit(6_000);
+    aeropay.failWith = new ExternalServiceError('aeropay', 'socket hang up');
+
+    const firstRun = new Date();
+    const first = await runPayoutJob({ now: firstRun, deps });
+    expect(first.dispensaries.pendingRetry).toBe(1);
+    // A rerun before the sweep threshold must not create a second payout.
+    await runPayoutJob({ now: firstRun, deps });
+
+    const later = new Date(firstRun.getTime() + 2 * 3_600_000);
+    const sweep = await runPayoutJob({ now: later, deps });
+
+    expect(sweep.stalePending.dispatched).toBe(1);
+    const rows = await payoutsFor(dispensaryId);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.status).toBe('processing');
+    expect(aeropay.calls).toHaveLength(2);
+    expect(aeropay.calls[0]?.idempotencyKey).toBe(aeropay.calls[1]?.idempotencyKey);
+    expect(aeropay.calls[0]?.periodStart).toEqual(aeropay.calls[1]?.periodStart);
+  });
+
+  it('creates nothing without a bank and pays everything once one is linked', async () => {
     await pool.sql.unsafe(`UPDATE dispensaries SET aeropay_account_ref = NULL WHERE id = $1`, [
       dispensaryId,
     ]);
-    await insertLedger({
-      orderId: null,
-      accountType: 'dispensary',
-      accountRef: dispensaryId,
-      debitCents: 0,
-      creditCents: 4_200,
-      occurredAt: IN_WINDOW,
-      description: 'order-3 dispensary share',
-    });
+    await credit(4_200);
 
-    const summary = await runPayoutJob({ now: NOW, deps });
+    const noBank = await runPayoutJob({ now: NOW, deps });
+    expect(noBank.dispensaries.skippedNoBank).toBe(1);
+    expect(await payoutsFor(dispensaryId)).toHaveLength(0);
 
-    expect(summary.dispensariesProcessed).toBe(1);
-    expect(summary.dispensariesSkippedNoBank).toBe(1);
-    expect(summary.dispensariesDispatched).toBe(0);
-    expect(aeropay.calls).toHaveLength(0);
+    await pool.sql.unsafe(`UPDATE dispensaries SET aeropay_account_ref = 'ba_late' WHERE id = $1`, [
+      dispensaryId,
+    ]);
+    await runPayoutJob({ now: NOW, deps });
 
-    const rows = await pool.sql.unsafe<
-      Array<{ readonly status: string; readonly failure_reason: string | null }>
-    >(`SELECT status, failure_reason FROM payouts WHERE recipient_id = $1`, [dispensaryId]);
-    expect(rows[0]?.status).toBe('failed');
-    expect(rows[0]?.failure_reason).toBe('dispensary_bank_account_not_linked');
+    expect(aeropay.calls).toHaveLength(1);
+    expect(aeropay.calls[0]).toMatchObject({ amountCents: 4_200, bankAccountId: 'ba_late' });
   });
 
-  it('is idempotent — re-running for the same period does not duplicate payouts or call Aeropay again', async () => {
-    await insertLedger({
-      orderId: null,
-      accountType: 'dispensary',
-      accountRef: dispensaryId,
-      debitCents: 0,
-      creditCents: 6_000,
-      occurredAt: IN_WINDOW,
-      description: 'order-1 dispensary share',
-    });
+  it('serialises concurrent claims for one recipient: exactly one payout pays each entry', async () => {
+    await credit(9_999);
 
-    const first = await runPayoutJob({ now: NOW, deps });
-    expect(first.dispensariesDispatched).toBe(1);
-    expect(aeropay.calls).toHaveLength(1);
+    const [a, b] = await Promise.all([
+      claimUnpaidEntriesForPayout(pool.db, {
+        recipientType: 'dispensary',
+        recipientId: dispensaryId,
+        now: NOW,
+      }),
+      claimUnpaidEntriesForPayout(pool.db, {
+        recipientType: 'dispensary',
+        recipientId: dispensaryId,
+        now: NOW,
+      }),
+    ]);
 
-    const beforeSecond = await pool.sql.unsafe<Array<{ readonly id: string }>>(
-      `SELECT id FROM payouts WHERE recipient_id = $1`,
-      [dispensaryId],
-    );
-
-    const second = await runPayoutJob({ now: NOW, deps });
-    expect(second.dispensariesAlreadyPaid).toBe(1);
-    expect(second.dispensariesDispatched).toBe(0);
-    // The second run must NOT call Aeropay again — the existing row's
-    // `created=false` short-circuits before dispatch.
-    expect(aeropay.calls).toHaveLength(1);
-
-    const afterSecond = await pool.sql.unsafe<Array<{ readonly id: string }>>(
-      `SELECT id FROM payouts WHERE recipient_id = $1`,
-      [dispensaryId],
-    );
-    expect(afterSecond).toHaveLength(1);
-    expect(afterSecond[0]?.id).toBe(beforeSecond[0]?.id);
-  });
-
-  it('excludes ledger entries outside the [periodStart, periodEnd) window', async () => {
-    // Day before the window — must NOT be counted.
-    await insertLedger({
-      orderId: null,
-      accountType: 'dispensary',
-      accountRef: dispensaryId,
-      debitCents: 0,
-      creditCents: 9_999,
-      occurredAt: new Date('2026-05-16T15:00:00.000Z'),
-      description: 'before-window',
-    });
-    // Exactly the periodEnd boundary — exclusive upper bound, must NOT count.
-    await insertLedger({
-      orderId: null,
-      accountType: 'dispensary',
-      accountRef: dispensaryId,
-      debitCents: 0,
-      creditCents: 8_888,
-      occurredAt: new Date('2026-05-18T05:00:00.000Z'),
-      description: 'periodEnd boundary',
-    });
-    // Inside the window — only this one should be picked up.
-    await insertLedger({
-      orderId: null,
-      accountType: 'dispensary',
-      accountRef: dispensaryId,
-      debitCents: 0,
-      creditCents: 1_234,
-      occurredAt: IN_WINDOW,
-      description: 'inside window',
-    });
-
-    const summary = await runPayoutJob({ now: NOW, deps });
-
-    expect(summary.dispensariesDispatched).toBe(1);
-    expect(aeropay.calls).toHaveLength(1);
-    expect(aeropay.calls[0]?.amountCents).toBe(1_234);
+    expect([a.kind, b.kind].sort()).toEqual(['created', 'nothing']);
+    expect(await payoutsFor(dispensaryId)).toHaveLength(1);
   });
 });
 

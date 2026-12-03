@@ -32,6 +32,10 @@
  */
 import { type AeropayBankAccount, type AeropayWebhookOutcome } from '@dankdash/aeropay';
 import {
+  buildRefundLedgerEntries,
+  canAdvancePaymentStatus,
+  isFailedTerminalOrderStatus,
+  priorRefundedFromLedger,
   type Database,
   type LedgerEntriesRepository,
   type NewLedgerEntry,
@@ -41,9 +45,10 @@ import {
   type PaymentMethodsRepository,
   type PaymentTransaction,
   type PaymentTransactionsRepository,
+  type RefundsRepository,
 } from '@dankdash/db';
 import { OrderError } from '@dankdash/orders';
-import { computePlatformFeeCents } from '@dankdash/pricing';
+import { computeSettlementDistribution } from '@dankdash/pricing';
 import { ConflictError, NotFoundError, PaymentError, RepositoryError } from '@dankdash/types';
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { OrderTransitionService } from '../orders/order-transition.service.js';
@@ -69,6 +74,7 @@ import type {
 export interface SettlementScopedRepos {
   readonly paymentTransactions: PaymentTransactionsRepository;
   readonly ledgerEntries: LedgerEntriesRepository;
+  readonly refunds: RefundsRepository;
 }
 
 export type SettlementScopedReposFactory = (db: Database) => SettlementScopedRepos;
@@ -413,77 +419,156 @@ export class PaymentMethodsService {
   private async handlePaymentAuthorized(aeropayPaymentId: string, occurredAt: Date): Promise<void> {
     const tx = await this.findPaymentTransaction(aeropayPaymentId);
     if (tx === null) return;
-    if (tx.status === 'authorized' || tx.status === 'settled') return;
-    // Settled → authorized would regress; only forward transitions out
-    // of `initiated` are allowed. Reaching this branch (status was
-    // 'failed' or 'canceled' before authorized arrives) means Aeropay
-    // delivered events out of order — the safer choice is to ignore
-    // the late event and keep the terminal state.
-    if (tx.status !== 'initiated') return;
+    // Forward-only (M-9): only `initiated` may become `authorized`. A replay,
+    // or an authorize that arrives after settle/fail/cancel, is dropped, and
+    // the repo's compare-and-set drops it again if another writer moved the
+    // row between this read and the UPDATE.
+    if (!canAdvancePaymentStatus(tx.status, 'authorized')) return;
     await this.paymentTransactions.updateStatus(tx.id, 'authorized', {
       authorizedAt: occurredAt,
     });
   }
 
-  private async handlePaymentSettled(aeropayPaymentId: string, occurredAt: Date): Promise<void> {
+  /**
+   * Alias of {@link handlePaymentSettled} under the name the checkout work
+   * package's `PaymentSettlementPort` uses. One implementation, so the
+   * sync-settle path gets the same lock, forward-only compare-and-set and
+   * settlement ledger as the webhook. See the payments section of
+   * docs/audits/2026-12-02-remediation-contracts.md.
+   */
+  async settleAeropayPayment(aeropayPaymentId: string, occurredAt: Date): Promise<void> {
+    await this.handlePaymentSettled(aeropayPaymentId, occurredAt);
+  }
+
+  /**
+   * Apply an Aeropay `payment.settled`. Public because checkout calls it for a
+   * payment that Aeropay reports as settled synchronously, so a sync-settled
+   * order gets the same distribution ledger as a webhook-settled one.
+   *
+   * Runs under the payment row lock: compare-and-set `→ settled`, then write
+   * the ledger in the same transaction. Three shapes:
+   *
+   *   - distribute: the normal case — settlement pair plus the distribution to
+   *     dispensary / platform / taxes / driver (see `buildSettlementEntries`).
+   *   - clearing only, order failed (H-10): the order already ended canceled /
+   *     rejected / failed, so nobody earned anything; only the clearing pair is
+   *     written and the failed-order reversal (listener or sweeper) refunds the
+   *     customer from clearing.
+   *   - clearing only, amount mismatch: the order header no longer matches the
+   *     charge. Distributing on stale numbers would misallocate money, but
+   *     throwing would fail the webhook forever (H-13). The clearing pair is
+   *     written and the payment is flagged for ops review.
+   *
+   * A dispensary-funded discount larger than the dispensary's share no longer
+   * throws: the distribution clamps the share at zero and the platform absorbs
+   * the shortfall (see @dankdash/pricing `computeSettlementDistribution`).
+   */
+  async handlePaymentSettled(aeropayPaymentId: string, occurredAt: Date): Promise<void> {
     const tx = await this.findPaymentTransaction(aeropayPaymentId);
     if (tx === null) return;
-    if (tx.status === 'settled') return;
-    // ACH settlement is the natural end state for a non-refunded
-    // payment. We accept it from either 'initiated' (rare: Aeropay
-    // collapsed authorize+settle into one event) or 'authorized'
-    // (normal T+1..T+3 path). Refunded / failed / canceled rows do not
-    // re-settle — drop a late settle silently to avoid clobbering the
-    // terminal state.
-    if (tx.status !== 'initiated' && tx.status !== 'authorized') return;
+    // Replays and late settles on a failed / canceled / refunded row are
+    // dropped (forward-only rule).
+    if (!canAdvancePaymentStatus(tx.status, 'settled')) return;
 
-    // The order is the source of truth for the distribution math. The
-    // payment_transactions row only carries the total — splits live on
-    // the order header (subtotal, taxes, delivery fee, tip, discount,
-    // driverId). A missing order while a payment_transactions row
-    // exists is a data-integrity violation (the FK should have
-    // prevented it), so fail loudly rather than swallow the webhook.
+    // The order is the source of truth for the distribution math. A missing
+    // order while a payment_transactions row exists is a data-integrity
+    // violation (the FK should have prevented it), so fail loudly.
     const order = await this.orders.findById(tx.orderId);
     if (order === null) {
       throw new RepositoryError(
         `handlePaymentSettled: order ${tx.orderId} missing for payment_transactions ${tx.id}`,
       );
     }
-    if (order.totalCents !== tx.amountCents) {
-      // Total drift between the order header and the persisted payment
-      // amount would silently misallocate funds. The checkout txn pins
-      // these to the same value at creation; a divergence here is
-      // either tampering or a buggy refund flow that didn't reset the
-      // amount. Refuse to distribute on stale numbers.
-      throw new RepositoryError(
-        `handlePaymentSettled: order ${order.id} total (${String(order.totalCents)}) ` +
-          `does not match payment_transactions amount (${String(tx.amountCents)})`,
-      );
-    }
 
-    const entries = buildSettlementEntries(order, occurredAt);
-
-    // One transaction so the `settled` flip and the eight ledger rows
-    // (or fewer when some legs net to zero) commit together. Either
-    // both land or neither does — the replay guard above prevents a
-    // partial state on Aeropay's retry.
-    await this.db.transaction(async (txDb) => {
+    const outcome = await this.db.transaction(async (txDb) => {
       const scoped = this.settlementReposFor(txDb);
-      const updated = await scoped.paymentTransactions.updateStatus(tx.id, 'settled', {
-        settledAt: occurredAt,
-      });
-      if (updated === null) {
-        // We re-read the row inside the tx; if updateStatus returns
-        // null something else deleted it between our read and the
-        // write. Throwing rolls back the ledger insert that follows.
+      const locked = await scoped.paymentTransactions.lockById(tx.id);
+      if (locked === null) {
         throw new RepositoryError(
           `handlePaymentSettled: payment_transactions ${tx.id} vanished mid-settlement`,
         );
       }
-      await scoped.ledgerEntries.recordTransaction(entries);
+      // Another delivery settled (or failed) it while we waited for the lock.
+      if (!canAdvancePaymentStatus(locked.status, 'settled')) return 'raced' as const;
+      const updated = await scoped.paymentTransactions.updateStatus(tx.id, 'settled', {
+        settledAt: occurredAt,
+      });
+      if (updated === null) {
+        throw new RepositoryError(
+          `handlePaymentSettled: payment_transactions ${tx.id} could not advance to settled under lock`,
+        );
+      }
+
+      const mode: SettlementMode =
+        order.totalCents !== locked.amountCents
+          ? 'clearing_only_mismatch'
+          : isFailedTerminalOrderStatus(order.status)
+            ? 'clearing_only_failed_order'
+            : 'distribute';
+      await scoped.ledgerEntries.recordTransaction(
+        buildSettlementEntries(order, locked.amountCents, occurredAt, mode),
+      );
+      if (mode === 'clearing_only_mismatch') {
+        await scoped.paymentTransactions.flagForReview(
+          tx.id,
+          'settlement_amount_mismatch',
+          occurredAt,
+        );
+      }
+      return mode;
     });
+
+    if (outcome === 'clearing_only_mismatch') {
+      this.logger.error(
+        `ALERT payment.settlement_amount_mismatch: order ${order.id} total ` +
+          `(${String(order.totalCents)}) does not match payment_transactions ${tx.id} amount ` +
+          `(${String(tx.amountCents)}); settled to clearing only and flagged for review`,
+      );
+    } else if (outcome === 'clearing_only_failed_order') {
+      this.logger.warn(
+        `payment ${tx.id} settled for order ${order.id} in failed state '${order.status}': ` +
+          `distribution skipped; the failed-order reversal refunds the customer`,
+      );
+    }
   }
 
+  /**
+   * Apply an Aeropay `payment.failed` (M-9).
+   *
+   * The payment row moves to `failed` (compare-and-set, forward-only). Then:
+   *
+   *   - Order still `placed` (the normal authorization failure): fire
+   *     PAYMENT_FAILED through the transition chokepoint.
+   *   - Order already in a failed terminal state: nothing is owed either way;
+   *     the transition is refused and that is fine.
+   *   - Order past `placed` and still live or delivered (an ACH return after
+   *     the vendor accepted): the order cannot be moved to `payment_failed`
+   *     by the machine, and the goods may already be on their way. The payment
+   *     row is flagged for ops review and an `ALERT payment.failed_after_accept`
+   *     line is logged for the on-call alert rule; ops decide between
+   *     canceling the order and collecting.
+   *
+   * Idempotent by outcome, not by payment status (H-11). The payment write and
+   * the order transition are two commits, so a transition that throws after
+   * the payment row committed `failed` leaves the order `placed`. The webhook
+   * controller then marks the delivery failed and Aeropay redelivers; on that
+   * redelivery the row is already `failed`, and instead of dropping the event
+   * the handler finishes the order side: PAYMENT_FAILED again while the order
+   * is still `placed`, or the review flag when it moved on without one.
+   *
+   * A failure on a payment that already settled (an ACH return after
+   * settlement) cannot be applied to the row: money has moved and unwinds
+   * through a refund or chargeback. It is flagged
+   * `payment_failed_after_settle` with an ALERT line instead of being dropped.
+   *
+   * Why vendor accept is NOT gated on `authorized`: checkout records whatever
+   * status `createPayment` returns, and `payment.authorized` arrives later by
+   * webhook with no delivery bound anywhere in this codebase (no SLA, no
+   * poller, and Aeropay retries for up to 72h). Gating VENDOR_ACCEPT on it
+   * would park ordinary orders in `placed` until the vendor-accept timeout
+   * cancels them. The review flag plus alert above is the defined workflow for
+   * the late-failure window instead.
+   */
   private async handlePaymentFailed(
     aeropayPaymentId: string,
     occurredAt: Date,
@@ -491,35 +576,73 @@ export class PaymentMethodsService {
   ): Promise<void> {
     const tx = await this.findPaymentTransaction(aeropayPaymentId);
     if (tx === null) return;
-    if (tx.status === 'failed') return;
-    // Once money has settled we will not unwind via a failure event —
-    // that is a refund path, and Aeropay sends a different event for
-    // it. Same logic for already-canceled rows.
-    if (tx.status === 'settled' || tx.status === 'canceled') return;
-
     const { failureCode, failureReason } = extractFailureDetails(raw);
-    await this.paymentTransactions.updateStatus(tx.id, 'failed', {
+
+    if (tx.status === 'failed') {
+      await this.finishFailedPaymentOrder(tx, aeropayPaymentId, occurredAt, {
+        failureCode: tx.failureCode ?? failureCode,
+        failureReason: tx.failureReason ?? failureReason,
+      });
+      return;
+    }
+    if (tx.status === 'settled' || tx.status === 'partially_refunded') {
+      await this.paymentTransactions.flagForReview(
+        tx.id,
+        'payment_failed_after_settle',
+        occurredAt,
+      );
+      this.logger.error(
+        `ALERT payment.failed_after_settle: payment_tx=${tx.id} for order ${tx.orderId} is ` +
+          `'${tx.status}' and Aeropay reported it failed (aeropay_payment=${aeropayPaymentId}, ` +
+          `failure_code=${failureCode ?? 'none'}); not applied to the row, flagged for review`,
+      );
+      return;
+    }
+    // Post-cancel and post-refund failures are dropped (forward-only rule).
+    if (!canAdvancePaymentStatus(tx.status, 'failed')) return;
+
+    const updated = await this.paymentTransactions.updateStatus(tx.id, 'failed', {
       failedAt: occurredAt,
       failureCode,
       failureReason,
     });
-    // Transition the order through the single chokepoint so the authz
-    // matrix, the state-machine guard, the immutable order_events /
-    // order_status_history rows, AND the post-commit OrderTransitionedEvent
-    // (notifications + realtime) all fire — the previous direct
-    // `applyTransition` call skipped the event emit, so customers and
-    // vendors never saw the payment_failed surface update.
-    //
-    // PAYMENT_FAILED is only a legal edge from `placed` — i.e. before the
-    // vendor accepts, since vendor-accept is gated on `payment.authorized`.
-    // An authorization failure (the common case) leaves the order in
-    // `placed`, so it transitions cleanly. A settlement-stage failure can
-    // arrive after the vendor has accepted; the machine refuses to slam a
-    // mid-fulfillment order into a terminal state, so we log it for the
-    // refund/dispute flow rather than 5xx the webhook (the
-    // payment_transactions row already records the failure, and Aeropay
-    // short-circuits on replay via the `tx.status === 'failed'` guard above
-    // so a 5xx would not even re-attempt the transition).
+    // Lost the compare-and-set to a concurrent settle / cancel: that writer
+    // owns the row now.
+    if (updated === null) return;
+
+    await this.transitionOrderToPaymentFailed(tx, aeropayPaymentId, occurredAt, {
+      failureCode,
+      failureReason,
+    });
+  }
+
+  /**
+   * Redelivery of `payment.failed` for a row that is already `failed`: finish
+   * whatever order-side work the earlier delivery did not commit.
+   */
+  private async finishFailedPaymentOrder(
+    tx: PaymentTransaction,
+    aeropayPaymentId: string,
+    occurredAt: Date,
+    failure: { readonly failureCode: string | null; readonly failureReason: string | null },
+  ): Promise<void> {
+    const order = await this.orders.findById(tx.orderId);
+    if (order === null || isFailedTerminalOrderStatus(order.status)) return;
+    if (order.status === 'placed') {
+      await this.transitionOrderToPaymentFailed(tx, aeropayPaymentId, occurredAt, failure);
+      return;
+    }
+    if (tx.reviewRequiredAt === null) {
+      await this.handleLatePaymentFailure(tx, aeropayPaymentId, occurredAt, 'redelivered');
+    }
+  }
+
+  private async transitionOrderToPaymentFailed(
+    tx: PaymentTransaction,
+    aeropayPaymentId: string,
+    occurredAt: Date,
+    failure: { readonly failureCode: string | null; readonly failureReason: string | null },
+  ): Promise<void> {
     try {
       await this.orderTransitions.transition({
         orderId: tx.orderId,
@@ -528,8 +651,8 @@ export class PaymentMethodsService {
         payload: {
           paymentTransactionId: tx.id,
           aeropayPaymentId,
-          failureCode,
-          failureReason,
+          failureCode: failure.failureCode,
+          failureReason: failure.failureReason,
         },
       });
     } catch (err) {
@@ -537,66 +660,64 @@ export class PaymentMethodsService {
         err instanceof OrderError &&
         (err.code === 'ORDER_INVALID_TRANSITION' || err.code === 'ORDER_TERMINAL_STATE')
       ) {
-        this.logger.warn(
-          `payment.failed for order ${tx.orderId} could not transition to payment_failed ` +
-            `(${err.code}): the order has advanced past 'placed'. Payment marked failed; ` +
-            `refund/dispute flow must reconcile. payment_tx=${tx.id} aeropay_payment=${aeropayPaymentId}`,
-        );
+        await this.handleLatePaymentFailure(tx, aeropayPaymentId, occurredAt, err.code);
         return;
       }
       throw err;
     }
   }
 
+  private async handleLatePaymentFailure(
+    tx: PaymentTransaction,
+    aeropayPaymentId: string,
+    occurredAt: Date,
+    refusal: string,
+  ): Promise<void> {
+    const order = await this.orders.findById(tx.orderId);
+    if (order !== null && isFailedTerminalOrderStatus(order.status)) {
+      this.logger.log(
+        `payment.failed for order ${tx.orderId} already in failed state '${order.status}'; ` +
+          `nothing owed. payment_tx=${tx.id}`,
+      );
+      return;
+    }
+    await this.paymentTransactions.flagForReview(tx.id, 'payment_failed_after_accept', occurredAt);
+    this.logger.error(
+      `ALERT payment.failed_after_accept: order ${tx.orderId} is '${order?.status ?? 'missing'}' ` +
+        `(${refusal}); payment marked failed and flagged for review. ` +
+        `payment_tx=${tx.id} aeropay_payment=${aeropayPaymentId}`,
+    );
+  }
+
   private async handlePaymentCanceled(aeropayPaymentId: string, occurredAt: Date): Promise<void> {
     const tx = await this.findPaymentTransaction(aeropayPaymentId);
     if (tx === null) return;
-    if (tx.status === 'canceled') return;
-    // Same terminal-state guards as `payment.failed` — once a payment
-    // has actually moved money we don't quietly mark it canceled.
-    if (tx.status === 'settled' || tx.status === 'failed') return;
+    // Forward-only: a settled / failed / refunded row is never canceled.
+    if (!canAdvancePaymentStatus(tx.status, 'canceled')) return;
     await this.paymentTransactions.updateStatus(tx.id, 'canceled', {
       canceledAt: occurredAt,
     });
-    // The order intentionally stays in `placed`. A customer-initiated
-    // payment cancellation is distinct from an order cancellation —
-    // the explicit POST /v1/orders/:id/cancel surface (later phase)
-    // does the order-side transition with the right actor recorded.
+    // The order intentionally stays where it is: a payment cancellation is
+    // distinct from an order cancellation, which goes through its own
+    // transition with the right actor recorded.
   }
 
   /**
-   * Reconcile the distribution ledger when Aeropay confirms a payment was
-   * refunded.
+   * Reconcile the ledger when Aeropay confirms a payment was refunded in full.
    *
-   * The refund state machine spans two writers:
+   * Refunds made through RefundsService have already written their reversal
+   * legs; this handler is the safety net for refunds that never crossed it (an
+   * Aeropay-console refund or a chargeback), which would otherwise leave the
+   * parties credited for money the customer got back.
    *
-   *   - **RefundsService** (vendor-initiate / admin-approve) issues the
-   *     Aeropay reverse-ACH and writes the reverse ledger legs (DR
-   *     `refund_reserve` @ dispensaryId / CR `customer` @ userId) *at
-   *     approval time*, then flips the payment_transactions row to
-   *     `refunded` / `partially_refunded`. For those refunds the ledger is
-   *     already correct before this webhook ever fires — this handler
-   *     confirms and no-ops.
+   * Under the payment row lock it computes the unreversed remainder:
+   *   remainder = charge − already returned (customer credits beyond the
+   *               settlement credit) − refunds still pending finalization
+   * and writes the same proportional reversal legs every refund uses (M-8).
+   * Pending refunds are left to finalize themselves, and while any are open
+   * the row stays `partially_refunded` so their finalize can still complete.
    *
-   *   - **This handler** is the safety net for a refund that never crossed
-   *     RefundsService: an Aeropay-console refund or a chargeback. Nothing
-   *     else would ever reverse the dispensary's share, so the payout job
-   *     would over-pay them. We reverse the *unreversed remainder* here.
-   *
-   * "Unreversed remainder" is derived from the ledger, not the refunds
-   * table, so it also accounts for reversals this handler itself wrote:
-   *   remainder = payment_amount − Σ(refund_reserve debits already on the
-   *   order). We write compensating legs for the remainder using the same
-   *   two-leg shape RefundsService uses (kept consistent so the payout
-   *   aggregator's `refund_reserve` drawdown math is uniform), and advance
-   *   the payment row to `refunded`.
-   *
-   * Idempotency: once the row reaches `refunded` a replay short-circuits at
-   * the top guard; combined with the controller's `webhook_events_processed`
-   * dedup, re-delivery never double-reverses. `payment.refunded` denotes a
-   * *fully* refunded payment (Aeropay reports partial refunds via a
-   * different, ignored event), so the remainder always targets the full
-   * charge.
+   * Idempotent: once the row is `refunded`, a replay short-circuits.
    */
   private async handlePaymentRefunded(aeropayPaymentId: string, occurredAt: Date): Promise<void> {
     const tx = await this.findPaymentTransaction(aeropayPaymentId);
@@ -606,12 +727,9 @@ export class PaymentMethodsService {
       );
       return;
     }
-    // Already terminal — RefundsService fully reversed it, or a prior
-    // delivery of this event already reconciled the remainder.
     if (tx.status === 'refunded') return;
-    // A refund on a payment that never settled is nonsensical (an
-    // unsettled charge is canceled, not refunded). Log and drop rather
-    // than distribute against a charge that never moved money.
+    // A refund on a payment that never settled is nonsensical (an unsettled
+    // charge is canceled, not refunded).
     if (tx.status !== 'settled' && tx.status !== 'partially_refunded') {
       this.logger.warn(
         `payment.refunded for payment_tx ${tx.id} in status '${tx.status}' — ignoring`,
@@ -621,51 +739,55 @@ export class PaymentMethodsService {
 
     const order = await this.orders.findById(tx.orderId);
     if (order === null) {
-      // FK from payment_transactions.order_id makes this impossible under a
-      // healthy DB; fail loudly rather than silently skip a money movement.
       throw new RepositoryError(
         `handlePaymentRefunded: order ${tx.orderId} missing for payment_transactions ${tx.id}`,
       );
     }
 
-    // Read prior reversals off the ledger (covers both RefundsService and
-    // any earlier run of this handler). Uses the base db handle via the
-    // same factory the tx-scoped writes use — no extra injected repo.
-    const ledgerRead = this.settlementReposFor(this.db).ledgerEntries;
-    const priorEntries = await ledgerRead.listForOrder(order.id);
-    const alreadyReversedCents = priorEntries
-      .filter((entry) => entry.accountType === 'refund_reserve')
-      .reduce((sum, entry) => sum + entry.debitCents, 0);
-
-    const remainderCents = tx.amountCents - alreadyReversedCents;
-    if (remainderCents <= 0) {
-      // Ledger already reflects the full charge as reversed (e.g. internal
-      // partial refunds summed to the total). Just advance the row to its
-      // terminal state so a replay short-circuits and the vendor surface
-      // stops showing a refundable balance.
-      await this.paymentTransactions.updateStatus(tx.id, 'refunded');
-      return;
-    }
-
-    const entries = buildWebhookRefundReversalEntries(order, remainderCents, occurredAt);
-    // One transaction so the status flip and the reverse legs commit
-    // together — the top-of-method guards prevent a partial state on
-    // Aeropay's retry.
-    await this.db.transaction(async (txDb) => {
+    const reversed = await this.db.transaction(async (txDb) => {
       const scoped = this.settlementReposFor(txDb);
-      const updated = await scoped.paymentTransactions.updateStatus(tx.id, 'refunded');
-      if (updated === null) {
+      const locked = await scoped.paymentTransactions.lockById(tx.id);
+      if (locked === null) {
         throw new RepositoryError(
           `handlePaymentRefunded: payment_transactions ${tx.id} vanished mid-reversal`,
         );
       }
-      await scoped.ledgerEntries.recordTransaction(entries);
+      if (locked.status !== 'settled' && locked.status !== 'partially_refunded') return 0;
+      const orderLedger = await scoped.ledgerEntries.listForOrder(order.id);
+      const prior = priorRefundedFromLedger(orderLedger, locked.amountCents);
+      const committed = await scoped.refunds.committedCents(order.id);
+      const completedLocally = await scoped.refunds.totalRefundedCents(order.id);
+      const pendingLocally = Math.max(0, committed - completedLocally);
+      const remainder = locked.amountCents - prior - pendingLocally;
+      if (remainder > 0) {
+        await scoped.ledgerEntries.recordTransaction(
+          buildRefundLedgerEntries({
+            order,
+            orderLedger,
+            refundId: null,
+            amountCents: remainder,
+            priorRefundedCents: prior,
+            occurredAt,
+            label: 'refund (external reconciliation)',
+          }),
+        );
+      }
+      const next = pendingLocally > 0 ? 'partially_refunded' : 'refunded';
+      const updated = await scoped.paymentTransactions.updateStatus(tx.id, next);
+      if (updated === null) {
+        throw new RepositoryError(
+          `handlePaymentRefunded: payment_transactions ${tx.id} could not advance to ${next}`,
+        );
+      }
+      return remainder;
     });
-    this.logger.warn(
-      `payment.refunded reconciled an unreversed ${String(remainderCents)}¢ on order ` +
-        `${order.id} (payment_tx ${tx.id}) — no local refund covered it; treated as an ` +
-        `external/chargeback refund and reversed against refund_reserve`,
-    );
+    if (reversed > 0) {
+      this.logger.warn(
+        `payment.refunded reconciled an unreversed ${String(reversed)}¢ on order ` +
+          `${order.id} (payment_tx ${tx.id}) — no local refund covered it; treated as an ` +
+          `external/chargeback refund and reversed proportionally`,
+      );
+    }
   }
 
   private async findPaymentTransaction(
@@ -722,82 +844,49 @@ function extractFailureDetails(raw: Readonly<Record<string, unknown>>): {
   return { failureCode, failureReason };
 }
 
-/**
- * Distribution ledger entries written when an Aeropay payment settles.
- * One balanced double-entry transaction covering two logical movements
- * the spec (Phase 6.4) calls out separately:
- *
- *   1. Settlement: Aeropay clearing → customer (clears the IOU the
- *      placement entries opened — `aeropay_clearing` DR matches the
- *      placement-time CR; `customer` CR matches the placement-time DR).
- *   2. Distribution: customer → dispensary + platform_revenue +
- *      cannabis_tax + sales_tax + driver. Re-debits the customer to
- *      fund the allocation; each party's account is credited its
- *      share. Customer's lifetime balance settles to the cumulative
- *      spend (DR placement + DR distribution - CR settlement = +total
- *      per delivered order), which the auditor reads as "what this
- *      customer's purchases have been allocated to."
- *
- * Math (the discount is routed to its funder — snapshotted on the order as
- * `discount_funded_by` at checkout — so exactly one of the two funded-discount
- * terms is non-zero):
- *   platformFee     = banker_round(subtotal * PLATFORM_FEE_RATE)
- *   dispFunded      = discount if funded_by = 'dispensary' else 0
- *   platFunded      = discount if funded_by = 'platform'   else 0
- *   dispensaryShare = subtotal - platformFee - dispFunded
- *   platformRevenue = platformFee - platFunded          (may be < 0 → a debit)
- *   driverPayout    = deliveryFee + driverTip
- *
- * dispensaryShare + platformRevenue = subtotal - dispFunded - platFunded
- *                                   = subtotal - discount.
- * So whichever party funds it, the distribution credits still sum to `total`:
- *   dispensaryShare + platformRevenue + cannabis + sales + driverPayout
- *     = (subtotal - discount) + cannabis + sales + delivery + tip
- *     = total.
- * With the settlement pair (clearing DR total / customer CR total) and the
- * customer DR total that funds distribution, Sum DR == Sum CR regardless of
- * funder or of a negative platformRevenue (emitted as a debit that grows the
- * DR side by exactly the shortfall) — the ledger stays balanced.
- *
- * Driver assignment: if `driverId` is null at settlement time (the order
- * settled before dispatch — pathological but possible) the driver
- * credit lands with `accountRef: null` so funds aren't misallocated.
- * The 6.6 payout job filters those out; a subsequent driver
- * assignment + delivery transition can move the funds to a specific
- * driver_id via reverse entries.
- *
- * Zero-leg suppression: rows with both debit and credit at 0 violate
- * the `ledger_one_side_only` CHECK, so a leg whose amount is 0 is
- * omitted. The balance still holds because `total` already reflects
- * the zero-valued component.
- */
 type SettlementLedgerEntry = Omit<NewLedgerEntry, 'id'> & { readonly id?: string };
 
+type SettlementMode = 'distribute' | 'clearing_only_failed_order' | 'clearing_only_mismatch';
+
 /**
- * Two-leg reverse-ledger entries the `payment.refunded` webhook writes for
- * the portion of a refund that no local `refunds` row reversed — i.e. an
- * externally-originated refund or chargeback.
+ * Ledger entries written when an Aeropay payment settles. One balanced
+ * double-entry transaction covering:
  *
- * The shape mirrors RefundsService's `buildRefundLedgerEntries` (DR
- * `refund_reserve` @ dispensaryId / CR `customer` @ userId) so the payout
- * job's per-dispensary `refund_reserve` drawdown nets these the same way it
- * nets internal refunds. `refundId` is intentionally null — there is no
- * `refunds` row for a chargeback — but `orderId` still ties every leg back
- * to the originating order for audit.
+ *   1. Settlement: Aeropay clearing → customer (clears the placement-time IOU:
+ *      `aeropay_clearing` DR matches the placement CR, `customer` CR matches the
+ *      placement DR). Always written.
+ *   2. Distribution (mode `distribute` only): customer → dispensary +
+ *      platform_revenue + cannabis_tax + sales_tax + driver. The split comes from
+ *      `computeSettlementDistribution` in @dankdash/pricing — the same function
+ *      the refund legs reverse against — so settlement and refunds cannot
+ *      disagree. Its credits sum to the order total whichever party funds a
+ *      discount, and a dispensary-funded discount that exceeds the dispensary's
+ *      share is clamped (the platform absorbs the shortfall) instead of
+ *      throwing (H-13).
+ *
+ * Driver credit: if `driverId` is null at settlement time (a scheduled order
+ * settling before dispatch) the driver leg lands on the held driver account
+ * (`accountRef: null`). The payments listener moves it to the delivering
+ * driver when the order is delivered, and the workers sweeper backstops a
+ * missed event (Payments M9).
+ *
+ * Zero-amount legs are omitted (the `ledger_one_side_only` CHECK); a negative
+ * platform leg (platform-funded promo larger than the fee) is a debit.
  */
-function buildWebhookRefundReversalEntries(
+function buildSettlementEntries(
   order: Order,
   amountCents: number,
   occurredAt: Date,
+  mode: SettlementMode,
 ): readonly SettlementLedgerEntry[] {
-  return [
+  const settle: SettlementLedgerEntry[] = [
     {
       orderId: order.id,
-      accountType: 'refund_reserve',
-      accountRef: order.dispensaryId,
+      accountType: 'aeropay_clearing',
+      accountRef: null,
       debitCents: amountCents,
       creditCents: 0,
-      description: `Order ${order.shortCode} refund (external reconciliation, reserve)`,
+      description: `Order ${order.shortCode} settlement (clearing)`,
       occurredAt,
     },
     {
@@ -806,151 +895,65 @@ function buildWebhookRefundReversalEntries(
       accountRef: order.userId,
       debitCents: 0,
       creditCents: amountCents,
-      description: `Order ${order.shortCode} refund (external reconciliation, customer)`,
+      description: `Order ${order.shortCode} settlement (customer paid)`,
       occurredAt,
     },
   ];
-}
+  if (mode !== 'distribute') return settle;
 
-function buildSettlementEntries(order: Order, occurredAt: Date): readonly SettlementLedgerEntry[] {
-  const subtotal = order.subtotalCents;
-  const cannabis = order.cannabisTaxCents;
-  const sales = order.salesTaxCents;
-  const delivery = order.deliveryFeeCents;
-  const tip = order.driverTipCents;
-  const discount = order.discountCents;
-  const total = order.totalCents;
-
-  const platformFee = computePlatformFeeCents(subtotal);
-  // The discount is routed to its funder (snapshotted on the order at
-  // checkout). A platform-funded discount comes out of platform revenue;
-  // everything else (an explicit 'dispensary' funder, or a null funder on a
-  // legacy/manually-discounted order) comes out of the dispensary's share —
-  // which preserves the historical default that the store funds its own
-  // discounts and keeps the ledger balanced regardless of funder.
-  const platformFundedDiscount = order.discountFundedBy === 'platform' ? discount : 0;
-  const dispensaryFundedDiscount = discount - platformFundedDiscount;
-  const dispensaryShare = subtotal - platformFee - dispensaryFundedDiscount;
-  // Platform revenue nets the fee against any promo the platform funded. It
-  // can go NEGATIVE (a "$15 off" platform promo on a small order exceeds the
-  // 15% fee) — the platform subsidizes the difference, emitted as a debit
-  // against platform_revenue below. dispensary_share is unaffected in that case
-  // (the store is paid in full), which is the whole point of a platform promo.
-  const platformRevenue = platformFee - platformFundedDiscount;
-  const driverPayout = delivery + tip;
-
-  if (dispensaryShare < 0) {
-    // A dispensary-funded discount larger than (subtotal - platform_fee) would
-    // credit the dispensary negatively, which the ledger CHECK rejects anyway.
-    // Surface the cause rather than a raw Postgres error. Promo max-discount
-    // caps should keep this unreachable in practice.
-    throw new RepositoryError(
-      `buildSettlementEntries: order ${order.id} dispensary share would be negative ` +
-        `(subtotal=${String(subtotal)}, platformFee=${String(platformFee)}, ` +
-        `dispensaryFundedDiscount=${String(dispensaryFundedDiscount)})`,
-    );
-  }
-
-  const entries: SettlementLedgerEntry[] = [];
-
-  // (1) Settlement leg — clears the placement-time IOU.
-  entries.push({
-    orderId: order.id,
-    accountType: 'aeropay_clearing',
-    accountRef: null,
-    debitCents: total,
-    creditCents: 0,
-    description: `Order ${order.shortCode} settlement (clearing)`,
-    occurredAt,
-  });
-  entries.push({
-    orderId: order.id,
-    accountType: 'customer',
-    accountRef: order.userId,
-    debitCents: 0,
-    creditCents: total,
-    description: `Order ${order.shortCode} settlement (customer paid)`,
-    occurredAt,
+  const dist = computeSettlementDistribution({
+    subtotalCents: order.subtotalCents,
+    cannabisTaxCents: order.cannabisTaxCents,
+    salesTaxCents: order.salesTaxCents,
+    deliveryFeeCents: order.deliveryFeeCents,
+    driverTipCents: order.driverTipCents,
+    discountCents: order.discountCents,
+    discountFundedBy: order.discountFundedBy,
   });
 
-  // (2) Distribution leg — fund the various parties from the customer.
-  entries.push({
-    orderId: order.id,
-    accountType: 'customer',
-    accountRef: order.userId,
-    debitCents: total,
-    creditCents: 0,
-    description: `Order ${order.shortCode} distribution`,
-    occurredAt,
-  });
-  if (dispensaryShare > 0) {
-    entries.push({
+  const entries: SettlementLedgerEntry[] = [
+    ...settle,
+    {
       orderId: order.id,
-      accountType: 'dispensary',
-      accountRef: order.dispensaryId,
-      debitCents: 0,
-      creditCents: dispensaryShare,
-      description: `Order ${order.shortCode} dispensary share`,
-      occurredAt,
-    });
-  }
-  if (platformRevenue > 0) {
-    entries.push({
-      orderId: order.id,
-      accountType: 'platform_revenue',
-      accountRef: null,
-      debitCents: 0,
-      creditCents: platformRevenue,
-      description: `Order ${order.shortCode} platform fee`,
-      occurredAt,
-    });
-  } else if (platformRevenue < 0) {
-    // Platform-funded promo exceeded the fee — the platform eats the
-    // difference. Debit platform_revenue by the shortfall; the distribution
-    // still balances (the customer DR already reflects the discounted total).
-    entries.push({
-      orderId: order.id,
-      accountType: 'platform_revenue',
-      accountRef: null,
-      debitCents: -platformRevenue,
+      accountType: 'customer',
+      accountRef: order.userId,
+      debitCents: amountCents,
       creditCents: 0,
-      description: `Order ${order.shortCode} platform-funded promo subsidy`,
+      description: `Order ${order.shortCode} distribution`,
       occurredAt,
-    });
-  }
-  if (cannabis > 0) {
+    },
+  ];
+  const credit = (
+    accountType: SettlementLedgerEntry['accountType'],
+    accountRef: string | null,
+    cents: number,
+    description: string,
+  ): void => {
+    if (cents === 0) return;
     entries.push({
       orderId: order.id,
-      accountType: 'cannabis_tax',
-      accountRef: null,
-      debitCents: 0,
-      creditCents: cannabis,
-      description: `Order ${order.shortCode} cannabis tax`,
+      accountType,
+      accountRef,
+      debitCents: cents < 0 ? -cents : 0,
+      creditCents: cents > 0 ? cents : 0,
+      description: `Order ${order.shortCode} ${description}`,
       occurredAt,
     });
-  }
-  if (sales > 0) {
-    entries.push({
-      orderId: order.id,
-      accountType: 'sales_tax',
-      accountRef: null,
-      debitCents: 0,
-      creditCents: sales,
-      description: `Order ${order.shortCode} sales tax`,
-      occurredAt,
-    });
-  }
-  if (driverPayout > 0) {
-    entries.push({
-      orderId: order.id,
-      accountType: 'driver',
-      accountRef: order.driverId,
-      debitCents: 0,
-      creditCents: driverPayout,
-      description: `Order ${order.shortCode} driver payout`,
-      occurredAt,
-    });
-  }
-
+  };
+  credit('dispensary', order.dispensaryId, dist.dispensaryShareCents, 'dispensary share');
+  credit(
+    'platform_revenue',
+    null,
+    dist.platformRevenueCents,
+    dist.platformRevenueCents < 0 ? 'platform-funded promo subsidy' : 'platform fee',
+  );
+  credit('cannabis_tax', null, dist.cannabisTaxCents, 'cannabis tax');
+  credit('sales_tax', null, dist.salesTaxCents, 'sales tax');
+  credit(
+    'driver',
+    order.driverId,
+    dist.driverPayoutCents,
+    order.driverId === null ? 'driver payout (held until delivery)' : 'driver payout',
+  );
   return entries;
 }

@@ -1204,7 +1204,7 @@ describe('repository coverage', () => {
       const pending = await payouts.listByStatus('pending');
       expect(pending.some((p) => p.id === created.id)).toBe(true);
 
-      const initiated = await payouts.updateStatus(created.id, 'processing', {
+      const initiated = await payouts.transitionStatus(created.id, ['pending'], 'processing', {
         initiatedAt: new Date('2026-05-05T09:00:00Z'),
         aeropayPayoutRef: 'po_aeropay_int_1',
       });
@@ -1214,7 +1214,10 @@ describe('repository coverage', () => {
       expect(byRef?.id).toBe(created.id);
       expect(await payouts.findByAeropayPayoutRef('po_aeropay_missing')).toBeNull();
 
-      const completed = await payouts.updateStatus(created.id, 'completed', {
+      // A pending→processing CAS no longer applies once the row moved on.
+      expect(await payouts.transitionStatus(created.id, ['pending'], 'processing')).toBeNull();
+
+      const completed = await payouts.transitionStatus(created.id, ['processing'], 'completed', {
         completedAt: new Date('2026-05-07T12:00:00Z'),
       });
       expect(completed?.status).toBe('completed');
@@ -1273,7 +1276,7 @@ describe('repository coverage', () => {
   });
 
   describe('RefundsRepository', () => {
-    it('create, approve enforces separation of duties, updateStatus, totalRefunded', async () => {
+    it('create, approve enforces separation of duties, transitionStatus, totalRefunded', async () => {
       const pool = getPool();
       const refunds = new RefundsRepository(pool.db);
 
@@ -1306,12 +1309,17 @@ describe('repository coverage', () => {
       expect(found?.id).toBe(refund.id);
 
       // Same user as initiator cannot approve (separation of duties).
-      await expect(refunds.approve(refund.id, DEREK)).rejects.toThrow(/separation of duties/);
+      await expect(refunds.approveIfPending(refund.id, DEREK)).rejects.toThrow(
+        /separation of duties/,
+      );
 
-      const approved = await refunds.approve(refund.id, ALICE);
+      const approved = await refunds.approveIfPending(refund.id, ALICE);
       expect(approved?.approvedBy).toBe(ALICE);
+      // A second approval loses the compare-and-set (M-7).
+      expect(await refunds.approveIfPending(refund.id, ALICE)).toBeNull();
+      expect(await refunds.committedCents(order!.id)).toBe(2_500);
 
-      const completed = await refunds.updateStatus(refund.id, 'completed', {
+      const completed = await refunds.transitionStatus(refund.id, 'pending', 'completed', {
         providerRef: 'aeropay-refund-1',
         completedAt: new Date(),
       });
@@ -1324,8 +1332,11 @@ describe('repository coverage', () => {
       const list = await refunds.listForOrder(order!.id);
       expect(list.length).toBe(1);
 
-      // approve() on missing refund returns null without throwing.
-      expect(await refunds.approve(newId(), ALICE)).toBeNull();
+      // The completed refund can no longer be failed by a late writer.
+      expect(await refunds.transitionStatus(refund.id, 'pending', 'failed')).toBeNull();
+
+      // approveIfPending() on missing refund returns null without throwing.
+      expect(await refunds.approveIfPending(newId(), ALICE)).toBeNull();
     });
   });
 

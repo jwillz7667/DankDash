@@ -28,25 +28,42 @@ export function promoRowToDefinition(row: PromoCode): PromoDefinition {
   };
 }
 
-const REASON_TO_CODE = {
-  inactive: 'PROMO_INACTIVE',
-  not_started: 'PROMO_NOT_STARTED',
-  expired: 'PROMO_EXPIRED',
-  wrong_dispensary: 'PROMO_WRONG_DISPENSARY',
-  min_subtotal: 'PROMO_MIN_SUBTOTAL',
-  exhausted: 'PROMO_EXHAUSTED',
-  already_used: 'PROMO_ALREADY_USED',
-} as const satisfies Record<PromoRejectionReason, string>;
+type PromoErrorCode = ConstructorParameters<typeof PromoError>[0];
 
-const REASON_TO_MESSAGE = {
-  inactive: 'This promo code is not active',
-  not_started: 'This promo code is not active yet',
-  expired: 'This promo code has expired',
-  wrong_dispensary: 'This promo code is not valid for this dispensary',
-  min_subtotal: 'Your cart does not meet the minimum for this promo code',
-  exhausted: 'This promo code has reached its redemption limit',
-  already_used: 'You have already used this promo code',
-} as const satisfies Record<PromoRejectionReason, string>;
+/**
+ * Rejection reasons a code holder can act on are reported precisely (cart
+ * minimum, redemption caps). Everything that would tell "this code exists but
+ * is not usable here" apart from "no such code" (inactive, not started,
+ * expired, another dispensary's code, not applicable to this cart) collapses
+ * into the same `PROMO_NOT_FOUND` response the unknown-code path returns, so
+ * the apply endpoint is not a promo-code existence oracle (L-7).
+ */
+const NOT_VALID = { code: 'PROMO_NOT_FOUND', message: 'This promo code is not valid' } as const;
+
+const REASON_TO_ERROR = {
+  inactive: NOT_VALID,
+  not_started: NOT_VALID,
+  expired: NOT_VALID,
+  wrong_dispensary: NOT_VALID,
+  not_applicable: NOT_VALID,
+  min_subtotal: {
+    code: 'PROMO_MIN_SUBTOTAL',
+    message: 'Your cart does not meet the minimum for this promo code',
+  },
+  exhausted: {
+    code: 'PROMO_EXHAUSTED',
+    message: 'This promo code has reached its redemption limit',
+  },
+  already_used: { code: 'PROMO_ALREADY_USED', message: 'You have already used this promo code' },
+} as const satisfies Record<
+  PromoRejectionReason,
+  { readonly code: PromoErrorCode; readonly message: string }
+>;
+
+/** The error for an unknown code; identical to a structurally unusable one. */
+export function promoNotValidError(details: ErrorDetails = {}): PromoError {
+  return new PromoError(NOT_VALID.code, NOT_VALID.message, details);
+}
 
 /** Project a promo row + its live redemption count onto the wire shape. */
 export function projectPromo(row: PromoCode, redemptionCount: number): PromoResponse {
@@ -75,5 +92,6 @@ export function promoErrorForReason(
   reason: PromoRejectionReason,
   details: ErrorDetails = {},
 ): PromoError {
-  return new PromoError(REASON_TO_CODE[reason], REASON_TO_MESSAGE[reason], details);
+  const mapped = REASON_TO_ERROR[reason];
+  return new PromoError(mapped.code, mapped.message, details);
 }

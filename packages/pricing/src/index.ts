@@ -18,6 +18,15 @@ export {
   isCannabisTaxable,
 } from './constants.js';
 export { computeOrderTotals, computePlatformFeeCents } from './totals.js';
+export {
+  allocateRefundReversal,
+  computeSettlementDistribution,
+  maxDispensaryFundedDiscountCents,
+  type DiscountFunder,
+  type RefundReversal,
+  type SettlementDistribution,
+  type SettlementInput,
+} from './settlement.js';
 export type {
   OrderPricingTotals,
   PricingLine,

@@ -6,9 +6,9 @@
  *   2. VendorContextGuard  — requires `X-Dispensary-Id`, verifies the
  *      principal is an active staff member of that dispensary, and
  *      attaches a VendorContext.
- *   3. RolesGuard          — narrows to vendor-side roles plus admins
- *      (admins retain access for support tooling, identical to the
- *      vendor-listings controller).
+ *   3. RolesGuard          — narrows to manager / owner plus admins.
+ *      Budtenders cannot move money (M-7); the service re-checks the
+ *      per-dispensary staff role, which is authoritative.
  *
  * The service guarantees the order belongs to the vendor's dispensary
  * (404 on mismatch); the guard only proves the principal is on the
@@ -41,7 +41,7 @@ import type { VendorContext } from '../listings/vendor/vendor-context.types.js';
 
 @Controller('vendor/orders')
 @UseGuards(VendorContextGuard, RolesGuard)
-@Roles('budtender', 'manager', 'owner', 'admin', 'superadmin')
+@Roles('manager', 'owner', 'admin', 'superadmin')
 export class VendorRefundsController {
   constructor(private readonly refunds: RefundsService) {}
 

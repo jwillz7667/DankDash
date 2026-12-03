@@ -91,6 +91,7 @@ import {
   type SettlementScopedRepos,
   type SettlementScopedReposFactory,
 } from './payment-methods.service.js';
+import { PaymentReversalListener } from './payment-reversal.listener.js';
 import { PayoutWebhookService } from './payout-webhook.service.js';
 import { RedisTokenCache } from './redis-token-cache.js';
 import {
@@ -245,6 +246,7 @@ const payoutWebhookServiceProvider: FactoryProvider<PayoutWebhookService> = {
 const settlementReposFor: SettlementScopedReposFactory = (db: Database): SettlementScopedRepos => ({
   paymentTransactions: new PaymentTransactionsRepository(db),
   ledgerEntries: new LedgerEntriesRepository(db),
+  refunds: new RefundsRepository(db),
 });
 
 // Closure factory used by RefundsService.finalize to keep the refund
@@ -314,23 +316,25 @@ const webhookEventsRepoProvider: FactoryProvider<WebhookEventsProcessedRepositor
 
 const refundsServiceProvider: FactoryProvider<RefundsService> = {
   provide: RefundsService,
-  inject: [
-    OrdersRepository,
-    PaymentTransactionsRepository,
-    RefundsRepository,
-    DRIZZLE_DB,
-    AEROPAY_CLIENT,
-    EventEmitter2,
-  ],
+  inject: [OrdersRepository, RefundsRepository, DRIZZLE_DB, AEROPAY_CLIENT, EventEmitter2],
   useFactory: (
     orders: OrdersRepository,
-    paymentTransactions: PaymentTransactionsRepository,
     refunds: RefundsRepository,
     db: Database,
     client: AeropayClient,
     events: EventEmitter2,
-  ): RefundsService =>
-    new RefundsService(orders, paymentTransactions, refunds, db, refundReposFor, client, events),
+  ): RefundsService => new RefundsService(orders, refunds, db, refundReposFor, client, events),
+};
+
+const paymentReversalListenerProvider: FactoryProvider<PaymentReversalListener> = {
+  provide: PaymentReversalListener,
+  inject: [DRIZZLE_DB, PaymentTransactionsRepository, AEROPAY_CLIENT, EventEmitter2],
+  useFactory: (
+    db: Database,
+    payments: PaymentTransactionsRepository,
+    client: AeropayClient,
+    events: EventEmitter2,
+  ): PaymentReversalListener => new PaymentReversalListener(db, payments, client, events),
 };
 
 const providers: Provider[] = [
@@ -352,6 +356,7 @@ const providers: Provider[] = [
   payoutWebhookServiceProvider,
   serviceProvider,
   refundsServiceProvider,
+  paymentReversalListenerProvider,
 ];
 
 @Module({

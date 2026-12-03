@@ -13,7 +13,16 @@
  * structural reason (inactive/expired/wrong store) is reported before a
  * reason they could fix by changing the cart (min subtotal) or that depends
  * on counts (caps).
+ *
+ * Two further rules keep a valid-looking code from producing a broken order:
+ *   - A `free_delivery` code is `not_applicable` while the delivery fee is 0
+ *     (it would consume a redemption for a $0 discount — L-7).
+ *   - A dispensary-funded discount is capped at `subtotal - platform fee`, so
+ *     the dispensary's settlement share can never go negative (H-13). The cap
+ *     is applied after the promo's own clamps; the customer simply receives the
+ *     smaller discount.
  */
+import { maxDispensaryFundedDiscountCents } from '@dankdash/pricing';
 import { computeDiscountCents } from './compute.js';
 import type { PromoDefinition, PromoEvaluation, PromoEvaluationContext } from './types.js';
 
@@ -43,6 +52,14 @@ export function evaluatePromo(
     return { ok: false, reason: 'already_used' };
   }
 
-  const discountCents = computeDiscountCents(promo, ctx.subtotalCents, ctx.deliveryFeeCents);
+  if (promo.type === 'free_delivery' && ctx.deliveryFeeCents === 0) {
+    return { ok: false, reason: 'not_applicable' };
+  }
+
+  const computed = computeDiscountCents(promo, ctx.subtotalCents, ctx.deliveryFeeCents);
+  const discountCents =
+    promo.scope === 'dispensary'
+      ? Math.min(computed, maxDispensaryFundedDiscountCents(ctx.subtotalCents))
+      : computed;
   return { ok: true, promoId: promo.id, discountCents, fundedBy: promo.scope };
 }

@@ -37,6 +37,9 @@ import {
 import { stableUuid } from '@dankdash/db';
 import { type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { OrderTransitionedEvent } from '../../src/modules/orders/order-transition.events.js';
+import { OrderTransitionService } from '../../src/modules/orders/order-transition.service.js';
+import { PaymentReversalListener } from '../../src/modules/payments/payment-reversal.listener.js';
 import { AEROPAY_CLIENT, type AeropayClientLike } from '../../src/modules/payments/tokens.js';
 import { buildTestApp } from '../helpers/build-app.js';
 import {
@@ -147,8 +150,19 @@ class FakeAeropayClient implements AeropayClientLike {
     Promise.reject(new Error('FakeAeropayClient.getBankAccount: not used in refund flow'));
   getPayment = (): Promise<never> =>
     Promise.reject(new Error('FakeAeropayClient.getPayment: not used in refund flow'));
-  cancelPayment = (): Promise<never> =>
-    Promise.reject(new Error('FakeAeropayClient.cancelPayment: not used in refund flow'));
+  public readonly cancelCalls: string[] = [];
+  cancelPayment = (id: string): Promise<AeropayPayment> => {
+    this.cancelCalls.push(id);
+    return Promise.resolve({
+      id,
+      status: 'canceled',
+      amountCents: 0,
+      bankAccountId: 'ba_test_cancel',
+      customerRef: 'cust_cancel',
+      orderRef: 'ord_cancel',
+      createdAt: new Date(),
+    });
+  };
   createPayout = (): Promise<never> =>
     Promise.reject(new Error('FakeAeropayClient.createPayout: not used in refund flow'));
 }
@@ -207,15 +221,15 @@ describe('/v1/vendor/orders/:id/refund + /v1/admin/refunds/:id/approve — Phase
     const ledgerBefore = await fetchRefundLedger(checkout.order.id);
     expect(ledgerBefore).toHaveLength(0);
 
-    const budtenderToken = signTokenFor(app, {
-      userId: SEED_IDS.user.mplsBudtender,
-      role: 'budtender',
+    const ownerToken = signTokenFor(app, {
+      userId: SEED_IDS.user.mplsOwner,
+      role: 'owner',
     });
     const resp = await app.inject({
       method: 'POST',
       url: `/v1/vendor/orders/${checkout.order.id}/refund`,
       headers: {
-        ...bearer(budtenderToken),
+        ...bearer(ownerToken),
         'x-dispensary-id': SEED_IDS.dispensary.mpls,
         'content-type': 'application/json',
       },
@@ -234,16 +248,21 @@ describe('/v1/vendor/orders/:id/refund + /v1/admin/refunds/:id/approve — Phase
     expect(aeropay.refundCalls[0]?.idempotencyKey).toBe(`refund:${refund.id}`);
     expect(aeropay.refundCalls[0]?.amountCents).toBe(2_500);
 
-    // Reverse-ledger landed: DR refund_reserve $25 / CR customer $25.
+    // Reverse-ledger landed (M-8): the customer is credited $25 and the
+    // reversal is spread over the parties that were paid — taxes and the
+    // platform fee come back proportionally, the dispensary reserve takes the
+    // rest — instead of the dispensary eating the whole refund.
     const refundLedger = await fetchRefundLedger(checkout.order.id);
-    expect(refundLedger).toHaveLength(2);
     const byType = new Map(refundLedger.map((r) => [r.account_type, r]));
     expect(byType.get('refund_reserve')).toMatchObject({
       account_ref: SEED_IDS.dispensary.mpls,
       refund_id: refund.id,
     });
-    expect(Number(byType.get('refund_reserve')?.debit_cents)).toBe(2_500);
-    expect(Number(byType.get('refund_reserve')?.credit_cents)).toBe(0);
+    expect(Number(byType.get('refund_reserve')?.debit_cents)).toBeGreaterThan(0);
+    expect(Number(byType.get('refund_reserve')?.debit_cents)).toBeLessThan(2_500);
+    expect(Number(byType.get('cannabis_tax')?.debit_cents)).toBeGreaterThan(0);
+    expect(Number(byType.get('sales_tax')?.debit_cents)).toBeGreaterThan(0);
+    expect(Number(byType.get('platform_revenue')?.debit_cents)).toBeGreaterThan(0);
     expect(byType.get('customer')).toMatchObject({
       account_ref: SEED_IDS.user.customer1,
       refund_id: refund.id,
@@ -264,9 +283,9 @@ describe('/v1/vendor/orders/:id/refund + /v1/admin/refunds/:id/approve — Phase
     // The role on the JWT is what RolesGuard checks; the user row itself
     // does not need to carry an "admin" role.
     const adminUserId = await ensureAdminUser();
-    const budtenderToken = signTokenFor(app, {
-      userId: SEED_IDS.user.mplsBudtender,
-      role: 'budtender',
+    const ownerToken = signTokenFor(app, {
+      userId: SEED_IDS.user.mplsOwner,
+      role: 'owner',
     });
     const adminToken = signTokenFor(app, { userId: adminUserId, role: 'admin' });
 
@@ -274,7 +293,7 @@ describe('/v1/vendor/orders/:id/refund + /v1/admin/refunds/:id/approve — Phase
       method: 'POST',
       url: `/v1/vendor/orders/${checkout.order.id}/refund`,
       headers: {
-        ...bearer(budtenderToken),
+        ...bearer(ownerToken),
         'x-dispensary-id': SEED_IDS.dispensary.mpls,
         'content-type': 'application/json',
       },
@@ -312,24 +331,25 @@ describe('/v1/vendor/orders/:id/refund + /v1/admin/refunds/:id/approve — Phase
     expect(aeropay.refundCalls[0]?.idempotencyKey).toBe(`refund:${pending.id}`);
     expect(aeropay.refundCalls[0]?.amountCents).toBe(AUTO_APPROVE_LIMIT_CENTS + 1);
 
+    // Proportional reversal legs (M-8), balanced against the customer credit.
     const refundLedger = await fetchRefundLedger(checkout.order.id);
-    expect(refundLedger).toHaveLength(2);
+    expect(refundLedger.length).toBeGreaterThan(2);
     assertRefundBalanced(refundLedger, AUTO_APPROVE_LIMIT_CENTS + 1);
   });
 
   it('separation of duties: admin cannot approve a refund they initiated themselves (422, row stays pending)', async () => {
     const checkout = await settledCheckoutForAlice(app, aeropay);
 
-    // Same human in both seats — the budtender ALSO has the admin role on
+    // Same human in both seats — the owner ALSO has the admin role on
     // their JWT (synthetic-but-plausible — a dispensary owner who is also
     // a platform admin). The DB CHECK + service preflight must reject the
     // self-approval before any state changes.
     const dualRoleToken = signTokenFor(app, {
-      userId: SEED_IDS.user.mplsBudtender,
-      role: 'budtender',
+      userId: SEED_IDS.user.mplsOwner,
+      role: 'owner',
     });
     const sameUserAdminToken = signTokenFor(app, {
-      userId: SEED_IDS.user.mplsBudtender,
+      userId: SEED_IDS.user.mplsOwner,
       role: 'admin',
     });
 
@@ -364,11 +384,142 @@ describe('/v1/vendor/orders/:id/refund + /v1/admin/refunds/:id/approve — Phase
     expect(row?.status).toBe('pending');
     expect(row?.approved_by).toBeNull();
   });
+
+  it('refunds a settled order in full when the store cancels it (H-10)', async () => {
+    const checkout = await settledCheckoutForAlice(app, aeropay);
+    // The order must be live for STORE_CANCEL: accept it first.
+    const transitions = app.get(OrderTransitionService);
+    const vendor = { role: 'vendor' as const, dispensaryId: SEED_IDS.dispensary.mpls };
+    await transitions.transition({
+      orderId: checkout.order.id,
+      event: 'VENDOR_ACCEPT',
+      actor: vendor,
+    });
+    await transitions.transition({
+      orderId: checkout.order.id,
+      event: 'STORE_CANCEL',
+      actor: vendor,
+      reason: 'out of stock',
+    });
+
+    const rows = await waitFor(async () => {
+      const r = await getPool().sql.unsafe<Array<{ amount_cents: number; status: string }>>(
+        `SELECT amount_cents, status FROM refunds WHERE order_id = $1`,
+        [checkout.order.id],
+      );
+      return r.length > 0 && r[0]?.status === 'completed' ? r : null;
+    });
+    expect(rows).toHaveLength(1);
+    expect(Number(rows[0]?.amount_cents)).toBe(checkout.order.totalCents);
+    expect(aeropay.refundCalls).toHaveLength(1);
+    const txns = await fetchPaymentTransactionsForOrder(checkout.order.id);
+    expect(txns[0]?.status).toBe('refunded');
+
+    // A redelivered event does not refund twice.
+    const listener = app.get(PaymentReversalListener);
+    await listener.onOrderTransitioned(
+      new OrderTransitionedEvent({
+        orderId: checkout.order.id,
+        fromStatus: 'accepted',
+        toStatus: 'canceled',
+        event: 'STORE_CANCEL',
+        actor: vendor,
+        occurredAt: new Date(),
+      }),
+    );
+    expect(aeropay.refundCalls).toHaveLength(1);
+  });
+
+  it('voids an unsettled payment when the customer cancels before acceptance (H-10)', async () => {
+    const checkout = await unsettledCheckoutForAlice(app);
+    const transitions = app.get(OrderTransitionService);
+    await transitions.transition({
+      orderId: checkout.order.id,
+      event: 'CUSTOMER_CANCEL',
+      actor: { role: 'customer', userId: SEED_IDS.user.customer1 },
+    });
+
+    const txns = await waitFor(async () => {
+      const t = await fetchPaymentTransactionsForOrder(checkout.order.id);
+      return t[0]?.status === 'canceled' ? t : null;
+    });
+    expect(txns[0]?.status).toBe('canceled');
+    expect(aeropay.cancelCalls).toEqual([checkout.paymentIntent.providerRef]);
+    expect(aeropay.refundCalls).toHaveLength(0);
+  });
+
+  it('refuses a budtender (refunds are manager+ only, M-7)', async () => {
+    const checkout = await settledCheckoutForAlice(app, aeropay);
+    const budtenderToken = signTokenFor(app, {
+      userId: SEED_IDS.user.mplsBudtender,
+      role: 'budtender',
+    });
+
+    const resp = await app.inject({
+      method: 'POST',
+      url: `/v1/vendor/orders/${checkout.order.id}/refund`,
+      headers: {
+        ...bearer(budtenderToken),
+        'x-dispensary-id': SEED_IDS.dispensary.mpls,
+        'content-type': 'application/json',
+      },
+      payload: { amountCents: 100, reasonCode: 'customer_request' },
+    });
+
+    expect(resp.statusCode).toBe(403);
+    expect(aeropay.refundCalls).toHaveLength(0);
+  });
+
+  it('parallel refunds cannot exceed the charge and splitting still needs an admin (M-7)', async () => {
+    const checkout = await settledCheckoutForAlice(app, aeropay);
+    const ownerToken = signTokenFor(app, { userId: SEED_IDS.user.mplsOwner, role: 'owner' });
+    const refundOf = (amountCents: number) =>
+      app.inject({
+        method: 'POST',
+        url: `/v1/vendor/orders/${checkout.order.id}/refund`,
+        headers: {
+          ...bearer(ownerToken),
+          'x-dispensary-id': SEED_IDS.dispensary.mpls,
+          'content-type': 'application/json',
+        },
+        payload: { amountCents, reasonCode: 'customer_request' },
+      });
+
+    // Two $40 refunds: each is under the limit, but the second pushes the
+    // cumulative total over it and must wait for an admin.
+    const first = await refundOf(4_000);
+    const second = await refundOf(4_000);
+    expect(first.json<RefundEnvelope>().refund.requiresAdminApproval).toBe(false);
+    expect(second.json<RefundEnvelope>().refund.requiresAdminApproval).toBe(true);
+
+    // Racing requests for the whole remaining charge: at most one fits.
+    const remaining = checkout.order.totalCents - 8_000;
+    const racers = await Promise.all([refundOf(remaining), refundOf(remaining)]);
+    const statuses = racers.map((r) => r.statusCode).sort();
+    expect(statuses).toEqual([201, 422]);
+    const [committed] = await getPool().sql.unsafe<Array<{ total: string }>>(
+      `SELECT COALESCE(SUM(amount_cents), 0)::text AS total FROM refunds
+       WHERE order_id = $1 AND status IN ('pending', 'completed')`,
+      [checkout.order.id],
+    );
+    expect(Number(committed?.total)).toBe(checkout.order.totalCents);
+  });
 });
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/** Poll an async condition — the payments listener runs post-commit. */
+async function waitFor<T>(probe: () => Promise<T | null>, timeoutMs = 5_000): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const value = await probe();
+    if (value !== null) return value;
+    if (Date.now() > deadline) throw new Error('waitFor: condition not met before timeout');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
 
 function assertRefundBalanced(rows: readonly LedgerRow[], expectedAmountCents: number): void {
   const debits = rows.reduce((acc, r) => acc + Number(r.debit_cents), 0);
@@ -395,6 +546,26 @@ async function settledCheckoutForAlice(
   app: NestFastifyApplication,
   aeropay: FakeAeropayClient,
 ): Promise<CheckoutBody> {
+  const body = await unsettledCheckoutForAlice(app);
+
+  // Settle through the real webhook so the payment_transactions row reads
+  // `settled` (the only state RefundsService treats as refundable here).
+  const envelope = settleEnvelope(`evt_settle_${body.order.id}`, body.paymentIntent.providerRef);
+  const settle = await app.inject({
+    method: 'POST',
+    url: '/v1/payment-methods/aeropay/webhook',
+    headers: { 'content-type': 'application/json', 'aeropay-signature': signWebhook(envelope) },
+    payload: envelope,
+  });
+  expect(settle.statusCode, settle.body).toBe(204);
+
+  // Silence the unused-aeropay-arg lint by reading the most recent
+  // createPayment so callers can additionally assert against it if needed.
+  expect(aeropay.createCalls.at(-1)?.orderRef).toBe(body.order.id);
+  return body;
+}
+
+async function unsettledCheckoutForAlice(app: NestFastifyApplication): Promise<CheckoutBody> {
   const token = signTokenFor(app, { userId: SEED_IDS.user.customer1, role: 'customer' });
 
   const cartCreate = await app.inject({
@@ -424,23 +595,7 @@ async function settledCheckoutForAlice(
     },
   });
   expect(checkout.statusCode, checkout.body).toBe(201);
-  const body = checkout.json<CheckoutBody>();
-
-  // Settle through the real webhook so the payment_transactions row reads
-  // `settled` (the only state RefundsService treats as refundable here).
-  const envelope = settleEnvelope(`evt_settle_${body.order.id}`, body.paymentIntent.providerRef);
-  const settle = await app.inject({
-    method: 'POST',
-    url: '/v1/payment-methods/aeropay/webhook',
-    headers: { 'content-type': 'application/json', 'aeropay-signature': signWebhook(envelope) },
-    payload: envelope,
-  });
-  expect(settle.statusCode, settle.body).toBe(204);
-
-  // Silence the unused-aeropay-arg lint by reading the most recent
-  // createPayment so callers can additionally assert against it if needed.
-  expect(aeropay.createCalls.at(-1)?.orderRef).toBe(body.order.id);
-  return body;
+  return checkout.json<CheckoutBody>();
 }
 
 async function fetchRefundLedger(orderId: string): Promise<readonly LedgerRow[]> {

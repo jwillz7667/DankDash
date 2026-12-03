@@ -74,12 +74,22 @@ export const paymentTransactions = pgTable(
     failedAt: timestamp('failed_at', { withTimezone: true, mode: 'date' }),
     canceledAt: timestamp('canceled_at', { withTimezone: true, mode: 'date' }),
     rawResponse: jsonb('raw_response'),
+    /**
+     * Ops review flag (0031). Raised when a payment fails after the vendor
+     * accepted the order, or when a settlement could not be distributed
+     * safely. Indexed partially so the review queue is a cheap scan.
+     */
+    reviewRequiredAt: timestamp('review_required_at', { withTimezone: true, mode: 'date' }),
+    reviewReason: text('review_reason'),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
   },
   (table) => [
     unique('payment_transactions_provider_ref_uq').on(table.provider, table.providerRef),
     index('payment_transactions_order_idx').on(table.orderId),
+    index('payment_transactions_review_idx')
+      .on(table.reviewRequiredAt)
+      .where(sql`${table.reviewRequiredAt} IS NOT NULL`),
   ],
 );
 
@@ -115,6 +125,9 @@ export const ledgerEntries = pgTable(
       .on(table.orderId)
       .where(sql`${table.orderId} IS NOT NULL`),
     index('ledger_account_idx').on(table.accountType, table.accountRef, table.occurredAt),
+    index('ledger_payout_idx')
+      .on(table.payoutId)
+      .where(sql`${table.payoutId} IS NOT NULL`),
   ],
 );
 
@@ -135,19 +148,37 @@ export const payouts = pgTable(
     initiatedAt: timestamp('initiated_at', { withTimezone: true, mode: 'date' }),
     completedAt: timestamp('completed_at', { withTimezone: true, mode: 'date' }),
     failureReason: text('failure_reason'),
+    /** Bank account of the first dispatch; retries reuse it (M-26, 0031). */
+    dispatchBankAccountRef: text('dispatch_bank_account_ref'),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
   },
   (table) => [
     index('payouts_recipient_idx').on(table.recipientType, table.recipientId, table.periodEnd),
     index('payouts_status_idx').on(table.status, table.scheduledFor),
-    unique('payouts_recipient_period_uq').on(
-      table.recipientType,
-      table.recipientId,
-      table.periodStart,
-      table.periodEnd,
-    ),
   ],
+);
+
+/**
+ * Which payout paid which ledger entry (0031). The payout job pays every
+ * unpaid entry for a recipient rather than a fixed day window, so a late
+ * settlement is paid by the next run and negative nets carry forward. The
+ * PRIMARY KEY on `ledger_entry_id` makes "paid at most once" a database
+ * guarantee; a failed payout deletes its rows so the entries become unpaid
+ * again. `ledger_entries` itself stays append-only.
+ */
+export const payoutLedgerAllocations = pgTable(
+  'payout_ledger_allocations',
+  {
+    ledgerEntryId: uuid('ledger_entry_id')
+      .primaryKey()
+      .references(() => ledgerEntries.id, { onDelete: 'restrict' }),
+    payoutId: uuid('payout_id')
+      .notNull()
+      .references(() => payouts.id, { onDelete: 'cascade' }),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
+  },
+  (table) => [index('payout_ledger_allocations_payout_idx').on(table.payoutId)],
 );
 
 export const refunds = pgTable(
@@ -168,6 +199,13 @@ export const refunds = pgTable(
     status: refundStatus('status').notNull().default('pending'),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
     completedAt: timestamp('completed_at', { withTimezone: true, mode: 'date' }),
+    /** Created by the failed-order reversal (H-10), not by staff (0031). */
+    automatic: boolean('automatic').notNull().default(false),
+    /**
+     * Set when a finalize reached the provider call (0031). A pending refund
+     * with this set was authorized and may be retried under `refund:<id>`.
+     */
+    finalizeAttemptedAt: timestamp('finalize_attempted_at', { withTimezone: true, mode: 'date' }),
   },
   (table) => [
     check('refunds_amount_positive', sql`${table.amountCents} > 0`),
@@ -176,6 +214,12 @@ export const refunds = pgTable(
       sql`${table.initiatedBy} != ${table.approvedBy} OR ${table.approvedBy} IS NULL`,
     ),
     index('refunds_order_idx').on(table.orderId),
+    uniqueIndex('refunds_one_open_automatic_uq')
+      .on(table.orderId)
+      .where(sql`${table.automatic} AND ${table.status} = 'pending'`),
+    index('refunds_pending_retry_idx')
+      .on(table.createdAt, table.id)
+      .where(sql`${table.status} = 'pending'`),
   ],
 );
 
@@ -187,5 +231,6 @@ export type LedgerEntry = typeof ledgerEntries.$inferSelect;
 export type NewLedgerEntry = typeof ledgerEntries.$inferInsert;
 export type Payout = typeof payouts.$inferSelect;
 export type NewPayout = typeof payouts.$inferInsert;
+export type PayoutLedgerAllocation = typeof payoutLedgerAllocations.$inferSelect;
 export type Refund = typeof refunds.$inferSelect;
 export type NewRefund = typeof refunds.$inferInsert;

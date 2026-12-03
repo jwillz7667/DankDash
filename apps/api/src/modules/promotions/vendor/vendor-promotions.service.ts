@@ -24,7 +24,8 @@
  * primary guard in the current single-role deployment.
  */
 import { sql, type Database } from '@dankdash/db';
-import { ConflictError, ForbiddenError, NotFoundError } from '@dankdash/types';
+import { maxDispensaryFundedDiscountCents } from '@dankdash/pricing';
+import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from '@dankdash/types';
 import { Injectable } from '@nestjs/common';
 import { projectPromo } from '../promo.mapper.js';
 import type { VendorContext } from '../../listings/vendor/vendor-context.types.js';
@@ -55,6 +56,7 @@ export class VendorPromotionsService {
 
   async create(ctx: VendorContext, body: CreatePromoRequest): Promise<PromoResponse> {
     assertManagerPlus(ctx);
+    assertWithinDispensaryFundingCap(body);
     return this.withScope(ctx, async ({ promoCodes }) => {
       const existing = await promoCodes.findByCode(body.code);
       if (existing !== null) {
@@ -127,5 +129,44 @@ function assertManagerPlus(ctx: VendorContext): void {
       dispensaryId: ctx.dispensaryId,
       staffRole: ctx.staffRole,
     });
+  }
+}
+
+/**
+ * Largest whole percent a dispensary can fund: 100% less the platform fee
+ * (85% at the current 15% rate). Derived from the pricing package so a rate
+ * change moves it automatically.
+ */
+const MAX_DISPENSARY_FUNDED_PERCENT = Math.floor(maxDispensaryFundedDiscountCents(10_000) / 100);
+
+/**
+ * A vendor promo is dispensary-funded, and the dispensary's settlement share
+ * is `subtotal - platform fee - discount`. A code that can push that below
+ * zero is refused at creation (H-13); evaluation applies the same cap per
+ * cart as the backstop.
+ *   - percent: at most MAX_DISPENSARY_FUNDED_PERCENT.
+ *   - fixed_amount: the minimum subtotal must be large enough that the fixed
+ *     discount fits under the cap on the smallest qualifying cart.
+ */
+function assertWithinDispensaryFundingCap(body: CreatePromoRequest): void {
+  if (body.type === 'percent' && body.value > MAX_DISPENSARY_FUNDED_PERCENT) {
+    throw new ValidationError(
+      `a dispensary-funded percent promo may not exceed ${String(MAX_DISPENSARY_FUNDED_PERCENT)}%`,
+      { field: 'value', maxPercent: MAX_DISPENSARY_FUNDED_PERCENT },
+    );
+  }
+  if (
+    body.type === 'fixed_amount' &&
+    body.value > maxDispensaryFundedDiscountCents(body.minSubtotalCents)
+  ) {
+    throw new ValidationError(
+      'the minimum subtotal is too low for this fixed discount: the discount may not exceed the ' +
+        'minimum subtotal less the platform fee',
+      {
+        field: 'minSubtotalCents',
+        valueCents: body.value,
+        maxDiscountForMinSubtotalCents: maxDispensaryFundedDiscountCents(body.minSubtotalCents),
+      },
+    );
   }
 }

@@ -1,4 +1,5 @@
-import { index, pgTable, text, timestamp } from 'drizzle-orm/pg-core';
+import { sql } from 'drizzle-orm';
+import { check, index, integer, pgTable, text, timestamp } from 'drizzle-orm/pg-core';
 
 /**
  * Idempotency record for inbound provider webhooks.
@@ -24,8 +25,26 @@ export const webhookEventsProcessed = pgTable(
       .notNull()
       .defaultNow(),
     expiresAt: timestamp('expires_at', { withTimezone: true, mode: 'date' }).notNull(),
+    /**
+     * Handler outcome (0031). `processing` while a delivery is being applied,
+     * `processed` once the handler returned, `failed` when it threw. Only a
+     * `processed` row (or a fresh `processing` claim) short-circuits a
+     * redelivery; `failed` and stale `processing` rows are reclaimed.
+     */
+    status: text('status', { enum: ['processing', 'processed', 'failed'] })
+      .notNull()
+      .default('processed'),
+    attempts: integer('attempts').notNull().default(1),
+    lastError: text('last_error'),
+    updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
   },
-  (table) => [index('webhook_events_processed_expires_at_idx').on(table.expiresAt)],
+  (table) => [
+    index('webhook_events_processed_expires_at_idx').on(table.expiresAt),
+    check(
+      'webhook_events_processed_status_chk',
+      sql`${table.status} IN ('processing', 'processed', 'failed')`,
+    ),
+  ],
 );
 
 export type WebhookEventProcessed = typeof webhookEventsProcessed.$inferSelect;

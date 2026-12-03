@@ -259,3 +259,52 @@ NULL`, `to_status order_status NOT NULL`, `restored_at timestamptz NOT NULL DEFA
   and the sealed `document_dob_value_enc`.
 - `fix/order-events` before or with driver-lifecycle (ledger above).
 - The iOS upload flow and `R2_PRIVATE_BUCKET_NAME` (driver documents above).
+
+## Payments (owner: payments)
+
+- `PaymentMethodsService.handlePaymentSettled(aeropayPaymentId: string, occurredAt: Date): Promise<void>`
+  is public. Payment status writes are forward-only compare-and-set (`initiated → authorized →
+settled → partially_refunded → refunded`; `initiated|authorized → failed|canceled`), so a row
+  inserted as `settled` can never be settled again. **Checkout must insert a sync-settled payment
+  as `authorized`** (with `authorizedAt`), commit, then call `handlePaymentSettled` so the
+  settlement ledger (distribution) is written under the payment row lock.
+- `PaymentMethodsService.settleAeropayPayment(aeropayPaymentId: string, occurredAt: Date): Promise<void>`
+  is a thin public alias of `handlePaymentSettled` (same lock, same forward-only CAS, same
+  ledger), matching the name checkout's `PaymentSettlementPort` uses. Payments owns
+  `apps/api/src/modules/payments/payment-methods.service.ts`: when merging the checkout work
+  package, keep payments' version of that file and drop checkout's own `settleAeropayPayment`
+  implementation there; checkout's port and call site need no change.
+- `POST /v1/vendor/orders/:id/refund` requires per-dispensary `staffRole` `manager` or `owner`
+  (budtenders get `403`). Response shape unchanged. The auto-approve limit applies to the order's
+  cumulative pending + completed refunds; pending refunds reserve budget.
+- Promo apply / checkout rejections for inactive, not-started, expired, other-dispensary and
+  not-applicable codes all return `422 PROMO_NOT_FOUND` "This promo code is not valid" (same as an
+  unknown code). `PROMO_MIN_SUBTOTAL`, `PROMO_EXHAUSTED`, `PROMO_ALREADY_USED` are unchanged.
+  `free_delivery` promos are rejected at creation (`422`) while the delivery fee is 0; vendor
+  percent promos are capped at 85 % and fixed promos at `minSubtotal − platform fee`.
+  **Portal work package:** the vendor promo form
+  (`apps/portal/src/lib/api/vendor-promotions.ts` and its form) still offers `free_delivery` and
+  percent values up to 100. It must drop `free_delivery`, cap percent at 85, and cap a fixed
+  amount at `minSubtotal − platform fee`, or those submissions get the 422 above.
+- `OrderTransitionedEvent` listeners owned by payments: failed terminal states (`canceled`,
+  `rejected`, `payment_failed`, `dispatch_failed`, `returned_to_store`) void or refund the payment;
+  `delivered` moves the order's driver earnings to the delivering driver (from the held account,
+  or from a driver who was assigned at settlement and later dropped the order). Promo redemptions are released for
+  `canceled`, `rejected`, `payment_failed`, `dispatch_failed`. All idempotent; a workers sweeper
+  (every 15 min) backstops missed events.
+- `payment_transactions.review_required_at` / `review_reason` (0031) flag payments needing ops
+  review (`payment_failed_after_accept`, `payment_failed_after_settle`,
+  `settlement_amount_mismatch`, `automatic_refund_rejected`), and the API or workers log an
+  `ALERT payment.<reason>` line for each.
+- Refund provider errors (H-10): only a definitive rejection (`PAYMENT_DECLINED`,
+  `PAYMENT_METHOD_INVALID`, `PAYMENT_AMOUNT_MISMATCH`; a 409/422 on a retried idempotency key does
+  not count) marks a refund `failed` (`402 PAYMENT_DECLINED`). A timeout or 5xx leaves it
+  `pending` (`502 PAYMENT_PROVIDER_UNAVAILABLE`, `details.refundStatus = 'pending'`); the workers
+  sweeper retries it under the same `refund:<id>` key. Refunds completed by the sweeper do not emit
+  the customer `RefundIssuedEvent` (workers have no in-process emitter). The failed-order
+  reversal keeps at most one open automatic refund per order (`refunds.automatic`, 0031) and never
+  creates a second one after a definitive rejection.
+- Payouts (M-26): `payouts.dispatch_bank_account_ref` (0031) pins the bank account of the first
+  dispatch; every retry of `payout:<id>` uses it. A `processing` payout that Aeropay reports as
+  unknown (404) past 24 h is marked `failed` with reason `reconciliation_orphan` but keeps its
+  ledger allocations (not re-paid) and logs `ALERT payout.reconcile_orphan` for ops.

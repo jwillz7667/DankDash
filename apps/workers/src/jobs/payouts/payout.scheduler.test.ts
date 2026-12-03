@@ -33,6 +33,7 @@ describe('schedulePayoutJob', () => {
       drivers: {} as never,
       ledger: {} as never,
       payouts: {} as never,
+      claimPayout: (() => Promise.resolve({ kind: 'nothing', netCents: 0 })) as never,
       aeropay: {} as never,
       logger: { error: vi.fn(), info: vi.fn(), warn: vi.fn(), child: () => ({}) } as never,
     };

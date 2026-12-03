@@ -59,6 +59,7 @@ import {
   DriverLocationHistoryRepository,
   DriverShiftsRepository,
   DriversRepository,
+  LedgerEntriesRepository,
   OrderEventsRepository,
   OrderInventoryRestorationsRepository,
   OrderItemsRepository,
@@ -396,8 +397,8 @@ const driverCashoutServiceProvider: FactoryProvider<DriverCashoutService> = {
     new DriverCashoutService(
       db,
       (scopedDb): DriverCashoutScopedRepos => ({
-        orders: new OrdersRepository(scopedDb),
         payouts: new PayoutsRepository(scopedDb),
+        ledger: new LedgerEntriesRepository(scopedDb),
       }),
       gateway,
     ),

@@ -45,6 +45,7 @@ function makePayout(overrides: Partial<Payout> = {}): Payout {
     initiatedAt: new Date('2026-05-18T08:00:00.000Z'),
     completedAt: new Date('2026-05-18T08:15:00.000Z'),
     failureReason: null,
+    dispatchBankAccountRef: null,
     createdAt: new Date('2026-05-18T08:00:00.000Z'),
     updatedAt: new Date('2026-05-18T08:15:00.000Z'),
   };

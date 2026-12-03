@@ -1,62 +1,98 @@
 /**
- * Daily payout job — Phase 6.6.
+ * Daily payout job.
  *
- * Scheduled at 03:00 America/Chicago (see payout.scheduler.ts). Walks the
- * previous Central calendar day's ledger, computes per-recipient net
- * earnings, and issues an Aeropay payout for each dispensary AND driver that
- * has a linked bank account on file. Drivers without a linked
- * `aeropay_account_ref` keep their earnings recorded as a `pending` payout
- * (owed, not lost) for instant cashout or out-of-band reconciliation.
+ * Scheduled at 03:00 America/Chicago (see payout.scheduler.ts). Pays every
+ * dispensary and driver their UNPAID ledger balance, then sweeps payouts left
+ * `pending` by an earlier crash.
  *
- * Why drive the math from the ledger and not from orders:
- *   - Ledger entries are written *only* on payment.settled, so they
- *     already exclude initiated / authorized / failed transactions.
- *   - The dispensary share is whatever Phase 6.4's settlement logic
- *     credited — including the discount-aware fix; the payout job
- *     doesn't need to re-derive splits.
- *   - Refunds that finalized in the same window debit `refund_reserve`
- *     (not the dispensary leg directly). Summing the dispensary credits
- *     gives the gross we owe before refund drawdown; the refund_reserve
- *     window debits represent the drawdown. Net payable = gross − reserve
- *     drawdown for that window.
+ * Why "unpaid entries" and not a day window (H-14, M-3, M-26, C-2):
+ *   - Settlement ledger entries carry the webhook's event time, and Aeropay
+ *     settles T+1..T+3 with retries. A window keyed on that time paid each
+ *     (recipient, day) once, so a settlement that arrived after the 03:00 run
+ *     for its day was never paid. Now each entry is allocated to the payout
+ *     that pays it (`payout_ledger_allocations`), and anything unallocated is
+ *     paid by the next run, whatever its date.
+ *   - Refund drawdowns (`refund_reserve` debits) and driver tip clawbacks net
+ *     against whatever is unpaid. A recipient whose unpaid entries net to <= 0
+ *     (a refund-only day) gets no payout; the entries stay unpaid and draw
+ *     down the next positive balance (carry-forward).
+ *   - A missed run needs no catch-up loop over periods: the next run finds
+ *     every entry the missed run would have paid.
+ *   - Driver instant cashouts write a ledger debit (see DriverCashoutService),
+ *     so the nightly driver payout pays earnings net of cashouts; the two can
+ *     no longer pay the same earnings twice. Both take the same recipient
+ *     lock.
  *
- * Idempotency — three layers:
- *   1. payouts UNIQUE (recipient_type, recipient_id, period_start, period_end)
- *      means a re-run for the same Central day cannot duplicate rows;
- *      PayoutsRepository.createIfAbsent surfaces "already existed".
- *   2. AeropayClient.createPayout takes an idempotencyKey we set to
- *      `payout:<payouts.id>`. Even if we crash between insert and
- *      upstream call and the next run re-attempts, Aeropay coalesces.
- *   3. We skip recipients with netCents <= 0 entirely — a fully-refunded
- *      day produces no row.
+ * Recipients without a linked bank account are skipped without creating a
+ * payout: their entries stay unpaid and are paid by the first run after they
+ * link a bank (the old job parked such drivers in `pending` rows nothing ever
+ * dispatched).
  *
- * Failure handling:
- *   - Aeropay 5xx / network → mark the row `failed` with the error
- *     message, keep going (one bad recipient must not block the rest).
- *   - Aeropay 2xx → mark `processing` with `aeropayPayoutRef` and
- *     `initiatedAt`; payout.paid / payout.failed webhooks (Phase 6.7)
- *     flip to `completed` / `failed`.
+ * Failure handling (M-26): every recipient is processed in its own try/catch,
+ * so one bad row never aborts the run. Dispatch:
+ *   - Aeropay 2xx → compare-and-set `pending → processing` with the upstream
+ *     ref; `payout.paid` / `payout.failed` webhooks (or the reconciliation
+ *     cron) finish it.
+ *   - Definitive rejection (402/404/422-class) → `failAndRelease`: the payout
+ *     fails and its entries become unpaid again for the next run.
+ *   - Indeterminate failure (timeout, 5xx) → the row stays `pending`. The
+ *     upstream may have created the payout, so releasing the entries could
+ *     pay them twice under a new key.
+ * The stale-pending sweep at the end of every run re-dispatches `pending`
+ * payouts older than {@link STALE_PENDING_MINUTES} with the SAME
+ * `payout:<id>` idempotency key and the same body (derived from the row), so a
+ * crash between `createPayout` succeeding and the status write is recovered
+ * by Aeropay coalescing the retry onto the original payout. It also
+ * dispatches driver cashouts created while the stub gateway was active and
+ * recipients that have since linked a bank. The sweep walks every page of the
+ * stale list (keyset cursor, capped at {@link MAX_STALE_PAGES}), so rows that
+ * stay pending cannot starve the rows behind them (Workers L1).
  *
- * The job is a single pure async function. The cron scheduler builds the
- * deps once, then calls runPayoutJob({ now: new Date(), deps }) on each
- * tick. Tests construct deps with in-memory fakes and a fixed clock.
+ * Same body on retry (M-26): before the first Aeropay call the bank account
+ * is pinned on the row (`dispatch_bank_account_ref`). Every later dispatch of
+ * that payout uses the pinned account, never the recipient's current one, so a
+ * re-linked bank cannot turn a retry into a different request under the same
+ * key. A payout that already carries a pinned account may have reached
+ * Aeropay before, so a 409/422 on it is treated as indeterminate (a possible
+ * idempotency conflict), not as a rejection that would fail and re-pay it.
+ *
+ * The job is a pure async function; the scheduler builds deps once and calls
+ * runPayoutJob({ now: new Date(), deps }). Tests use in-memory fakes.
  */
 import { type AeropayClient, type AeropayPayout } from '@dankdash/aeropay';
 import { type Logger } from '@dankdash/config';
 import {
+  isDefinitivePayoutRejection,
+  payoutUpstreamWindow,
   type DispensariesRepository,
   type DriversRepository,
   type LedgerEntriesRepository,
   type Payout,
+  type PayoutClaim,
+  type PayoutRecipient,
   type PayoutsRepository,
 } from '@dankdash/db';
-import { computePayoutPeriod, type PayoutPeriod } from './payout.period.js';
+
+/** A `pending` payout older than this is considered abandoned and re-dispatched. */
+export const STALE_PENDING_MINUTES = 30;
+/** Page size and page cap for the stale-pending sweep. */
+export const STALE_PENDING_PAGE_SIZE = 200;
+export const MAX_STALE_PAGES = 50;
 
 export interface PayoutJobDeps {
-  readonly dispensaries: DispensariesRepository;
+  readonly dispensaries: Pick<DispensariesRepository, 'findById'>;
   readonly drivers: Pick<DriversRepository, 'findByUserId'>;
-  readonly payouts: PayoutsRepository;
-  readonly ledger: LedgerEntriesRepository;
+  readonly payouts: Pick<
+    PayoutsRepository,
+    'listStalePending' | 'transitionStatus' | 'failAndRelease' | 'pinDispatchBankAccount'
+  >;
+  readonly ledger: Pick<LedgerEntriesRepository, 'listRecipientsWithUnpaidEntries'>;
+  /** `claimUnpaidEntriesForPayout` bound to the pool (a transaction per call). */
+  readonly claimPayout: (input: {
+    readonly recipientType: PayoutRecipient;
+    readonly recipientId: string;
+    readonly now: Date;
+  }) => Promise<PayoutClaim>;
   readonly aeropay: Pick<AeropayClient, 'createPayout'>;
   readonly logger: Logger;
 }
@@ -66,319 +102,237 @@ export interface PayoutJobInput {
   readonly deps: PayoutJobDeps;
 }
 
+export interface RecipientTally {
+  readonly dispatched: number;
+  readonly failed: number;
+  readonly pendingRetry: number;
+  readonly skippedNoBank: number;
+  readonly carriedForward: number;
+  readonly errors: number;
+}
+
 export interface PayoutJobSummary {
-  readonly periodStartDate: string;
-  readonly periodEndDate: string;
-  readonly dispensariesProcessed: number;
-  readonly dispensariesSkippedNoEarnings: number;
-  readonly dispensariesSkippedNoBank: number;
-  readonly dispensariesAlreadyPaid: number;
-  readonly dispensariesDispatched: number;
-  readonly dispensariesFailed: number;
-  readonly driversProcessed: number;
-  readonly driversSkippedNoEarnings: number;
-  readonly driversPendingBank: number;
-  readonly driversAlreadyPaid: number;
-  readonly driversDispatched: number;
-  readonly driversFailed: number;
+  readonly dispensaries: RecipientTally;
+  readonly drivers: RecipientTally;
+  readonly stalePending: {
+    readonly scanned: number;
+    readonly dispatched: number;
+    readonly failed: number;
+    readonly stillPending: number;
+    readonly errors: number;
+  };
+}
+
+type RecipientOutcome =
+  | 'dispatched'
+  | 'failed'
+  | 'pendingRetry'
+  | 'skippedNoBank'
+  | 'carriedForward';
+
+type DispatchOutcome = 'dispatched' | 'failed' | 'pendingRetry';
+
+interface MutableTally {
+  dispatched: number;
+  failed: number;
+  pendingRetry: number;
+  skippedNoBank: number;
+  carriedForward: number;
+  errors: number;
+}
+
+function emptyTally(): MutableTally {
+  return {
+    dispatched: 0,
+    failed: 0,
+    pendingRetry: 0,
+    skippedNoBank: 0,
+    carriedForward: 0,
+    errors: 0,
+  };
 }
 
 export async function runPayoutJob(input: PayoutJobInput): Promise<PayoutJobSummary> {
-  const period = computePayoutPeriod(input.now);
-  const log = input.deps.logger.child({
-    job: 'payout',
-    periodStart: period.periodStartDateStr,
-    periodEnd: period.periodEndDateStr,
-  });
+  const { now, deps } = input;
+  const log = deps.logger.child({ job: 'payout' });
   log.info('payout job started');
 
-  const dispensarySummary = await runDispensaryPayouts(input.deps, period, log);
-  const driverSummary = await runDriverPayouts(input.deps, period, log);
+  const tallies: Record<PayoutRecipient, MutableTally> = {
+    dispensary: emptyTally(),
+    driver: emptyTally(),
+  };
+  const recipients = await deps.ledger.listRecipientsWithUnpaidEntries();
+  for (const recipient of recipients) {
+    const tally = tallies[recipient.recipientType];
+    try {
+      const outcome = await payRecipient(deps, recipient, now, log);
+      tally[outcome] += 1;
+    } catch (err) {
+      tally.errors += 1;
+      log.error(
+        {
+          recipientType: recipient.recipientType,
+          recipientId: recipient.recipientId,
+          err: err instanceof Error ? err.message : String(err),
+        },
+        'payout for recipient failed — continuing with the next recipient',
+      );
+    }
+  }
 
+  const stalePending = await sweepStalePending(deps, now, log);
   const summary: PayoutJobSummary = {
-    periodStartDate: period.periodStartDateStr,
-    periodEndDate: period.periodEndDateStr,
-    ...dispensarySummary,
-    ...driverSummary,
+    dispensaries: tallies.dispensary,
+    drivers: tallies.driver,
+    stalePending,
   };
   log.info({ summary }, 'payout job completed');
   return summary;
 }
 
-interface DispensarySummary {
-  readonly dispensariesProcessed: number;
-  readonly dispensariesSkippedNoEarnings: number;
-  readonly dispensariesSkippedNoBank: number;
-  readonly dispensariesAlreadyPaid: number;
-  readonly dispensariesDispatched: number;
-  readonly dispensariesFailed: number;
+async function resolveBankAccount(
+  deps: PayoutJobDeps,
+  recipientType: PayoutRecipient,
+  recipientId: string,
+): Promise<string | null> {
+  if (recipientType === 'dispensary') {
+    const dispensary = await deps.dispensaries.findById(recipientId);
+    return dispensary?.aeropayAccountRef ?? null;
+  }
+  const driver = await deps.drivers.findByUserId(recipientId);
+  return driver?.aeropayAccountRef ?? null;
 }
 
-async function runDispensaryPayouts(
+async function payRecipient(
   deps: PayoutJobDeps,
-  period: PayoutPeriod,
+  recipient: { readonly recipientType: PayoutRecipient; readonly recipientId: string },
+  now: Date,
   log: Logger,
-): Promise<DispensarySummary> {
-  // Pull gross dispensary credits in the window, then net out refund_reserve
-  // drawdowns scoped to the same dispensary. Two separate queries — one
-  // group-by per accountType — keeps the SQL simple and lets each set live
-  // on its own index. The merge in code is O(n) on the smaller of the two.
-  const [grossRows, drawdownRows] = await Promise.all([
-    deps.ledger.netByAccountRefInWindow('dispensary', period.periodStartUtc, period.periodEndUtc),
-    deps.ledger.netByAccountRefInWindow(
-      'refund_reserve',
-      period.periodStartUtc,
-      period.periodEndUtc,
-    ),
-  ]);
-
-  // refund_reserve net is (debits − credits): refunds DR the reserve so a
-  // positive value here means "$X owed back to customers in this window."
-  // Dispensary gross was credited (CR), so for that accountType the
-  // repo's `credits − debits` arithmetic is the right sign already.
-  const drawdownByDispensary = new Map<string, number>(
-    drawdownRows.map((row) => [row.accountRef, -row.netCents]),
+): Promise<RecipientOutcome> {
+  const bankAccountId = await resolveBankAccount(
+    deps,
+    recipient.recipientType,
+    recipient.recipientId,
   );
-
-  let processed = 0;
-  let skippedNoEarnings = 0;
-  let skippedNoBank = 0;
-  let alreadyPaid = 0;
-  let dispatched = 0;
-  let failed = 0;
-
-  for (const row of grossRows) {
-    const drawdown = drawdownByDispensary.get(row.accountRef) ?? 0;
-    const netCents = row.netCents - drawdown;
-    if (netCents <= 0) {
-      skippedNoEarnings += 1;
-      log.info(
-        { dispensaryId: row.accountRef, grossCents: row.netCents, drawdownCents: drawdown },
-        'dispensary payout skipped — net non-positive',
-      );
-      continue;
-    }
-    processed += 1;
-
-    const dispensary = await deps.dispensaries.findById(row.accountRef);
-    if (dispensary === null) {
-      // A ledger entry exists for a dispensaryId with no matching row.
-      // Treat as a hard data-integrity problem; record a failed payout so
-      // ops can see it but keep going.
-      failed += 1;
-      const placeholder = await deps.payouts.createIfAbsent({
-        recipientType: 'dispensary',
-        recipientId: row.accountRef,
-        periodStart: period.periodStartDateStr,
-        periodEnd: period.periodEndDateStr,
-        grossCents: row.netCents,
-        feesCents: 0,
-        netCents,
-        status: 'failed',
-        scheduledFor: period.periodEndDateStr,
-        failureReason: 'dispensary row not found',
-      });
-      log.error(
-        { dispensaryId: row.accountRef, payoutId: placeholder.payout.id },
-        'dispensary not found for payout',
-      );
-      continue;
-    }
-
-    const { payout, created } = await deps.payouts.createIfAbsent({
-      recipientType: 'dispensary',
-      recipientId: dispensary.id,
-      periodStart: period.periodStartDateStr,
-      periodEnd: period.periodEndDateStr,
-      grossCents: row.netCents,
-      feesCents: 0,
-      netCents,
-      status: 'pending',
-      scheduledFor: period.periodEndDateStr,
-    });
-
-    if (!created) {
-      alreadyPaid += 1;
-      log.info(
-        { dispensaryId: dispensary.id, payoutId: payout.id, status: payout.status },
-        'dispensary payout already exists — skipping dispatch',
-      );
-      continue;
-    }
-
-    if (dispensary.aeropayAccountRef === null) {
-      skippedNoBank += 1;
-      await deps.payouts.updateStatus(payout.id, 'failed', {
-        failureReason: 'dispensary_bank_account_not_linked',
-      });
-      log.warn(
-        { dispensaryId: dispensary.id, payoutId: payout.id },
-        'dispensary payout failed — no Aeropay account on file',
-      );
-      continue;
-    }
-
-    const dispatchOutcome = await dispatchPayout(
-      deps,
-      payout,
-      period,
-      dispensary.aeropayAccountRef,
+  if (bankAccountId === null) {
+    log.warn(
+      { recipientType: recipient.recipientType, recipientId: recipient.recipientId },
+      'payout skipped — no Aeropay bank account on file; earnings stay unpaid until linked',
     );
-    if (dispatchOutcome === 'ok') {
-      dispatched += 1;
-    } else {
-      failed += 1;
-    }
+    return 'skippedNoBank';
   }
 
-  return {
-    dispensariesProcessed: processed,
-    dispensariesSkippedNoEarnings: skippedNoEarnings,
-    dispensariesSkippedNoBank: skippedNoBank,
-    dispensariesAlreadyPaid: alreadyPaid,
-    dispensariesDispatched: dispatched,
-    dispensariesFailed: failed,
-  };
-}
-
-interface DriverSummary {
-  readonly driversProcessed: number;
-  readonly driversSkippedNoEarnings: number;
-  readonly driversPendingBank: number;
-  readonly driversAlreadyPaid: number;
-  readonly driversDispatched: number;
-  readonly driversFailed: number;
-}
-
-async function runDriverPayouts(
-  deps: PayoutJobDeps,
-  period: PayoutPeriod,
-  log: Logger,
-): Promise<DriverSummary> {
-  // `orders.driver_id` references `users.id`, and the settlement ledger
-  // credits the `driver` account with that same id, so `row.accountRef` here
-  // is a driver's `users.id` — exactly the key `drivers.findByUserId` and the
-  // `driver:<userId>` recipient ref use.
-  const driverRows = await deps.ledger.netByAccountRefInWindow(
-    'driver',
-    period.periodStartUtc,
-    period.periodEndUtc,
-  );
-
-  let processed = 0;
-  let skippedNoEarnings = 0;
-  let pendingBank = 0;
-  let alreadyPaid = 0;
-  let dispatched = 0;
-  let failed = 0;
-
-  for (const row of driverRows) {
-    if (row.netCents <= 0) {
-      skippedNoEarnings += 1;
-      continue;
-    }
-    processed += 1;
-
-    const { payout, created } = await deps.payouts.createIfAbsent({
-      recipientType: 'driver',
-      recipientId: row.accountRef,
-      periodStart: period.periodStartDateStr,
-      periodEnd: period.periodEndDateStr,
-      grossCents: row.netCents,
-      feesCents: 0,
-      netCents: row.netCents,
-      status: 'pending',
-      scheduledFor: period.periodEndDateStr,
-    });
-
-    if (!created) {
-      alreadyPaid += 1;
-      log.info(
-        { driverId: row.accountRef, payoutId: payout.id, status: payout.status },
-        'driver payout already exists — skipping dispatch',
-      );
-      continue;
-    }
-
-    // A driver without a linked Aeropay bank account keeps the row `pending`
-    // (not `failed`): the earnings are real and owed — the driver can link a
-    // bank and instant-cash-out, or an out-of-band reconciliation dispatches
-    // it later. Uniqueness prevents tomorrow's run from duplicating.
-    const driver = await deps.drivers.findByUserId(row.accountRef);
-    const bankAccountRef = driver?.aeropayAccountRef ?? null;
-    if (bankAccountRef === null) {
-      pendingBank += 1;
-      log.info(
-        { driverId: row.accountRef, payoutId: payout.id, netCents: row.netCents },
-        'driver payout recorded pending — no Aeropay account on file',
-      );
-      continue;
-    }
-
-    const dispatchOutcome = await dispatchPayout(deps, payout, period, bankAccountRef);
-    if (dispatchOutcome === 'ok') {
-      dispatched += 1;
-    } else {
-      failed += 1;
-    }
+  const claim = await deps.claimPayout({ ...recipient, now });
+  if (claim.kind === 'nothing') {
+    log.info(
+      {
+        recipientType: recipient.recipientType,
+        recipientId: recipient.recipientId,
+        netCents: claim.netCents,
+      },
+      'payout skipped — unpaid balance is not positive; carried forward',
+    );
+    return 'carriedForward';
   }
-
-  return {
-    driversProcessed: processed,
-    driversSkippedNoEarnings: skippedNoEarnings,
-    driversPendingBank: pendingBank,
-    driversAlreadyPaid: alreadyPaid,
-    driversDispatched: dispatched,
-    driversFailed: failed,
-  };
+  return dispatchPayout(deps, claim.payout, bankAccountId, now, log);
 }
-
-type DispatchOutcome = 'ok' | 'failed';
 
 async function dispatchPayout(
   deps: PayoutJobDeps,
   payout: Payout,
-  period: PayoutPeriod,
   bankAccountId: string,
+  now: Date,
+  log: Logger,
 ): Promise<DispatchOutcome> {
+  const context = {
+    payoutId: payout.id,
+    recipientType: payout.recipientType,
+    recipientId: payout.recipientId,
+    netCents: payout.netCents,
+  };
+  // A pinned account means an earlier attempt may have sent this key.
+  const retriedKey = payout.dispatchBankAccountRef !== null;
+  const pinned = await deps.payouts.pinDispatchBankAccount(payout.id, bankAccountId);
+  if (pinned === null) {
+    log.warn(context, 'payout left pending before dispatch — another writer owns it');
+    return 'pendingRetry';
+  }
+  const pinnedBank = pinned.dispatchBankAccountRef ?? bankAccountId;
   let upstream: AeropayPayout;
   try {
     upstream = await deps.aeropay.createPayout({
-      bankAccountId,
+      bankAccountId: pinnedBank,
       amountCents: payout.netCents,
       recipientRef: `${payout.recipientType}:${payout.recipientId}`,
-      periodStart: period.periodStartUtc,
-      periodEnd: period.periodEndUtc,
+      ...payoutUpstreamWindow(payout),
       idempotencyKey: `payout:${payout.id}`,
     });
-  } catch (cause) {
-    const reason = cause instanceof Error ? cause.message : 'unknown Aeropay error';
-    await deps.payouts.updateStatus(payout.id, 'failed', { failureReason: reason });
-    deps.logger.error(
-      {
-        payoutId: payout.id,
-        recipientType: payout.recipientType,
-        recipientId: payout.recipientId,
-        error: reason,
-      },
-      'aeropay createPayout failed',
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : 'unknown Aeropay error';
+    if (isDefinitivePayoutRejection(err, { retriedKey })) {
+      await deps.payouts.failAndRelease(payout.id, ['pending'], reason);
+      log.error({ ...context, error: reason }, 'aeropay rejected payout — failed and released');
+      return 'failed';
+    }
+    log.warn(
+      { ...context, error: reason, retriedKey },
+      'aeropay createPayout indeterminate — left pending for the stale-pending sweep',
     );
-    return 'failed';
+    return 'pendingRetry';
   }
 
-  await deps.payouts.updateStatus(payout.id, 'processing', {
+  const moved = await deps.payouts.transitionStatus(payout.id, ['pending'], 'processing', {
     aeropayPayoutRef: upstream.id,
-    initiatedAt: new Date(),
+    initiatedAt: now,
   });
-  deps.logger.info(
-    {
-      payoutId: payout.id,
-      recipientType: payout.recipientType,
-      recipientId: payout.recipientId,
-      aeropayPayoutRef: upstream.id,
-      netCents: payout.netCents,
-    },
-    'aeropay payout dispatched',
-  );
-  return 'ok';
+  if (moved === null) {
+    log.warn(
+      { ...context, aeropayPayoutRef: upstream.id },
+      'payout moved out of pending before the dispatch could record it',
+    );
+  } else {
+    log.info({ ...context, aeropayPayoutRef: upstream.id }, 'aeropay payout dispatched');
+  }
+  return 'dispatched';
+}
+
+async function sweepStalePending(
+  deps: PayoutJobDeps,
+  now: Date,
+  log: Logger,
+): Promise<PayoutJobSummary['stalePending']> {
+  const cutoff = new Date(now.getTime() - STALE_PENDING_MINUTES * 60_000);
+  const tally = { scanned: 0, dispatched: 0, failed: 0, stillPending: 0, errors: 0 };
+  let after: Payout | null = null;
+  for (let page = 0; page < MAX_STALE_PAGES; page += 1) {
+    const rows = await deps.payouts.listStalePending(cutoff, STALE_PENDING_PAGE_SIZE, after);
+    for (const payout of rows) {
+      tally.scanned += 1;
+      try {
+        // A pinned account is what the first attempt used; reuse it even if
+        // the recipient has since re-linked or unlinked a bank.
+        const bankAccountId =
+          payout.dispatchBankAccountRef ??
+          (await resolveBankAccount(deps, payout.recipientType, payout.recipientId));
+        if (bankAccountId === null) {
+          tally.stillPending += 1;
+          continue;
+        }
+        const outcome = await dispatchPayout(deps, payout, bankAccountId, now, log);
+        if (outcome === 'dispatched') tally.dispatched += 1;
+        else if (outcome === 'failed') tally.failed += 1;
+        else tally.stillPending += 1;
+      } catch (err) {
+        tally.errors += 1;
+        log.error(
+          { payoutId: payout.id, err: err instanceof Error ? err.message : String(err) },
+          'stale pending payout re-dispatch failed',
+        );
+      }
+    }
+    const last = rows[rows.length - 1];
+    if (last === undefined || rows.length < STALE_PENDING_PAGE_SIZE) break;
+    after = last;
+  }
+  return tally;
 }

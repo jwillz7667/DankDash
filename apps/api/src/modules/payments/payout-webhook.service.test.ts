@@ -41,6 +41,7 @@ function makePayout(overrides: Partial<Payout> = {}): Payout {
     initiatedAt: new Date('2026-05-05T09:00:00.000Z'),
     completedAt: null,
     failureReason: null,
+    dispatchBankAccountRef: null,
     createdAt: new Date('2026-05-05T09:00:00.000Z'),
     updatedAt: new Date('2026-05-05T09:00:00.000Z'),
     ...overrides,
@@ -55,15 +56,39 @@ class FakePayoutsRepo {
     return Promise.resolve(this.rows.find((r) => r.aeropayPayoutRef === ref) ?? null);
   };
 
-  updateStatus = (
+  releasedPayoutIds: string[] = [];
+  /** Simulates a concurrent writer moving the row between read and CAS. */
+  loseNextCas = false;
+
+  transitionStatus = (
     id: string,
+    from: readonly PayoutStatus[],
     status: PayoutStatus,
     patch: StatusPatch = {},
   ): Promise<Payout | null> => {
-    this.updateCalls.push({ id, status, patch });
     const row = this.rows.find((r) => r.id === id);
-    if (row === undefined) return Promise.resolve(null);
+    if (row === undefined || this.loseNextCas || !from.includes(row.status)) {
+      this.loseNextCas = false;
+      return Promise.resolve(null);
+    }
+    this.updateCalls.push({ id, status, patch });
     row.status = status;
+    return Promise.resolve(row);
+  };
+
+  failAndRelease = (
+    id: string,
+    from: readonly PayoutStatus[],
+    failureReason: string,
+  ): Promise<Payout | null> => {
+    const row = this.rows.find((r) => r.id === id);
+    if (row === undefined || this.loseNextCas || !from.includes(row.status)) {
+      this.loseNextCas = false;
+      return Promise.resolve(null);
+    }
+    this.updateCalls.push({ id, status: 'failed', patch: { failureReason } });
+    this.releasedPayoutIds.push(id);
+    row.status = 'failed';
     return Promise.resolve(row);
   };
 }
@@ -84,6 +109,16 @@ describe('PayoutWebhookService.applyPaid', () => {
     expect(repo.updateCalls).toEqual([
       { id: PAYOUT_ID, status: 'completed', patch: { completedAt: OCCURRED_AT } },
     ]);
+  });
+
+  it('does not write when a concurrent writer moved the row first (CAS lost)', async () => {
+    const { service, repo } = build();
+    repo.rows.push(makePayout({ status: 'processing' }));
+    repo.loseNextCas = true;
+
+    await service.applyPaid(AEROPAY_PAYOUT_REF, OCCURRED_AT);
+
+    expect(repo.updateCalls).toHaveLength(0);
   });
 
   it('is a no-op on replay when the payout is already completed', async () => {
@@ -125,6 +160,19 @@ describe('PayoutWebhookService.applyFailed', () => {
     expect(repo.updateCalls).toEqual([
       { id: PAYOUT_ID, status: 'failed', patch: { failureReason: 'bank_account_closed' } },
     ]);
+    // The failed payout's ledger entries are released for the next run.
+    expect(repo.releasedPayoutIds).toEqual([PAYOUT_ID]);
+  });
+
+  it('does nothing when the reconciliation cron moved the row first (CAS lost)', async () => {
+    const { service, repo } = build();
+    repo.rows.push(makePayout({ status: 'processing' }));
+    repo.loseNextCas = true;
+
+    await service.applyFailed(AEROPAY_PAYOUT_REF, {});
+
+    expect(repo.updateCalls).toHaveLength(0);
+    expect(repo.releasedPayoutIds).toHaveLength(0);
   });
 
   it('records a stable fallback reason when the envelope carries none', async () => {

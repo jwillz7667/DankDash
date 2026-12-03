@@ -672,6 +672,9 @@ importers:
       '@dankdash/config':
         specifier: workspace:^
         version: link:../config
+      '@dankdash/pricing':
+        specifier: workspace:^
+        version: link:../pricing
       '@dankdash/types':
         specifier: workspace:^
         version: link:../types
@@ -957,6 +960,9 @@ importers:
 
   packages/promotions:
     dependencies:
+      '@dankdash/pricing':
+        specifier: workspace:*
+        version: link:../pricing
       decimal.js:
         specifier: ^10.6.0
         version: 10.6.0

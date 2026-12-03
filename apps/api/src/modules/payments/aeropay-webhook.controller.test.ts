@@ -3,9 +3,10 @@
  *
  * The controller is the auth boundary for Aeropay-driven events: it
  * (1) reads the raw body, (2) extracts the Aeropay-Signature header,
- * (3) hands both off to the verifier, (4) records an idempotency row
- * keyed by Aeropay's event id, and (5) forwards the verified outcome
- * to PaymentMethodsService — or returns silently on a replay.
+ * (3) hands both off to the verifier, (4) claims an idempotency row
+ * keyed by Aeropay's event id, (5) forwards the verified outcome to
+ * PaymentMethodsService — or returns silently on a replay — and (6) records
+ * the handler outcome so a failed delivery is reprocessed on retry.
  *
  * These tests pin every branch on the pre-verifier path, the dedup
  * fork (first delivery vs replay), and the happy-path forward.
@@ -34,30 +35,38 @@ class FakeVerifier implements AeropayWebhookVerifierLike {
 
 class FakeService {
   calls: AeropayWebhookOutcome[] = [];
+  failNext: Error | null = null;
   applyWebhook = (outcome: AeropayWebhookOutcome): Promise<void> => {
     this.calls.push(outcome);
+    if (this.failNext !== null) {
+      const err = this.failNext;
+      this.failNext = null;
+      return Promise.reject(err);
+    }
     return Promise.resolve();
   };
 }
 
-interface RecordIfAbsentInput {
+interface ClaimInput {
   readonly eventId: string;
   readonly provider: string;
   readonly eventType: string;
   readonly expiresAt: Date;
+  readonly staleAfterMs: number;
 }
 
+/** Models the claim / markProcessed / markFailed state machine of the real repo. */
 class FakeWebhookEventsRepo {
-  calls: RecordIfAbsentInput[] = [];
+  calls: ClaimInput[] = [];
   seen = new Map<string, WebhookEventProcessed>();
 
-  recordIfAbsent = (
-    input: RecordIfAbsentInput,
-  ): Promise<{ readonly recorded: boolean; readonly existing: WebhookEventProcessed | null }> => {
+  claim = (
+    input: ClaimInput,
+  ): Promise<{ readonly claimed: boolean; readonly existing: WebhookEventProcessed | null }> => {
     this.calls.push(input);
     const existing = this.seen.get(input.eventId);
-    if (existing !== undefined) {
-      return Promise.resolve({ recorded: false, existing });
+    if (existing !== undefined && existing.status !== 'failed') {
+      return Promise.resolve({ claimed: false, existing });
     }
     const row: WebhookEventProcessed = {
       eventId: input.eventId,
@@ -65,9 +74,25 @@ class FakeWebhookEventsRepo {
       eventType: input.eventType,
       receivedAt: new Date(),
       expiresAt: input.expiresAt,
+      status: 'processing',
+      attempts: (existing?.attempts ?? 0) + 1,
+      lastError: null,
+      updatedAt: new Date(),
     };
     this.seen.set(input.eventId, row);
-    return Promise.resolve({ recorded: true, existing: null });
+    return Promise.resolve({ claimed: true, existing: null });
+  };
+
+  markProcessed = (eventId: string): Promise<void> => {
+    const row = this.seen.get(eventId);
+    if (row !== undefined) this.seen.set(eventId, { ...row, status: 'processed' });
+    return Promise.resolve();
+  };
+
+  markFailed = (eventId: string, error: string): Promise<void> => {
+    const row = this.seen.get(eventId);
+    if (row !== undefined) this.seen.set(eventId, { ...row, status: 'failed', lastError: error });
+    return Promise.resolve();
   };
 }
 
@@ -190,6 +215,50 @@ describe('AeropayWebhookController', () => {
     expect(webhookEvents.calls).toHaveLength(2);
     expect(service.calls).toHaveLength(1);
     expect(service.calls[0]?.eventId).toBe('evt_dup');
+  });
+
+  it('reprocesses an event whose first handler attempt threw (H-11)', async () => {
+    const { controller, verifier, service, webhookEvents } = build();
+    const raw = Buffer.from('{"id":"evt_retry"}', 'utf8');
+    verifier.nextOutcome = {
+      type: 'payment.settled',
+      eventId: 'evt_retry',
+      objectId: 'pay_1',
+      occurredAt: new Date('2026-05-01T00:00:00.000Z'),
+      raw: {},
+    };
+    service.failNext = new Error('db blip');
+
+    await expect(controller.webhook(makeRequest(raw, 't=1,v1=a'))).rejects.toThrow('db blip');
+    expect(webhookEvents.seen.get('evt_retry')?.status).toBe('failed');
+
+    // Aeropay retries: the failed claim is reclaimed and the handler runs again.
+    await controller.webhook(makeRequest(raw, 't=2,v1=b'));
+    expect(service.calls).toHaveLength(2);
+    expect(webhookEvents.seen.get('evt_retry')).toMatchObject({ status: 'processed', attempts: 2 });
+
+    // A third delivery after success is a plain replay.
+    await controller.webhook(makeRequest(raw, 't=3,v1=c'));
+    expect(service.calls).toHaveLength(2);
+  });
+
+  it('still rethrows the handler error when recording the failure also fails', async () => {
+    const { controller, verifier, service, webhookEvents } = build();
+    verifier.nextOutcome = {
+      type: 'payment.settled',
+      eventId: 'evt_double_fault',
+      objectId: 'pay_2',
+      occurredAt: new Date('2026-05-01T00:00:00.000Z'),
+      raw: {},
+    };
+    service.failNext = new Error('handler down');
+    webhookEvents.markFailed = (): Promise<void> => Promise.reject(new Error('db down'));
+
+    await expect(controller.webhook(makeRequest(Buffer.from('{}'), 't=1,v1=a'))).rejects.toThrow(
+      'handler down',
+    );
+    // Left in processing: the stale-claim rule reclaims it later.
+    expect(webhookEvents.seen.get('evt_double_fault')?.status).toBe('processing');
   });
 
   it('records ignored events under their event name so unknown replays still dedup', async () => {

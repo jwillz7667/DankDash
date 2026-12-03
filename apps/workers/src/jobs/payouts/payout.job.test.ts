@@ -1,637 +1,402 @@
 /**
- * runPayoutJob unit tests. Exercises every branch of the dispensary +
- * driver paths with in-memory fakes:
+ * runPayoutJob unit tests (C-2, H-14, M-3, M-26).
  *
- *   - Dispensary path: skip net-zero, skip net-negative-after-refund,
- *     skip no-bank, skip already-paid (idempotent), dispatch happy path,
- *     failed-Aeropay path, missing-dispensary-row path.
- *   - Driver path: skip net-zero, record pending (no linked bank),
- *     dispatch happy path (linked bank), failed-Aeropay path, already-paid
- *     idempotency.
- *   - Refund drawdown math: dispensary gross 10000 − reserve 3000 = 7000
- *     payout.
- *   - End-to-end shape: summary counts match what the fakes saw.
- *
- * The fakes only stub the methods the job actually calls. Each fake
- * surfaces a `calls` array so test assertions can pin order and shape.
+ * In-memory fakes model the unpaid-ledger claim: `claimPayout` returns a
+ * created payout or "nothing" per recipient. The real allocation / locking SQL
+ * is covered by apps/workers/test/integration/payouts.job.test.ts and the db
+ * integration suite.
  */
 import { type AeropayPayout, type CreatePayoutInput } from '@dankdash/aeropay';
 import { type Logger } from '@dankdash/config';
 import {
   type Dispensary,
-  type LedgerAccountType,
-  type NewPayout,
+  type Driver,
   type Payout,
+  type PayoutClaim,
+  type PayoutRecipient,
   type PayoutStatus,
 } from '@dankdash/db';
-import { RepositoryError } from '@dankdash/types';
+import { ExternalServiceError, PaymentError } from '@dankdash/types';
 import { describe, expect, it } from 'vitest';
-import { runPayoutJob, type PayoutJobDeps } from './payout.job.js';
+import {
+  STALE_PENDING_MINUTES,
+  STALE_PENDING_PAGE_SIZE,
+  runPayoutJob,
+  type PayoutJobDeps,
+} from './payout.job.js';
 
 const NOW = new Date('2026-05-18T08:00:00.000Z'); // 03:00 CDT
-const PERIOD_START_DATE = '2026-05-17';
-const PERIOD_END_DATE = '2026-05-18';
-const PERIOD_START_UTC = new Date('2026-05-17T05:00:00.000Z');
-const PERIOD_END_UTC = new Date('2026-05-18T05:00:00.000Z');
-
 const DISP_A = '01935f3d-0000-7000-8000-0000000000a1';
-const DISP_B = '01935f3d-0000-7000-8000-0000000000a2';
-const DISP_C_NO_BANK = '01935f3d-0000-7000-8000-0000000000a3';
-const DISP_D_GHOST = '01935f3d-0000-7000-8000-0000000000a4';
+const DISP_NO_BANK = '01935f3d-0000-7000-8000-0000000000a3';
 const DRIVER_1 = '01935f3d-0000-7000-8000-0000000000d1';
-const DRIVER_2 = '01935f3d-0000-7000-8000-0000000000d2';
 
-function makeDispensary(overrides: Partial<Dispensary>): Dispensary {
+function makePayout(overrides: Partial<Payout>): Payout {
   return {
-    id: 'placeholder',
-    legalName: 'Test Co LLC',
-    dba: null,
-    licenseNumber: 'L-0001',
-    licenseType: 'retailer',
-    licenseIssuedAt: '2026-01-01',
-    licenseExpiresAt: '2027-01-01',
-    metrcFacilityId: null,
-    metrcApiKeyEnc: null,
-    posProvider: 'manual',
-    posCredentialsEnc: null,
-    posLastSyncedAt: null,
-    addressLine1: '123 Main St',
-    addressLine2: null,
-    city: 'Minneapolis',
-    region: 'MN',
-    postalCode: '55401',
-    location: { type: 'Point', coordinates: [-93.265, 44.977] },
-    deliveryPolygon: {
-      type: 'Polygon',
-      coordinates: [
-        [
-          [-93.3, 44.9],
-          [-93.2, 44.9],
-          [-93.2, 45.0],
-          [-93.3, 45.0],
-          [-93.3, 44.9],
-        ],
-      ],
-    },
-    hoursJson: {},
-    phone: null,
-    email: null,
-    logoImageKey: null,
-    heroImageKey: null,
-    brandColorHex: null,
-    aeropayAccountRef: 'aeropay_bank_test_1',
-    isAcceptingOrders: true,
-    ratingAvg: null,
-    ratingCount: 0,
-    status: 'active',
-    createdAt: new Date('2026-01-01T00:00:00.000Z'),
-    updatedAt: new Date('2026-01-01T00:00:00.000Z'),
-    deletedAt: null,
+    id: '01935f3d-0000-7000-8000-000000000f01',
+    recipientType: 'dispensary',
+    recipientId: DISP_A,
+    periodStart: '2026-05-15',
+    periodEnd: '2026-05-18',
+    grossCents: 10_000,
+    feesCents: 0,
+    netCents: 10_000,
+    aeropayPayoutRef: null,
+    status: 'pending',
+    scheduledFor: '2026-05-18',
+    initiatedAt: null,
+    completedAt: null,
+    failureReason: null,
+    dispatchBankAccountRef: null,
+    createdAt: NOW,
+    updatedAt: NOW,
     ...overrides,
   };
 }
 
-class FakeDispensariesRepo {
-  rows = new Map<string, Dispensary>();
-  findByIdCalls: string[] = [];
+const silentLogger: Logger = {
+  info: () => undefined,
+  warn: () => undefined,
+  error: () => undefined,
+  debug: () => undefined,
+  child: () => silentLogger,
+} as unknown as Logger;
 
-  add(d: Dispensary): void {
-    this.rows.set(d.id, d);
-  }
-
-  findById = (id: string): Promise<Dispensary | null> => {
-    this.findByIdCalls.push(id);
-    return Promise.resolve(this.rows.get(id) ?? null);
-  };
-}
-
-class FakeDriversRepo {
-  // driverUserId → linked aeropay bank ref (null = linked-but-no-ref is
-  // impossible; absence from the map means no driver row at all).
-  private refs = new Map<string, string | null>();
-  findByUserIdCalls: string[] = [];
-
-  /** Register a driver with a linked bank ref. */
-  addLinked(driverUserId: string, aeropayAccountRef: string): void {
-    this.refs.set(driverUserId, aeropayAccountRef);
-  }
-
-  /** Register a driver row that exists but has not linked a bank account. */
-  addUnlinked(driverUserId: string): void {
-    this.refs.set(driverUserId, null);
-  }
-
-  findByUserId = (userId: string): Promise<{ aeropayAccountRef: string | null } | null> => {
-    this.findByUserIdCalls.push(userId);
-    if (!this.refs.has(userId)) return Promise.resolve(null);
-    return Promise.resolve({ aeropayAccountRef: this.refs.get(userId) ?? null });
-  };
-}
-
-interface LedgerWindowCall {
-  readonly accountType: LedgerAccountType;
-  readonly periodStartUtc: Date;
-  readonly periodEndUtc: Date;
-}
-
-class FakeLedgerRepo {
-  byType = new Map<
-    LedgerAccountType,
-    ReadonlyArray<{ readonly accountRef: string; readonly netCents: number }>
-  >();
-  calls: LedgerWindowCall[] = [];
-
-  set(
-    accountType: LedgerAccountType,
-    rows: ReadonlyArray<{ readonly accountRef: string; readonly netCents: number }>,
-  ): void {
-    this.byType.set(accountType, rows);
-  }
-
-  netByAccountRefInWindow = (
-    accountType: LedgerAccountType,
-    periodStartUtc: Date,
-    periodEndUtc: Date,
-  ): Promise<readonly { readonly accountRef: string; readonly netCents: number }[]> => {
-    this.calls.push({ accountType, periodStartUtc, periodEndUtc });
-    return Promise.resolve(this.byType.get(accountType) ?? []);
-  };
-}
-
-interface CreateIfAbsentCall {
-  readonly input: Omit<NewPayout, 'id'>;
-}
-
-interface UpdateStatusCall {
-  readonly id: string;
-  readonly status: PayoutStatus;
-  readonly patch: Record<string, unknown>;
-}
-
-class FakePayoutsRepo {
+class FakePayouts {
   rows: Payout[] = [];
-  createIfAbsentCalls: CreateIfAbsentCall[] = [];
-  updateStatusCalls: UpdateStatusCall[] = [];
-  // Recipients here already have a payout row in the table — exercising
-  // the idempotency path.
-  preExisting = new Set<string>();
-  private idSeq = 1;
+  released: Array<{ id: string; reason: string }> = [];
 
-  private key(
-    input: Pick<NewPayout, 'recipientType' | 'recipientId' | 'periodStart' | 'periodEnd'>,
-  ): string {
-    return `${input.recipientType}:${input.recipientId}:${input.periodStart}:${input.periodEnd}`;
-  }
+  listCalls = 0;
 
-  seedExisting(input: NewPayout): void {
-    const row: Payout = {
-      id: input.id ?? `existing-${this.idSeq++}`,
-      recipientType: input.recipientType,
-      recipientId: input.recipientId,
-      periodStart: input.periodStart,
-      periodEnd: input.periodEnd,
-      grossCents: input.grossCents,
-      feesCents: input.feesCents ?? 0,
-      netCents: input.netCents,
-      aeropayPayoutRef: input.aeropayPayoutRef ?? null,
-      status: input.status ?? 'pending',
-      scheduledFor: input.scheduledFor,
-      initiatedAt: input.initiatedAt ?? null,
-      completedAt: input.completedAt ?? null,
-      failureReason: input.failureReason ?? null,
-      createdAt: new Date(),
-      updatedAt: new Date(),
-    };
-    this.rows.push(row);
-    this.preExisting.add(this.key(input));
-  }
-
-  createIfAbsent = (
-    input: Omit<NewPayout, 'id'> & { readonly id?: string },
-  ): Promise<{ readonly payout: Payout; readonly created: boolean }> => {
-    this.createIfAbsentCalls.push({ input });
-    const k = this.key(input);
-    if (this.preExisting.has(k)) {
-      const existing = this.rows.find((r) => this.key(r) === k);
-      if (existing === undefined) {
-        throw new RepositoryError(`fake bookkeeping bug: ${k}`);
-      }
-      return Promise.resolve({ payout: existing, created: false });
-    }
-    const payout: Payout = {
-      id: input.id ?? `payout-${this.idSeq++}`,
-      recipientType: input.recipientType,
-      recipientId: input.recipientId,
-      periodStart: input.periodStart,
-      periodEnd: input.periodEnd,
-      grossCents: input.grossCents,
-      feesCents: input.feesCents ?? 0,
-      netCents: input.netCents,
-      aeropayPayoutRef: input.aeropayPayoutRef ?? null,
-      status: input.status ?? 'pending',
-      scheduledFor: input.scheduledFor,
-      initiatedAt: input.initiatedAt ?? null,
-      completedAt: input.completedAt ?? null,
-      failureReason: input.failureReason ?? null,
-      createdAt: new Date(),
-      updatedAt: new Date(),
-    };
-    this.rows.push(payout);
-    this.preExisting.add(k);
-    return Promise.resolve({ payout, created: true });
+  listStalePending = (
+    createdBefore: Date,
+    limit: number,
+    after: { readonly createdAt: Date; readonly id: string } | null = null,
+  ): Promise<readonly Payout[]> => {
+    this.listCalls += 1;
+    const key = (r: { readonly createdAt: Date; readonly id: string }): string =>
+      `${r.createdAt.toISOString()}|${r.id}`;
+    return Promise.resolve(
+      this.rows
+        .filter((r) => r.status === 'pending' && r.createdAt < createdBefore)
+        .sort((a, b) => key(a).localeCompare(key(b)))
+        .filter((r) => after === null || key(r) > key(after))
+        .slice(0, limit),
+    );
   };
 
-  updateStatus = (
-    id: string,
-    status: PayoutStatus,
-    patch: Record<string, unknown> = {},
-  ): Promise<Payout | null> => {
-    this.updateStatusCalls.push({ id, status, patch });
+  pinDispatchBankAccount = (id: string, bankAccountRef: string): Promise<Payout | null> => {
     const row = this.rows.find((r) => r.id === id);
-    if (row === undefined) return Promise.resolve(null);
-    Object.assign(row, { status, ...patch, updatedAt: new Date() });
+    if (row?.status !== 'pending') return Promise.resolve(null);
+    row.dispatchBankAccountRef ??= bankAccountRef;
+    return Promise.resolve(row);
+  };
+
+  transitionStatus = (
+    id: string,
+    from: readonly PayoutStatus[],
+    to: PayoutStatus,
+    patch: Partial<Payout> = {},
+  ): Promise<Payout | null> => {
+    const row = this.rows.find((r) => r.id === id);
+    if (row === undefined || !from.includes(row.status)) return Promise.resolve(null);
+    Object.assign(row, patch, { status: to });
+    return Promise.resolve(row);
+  };
+
+  failAndRelease = (
+    id: string,
+    from: readonly PayoutStatus[],
+    reason: string,
+  ): Promise<Payout | null> => {
+    const row = this.rows.find((r) => r.id === id);
+    if (row === undefined || !from.includes(row.status)) return Promise.resolve(null);
+    row.status = 'failed';
+    this.released.push({ id, reason });
     return Promise.resolve(row);
   };
 }
 
-class FakeAeropayClient {
-  createPayoutCalls: CreatePayoutInput[] = [];
-  failNext = false;
-  failNextWith: Error | null = null;
-  private payoutIdSeq = 1;
-
+class FakeAeropay {
+  calls: CreatePayoutInput[] = [];
+  failWith: Error | null = null;
   createPayout = (input: CreatePayoutInput): Promise<AeropayPayout> => {
-    this.createPayoutCalls.push(input);
-    if (this.failNext) {
-      this.failNext = false;
-      const err = this.failNextWith ?? new Error('aeropay sandbox 500');
-      this.failNextWith = null;
-      return Promise.reject(err);
-    }
+    this.calls.push(input);
+    if (this.failWith !== null) return Promise.reject(this.failWith);
     return Promise.resolve({
-      id: `aeropay_payout_${this.payoutIdSeq++}`,
-      status: 'in_transit',
+      id: `po_${String(this.calls.length)}`,
+      status: 'pending',
       amountCents: input.amountCents,
       bankAccountId: input.bankAccountId,
       recipientRef: input.recipientRef,
       periodStart: input.periodStart,
       periodEnd: input.periodEnd,
-      createdAt: new Date(),
+      createdAt: NOW,
     });
   };
 }
 
-function silentLogger(): Logger {
-  const noop = (): void => undefined;
-  // pino's Logger.child has a generic ChildCustomLevels signature that's
-  // painful to satisfy in a stub; tests only need `info|warn|error|child`
-  // to be callable. Cast through `unknown` to bypass the constraint —
-  // this fake is only used by the job's logger.child(...) calls.
-  const stub: Record<string, unknown> = {
-    info: noop,
-    warn: noop,
-    error: noop,
-    debug: noop,
-    trace: noop,
-    fatal: noop,
-  };
-  stub['child'] = (): Logger => stub as unknown as Logger;
-  return stub as unknown as Logger;
-}
-
-function build(): {
+interface Rig {
   deps: PayoutJobDeps;
-  dispensaries: FakeDispensariesRepo;
-  drivers: FakeDriversRepo;
-  ledger: FakeLedgerRepo;
-  payouts: FakePayoutsRepo;
-  aeropay: FakeAeropayClient;
-} {
-  const dispensaries = new FakeDispensariesRepo();
-  const drivers = new FakeDriversRepo();
-  const ledger = new FakeLedgerRepo();
-  const payouts = new FakePayoutsRepo();
-  const aeropay = new FakeAeropayClient();
-  return {
-    deps: {
-      dispensaries: dispensaries as unknown as PayoutJobDeps['dispensaries'],
-      drivers: drivers as unknown as PayoutJobDeps['drivers'],
-      ledger: ledger as unknown as PayoutJobDeps['ledger'],
-      payouts: payouts as unknown as PayoutJobDeps['payouts'],
-      aeropay,
-      logger: silentLogger(),
-    },
-    dispensaries,
-    drivers,
-    ledger,
-    payouts,
-    aeropay,
-  };
+  payouts: FakePayouts;
+  aeropay: FakeAeropay;
+  claims: Map<string, PayoutClaim | Error>;
+  recipients: Array<{ recipientType: PayoutRecipient; recipientId: string }>;
 }
 
-describe('runPayoutJob — dispensary path', () => {
-  it('dispatches a clean payout when net earnings are positive and bank is linked', async () => {
-    const { deps, dispensaries, ledger, payouts, aeropay } = build();
-    dispensaries.add(makeDispensary({ id: DISP_A, aeropayAccountRef: 'bank_A' }));
-    ledger.set('dispensary', [{ accountRef: DISP_A, netCents: 12_500 }]);
-    ledger.set('refund_reserve', []);
+function build(): Rig {
+  const payouts = new FakePayouts();
+  const aeropay = new FakeAeropay();
+  const claims = new Map<string, PayoutClaim | Error>();
+  const recipients: Rig['recipients'] = [];
+  const banks = new Map<string, string | null>([
+    [DISP_A, 'ba_disp_a'],
+    [DISP_NO_BANK, null],
+    [DRIVER_1, 'ba_driver_1'],
+  ]);
+  const deps: PayoutJobDeps = {
+    dispensaries: {
+      findById: (id: string) =>
+        Promise.resolve(
+          banks.has(id)
+            ? ({ id, aeropayAccountRef: banks.get(id) ?? null } as unknown as Dispensary)
+            : null,
+        ),
+    },
+    drivers: {
+      findByUserId: (id: string) =>
+        Promise.resolve(
+          banks.has(id)
+            ? ({ aeropayAccountRef: banks.get(id) ?? null } as unknown as Driver)
+            : null,
+        ),
+    },
+    payouts,
+    ledger: { listRecipientsWithUnpaidEntries: () => Promise.resolve(recipients) },
+    claimPayout: (input) => {
+      const claim = claims.get(input.recipientId) ?? { kind: 'nothing', netCents: 0 };
+      if (claim instanceof Error) return Promise.reject(claim);
+      if (claim.kind === 'created') payouts.rows.push(claim.payout);
+      return Promise.resolve(claim);
+    },
+    aeropay,
+    logger: silentLogger,
+  };
+  return { deps, payouts, aeropay, claims, recipients };
+}
 
-    const summary = await runPayoutJob({ now: NOW, deps });
+describe('runPayoutJob', () => {
+  it('claims the unpaid balance and dispatches it with a row-derived body and payout:<id> key', async () => {
+    const rig = build();
+    rig.recipients.push({ recipientType: 'dispensary', recipientId: DISP_A });
+    const payout = makePayout({ netCents: 7_500 });
+    rig.claims.set(DISP_A, { kind: 'created', payout, entryCount: 3 });
 
-    expect(summary.dispensariesDispatched).toBe(1);
-    expect(summary.dispensariesProcessed).toBe(1);
-    expect(payouts.createIfAbsentCalls).toHaveLength(1);
-    expect(payouts.createIfAbsentCalls[0]?.input.grossCents).toBe(12_500);
-    expect(payouts.createIfAbsentCalls[0]?.input.netCents).toBe(12_500);
-    expect(aeropay.createPayoutCalls).toHaveLength(1);
-    expect(aeropay.createPayoutCalls[0]?.bankAccountId).toBe('bank_A');
-    expect(aeropay.createPayoutCalls[0]?.amountCents).toBe(12_500);
-    expect(aeropay.createPayoutCalls[0]?.idempotencyKey).toMatch(/^payout:/);
-    expect(payouts.updateStatusCalls).toEqual([
-      expect.objectContaining({
-        status: 'processing',
-        patch: expect.objectContaining({ aeropayPayoutRef: expect.any(String) }),
-      }),
-    ]);
-  });
+    const summary = await runPayoutJob({ now: NOW, deps: rig.deps });
 
-  it('subtracts refund_reserve drawdowns from gross when computing net', async () => {
-    const { deps, dispensaries, ledger, aeropay, payouts } = build();
-    dispensaries.add(makeDispensary({ id: DISP_A }));
-    ledger.set('dispensary', [{ accountRef: DISP_A, netCents: 10_000 }]);
-    // refund_reserve stores debits (refunds DR the reserve). repo returns
-    // credits - debits, so a refund of $30 against this dispensary shows
-    // up as -3000.
-    ledger.set('refund_reserve', [{ accountRef: DISP_A, netCents: -3_000 }]);
-
-    await runPayoutJob({ now: NOW, deps });
-
-    expect(payouts.createIfAbsentCalls[0]?.input.grossCents).toBe(10_000);
-    expect(payouts.createIfAbsentCalls[0]?.input.netCents).toBe(7_000);
-    expect(aeropay.createPayoutCalls[0]?.amountCents).toBe(7_000);
-  });
-
-  it('skips dispensaries whose net is zero or negative after drawdown', async () => {
-    const { deps, dispensaries, ledger, payouts, aeropay } = build();
-    dispensaries.add(makeDispensary({ id: DISP_A }));
-    ledger.set('dispensary', [{ accountRef: DISP_A, netCents: 2_000 }]);
-    ledger.set('refund_reserve', [{ accountRef: DISP_A, netCents: -2_500 }]);
-
-    const summary = await runPayoutJob({ now: NOW, deps });
-
-    expect(summary.dispensariesSkippedNoEarnings).toBe(1);
-    expect(summary.dispensariesDispatched).toBe(0);
-    expect(payouts.createIfAbsentCalls).toHaveLength(0);
-    expect(aeropay.createPayoutCalls).toHaveLength(0);
-  });
-
-  it('marks payout failed when the dispensary has no Aeropay account linked', async () => {
-    const { deps, dispensaries, ledger, payouts, aeropay } = build();
-    dispensaries.add(makeDispensary({ id: DISP_C_NO_BANK, aeropayAccountRef: null }));
-    ledger.set('dispensary', [{ accountRef: DISP_C_NO_BANK, netCents: 5_000 }]);
-    ledger.set('refund_reserve', []);
-
-    const summary = await runPayoutJob({ now: NOW, deps });
-
-    expect(summary.dispensariesSkippedNoBank).toBe(1);
-    expect(aeropay.createPayoutCalls).toHaveLength(0);
-    expect(payouts.updateStatusCalls).toEqual([
-      expect.objectContaining({
-        status: 'failed',
-        patch: { failureReason: 'dispensary_bank_account_not_linked' },
-      }),
-    ]);
-  });
-
-  it('marks payout failed when the dispensary row is missing (ledger orphan)', async () => {
-    const { deps, ledger, payouts, aeropay } = build();
-    ledger.set('dispensary', [{ accountRef: DISP_D_GHOST, netCents: 8_000 }]);
-    ledger.set('refund_reserve', []);
-
-    const summary = await runPayoutJob({ now: NOW, deps });
-
-    expect(summary.dispensariesFailed).toBe(1);
-    expect(payouts.createIfAbsentCalls).toHaveLength(1);
-    expect(payouts.createIfAbsentCalls[0]?.input.status).toBe('failed');
-    expect(payouts.createIfAbsentCalls[0]?.input.failureReason).toBe('dispensary row not found');
-    expect(aeropay.createPayoutCalls).toHaveLength(0);
-  });
-
-  it('skips Aeropay dispatch and counts as already-paid when payout row exists for the period', async () => {
-    const { deps, dispensaries, ledger, payouts, aeropay } = build();
-    dispensaries.add(makeDispensary({ id: DISP_A }));
-    payouts.seedExisting({
-      id: 'pre-existing',
-      recipientType: 'dispensary',
-      recipientId: DISP_A,
-      periodStart: PERIOD_START_DATE,
-      periodEnd: PERIOD_END_DATE,
-      grossCents: 9_000,
-      feesCents: 0,
-      netCents: 9_000,
-      status: 'processing',
-      scheduledFor: PERIOD_END_DATE,
+    expect(summary.dispensaries.dispatched).toBe(1);
+    expect(rig.aeropay.calls[0]).toMatchObject({
+      bankAccountId: 'ba_disp_a',
+      amountCents: 7_500,
+      recipientRef: `dispensary:${DISP_A}`,
+      idempotencyKey: `payout:${payout.id}`,
+      periodStart: new Date('2026-05-15T00:00:00.000Z'),
+      periodEnd: new Date('2026-05-18T00:00:00.000Z'),
     });
-    ledger.set('dispensary', [{ accountRef: DISP_A, netCents: 9_000 }]);
-    ledger.set('refund_reserve', []);
-
-    const summary = await runPayoutJob({ now: NOW, deps });
-
-    expect(summary.dispensariesAlreadyPaid).toBe(1);
-    expect(summary.dispensariesDispatched).toBe(0);
-    expect(aeropay.createPayoutCalls).toHaveLength(0);
-    expect(payouts.updateStatusCalls).toHaveLength(0);
+    expect(rig.payouts.rows[0]).toMatchObject({ status: 'processing', aeropayPayoutRef: 'po_1' });
   });
 
-  it('marks failed and continues to the next dispensary when Aeropay createPayout throws', async () => {
-    const { deps, dispensaries, ledger, payouts, aeropay } = build();
-    dispensaries.add(makeDispensary({ id: DISP_A, aeropayAccountRef: 'bank_A' }));
-    dispensaries.add(makeDispensary({ id: DISP_B, aeropayAccountRef: 'bank_B' }));
-    ledger.set('dispensary', [
-      { accountRef: DISP_A, netCents: 5_000 },
-      { accountRef: DISP_B, netCents: 7_500 },
-    ]);
-    ledger.set('refund_reserve', []);
-    aeropay.failNext = true;
-    aeropay.failNextWith = new Error('aeropay sandbox 500');
+  it('carries a non-positive balance forward without creating a payout (M-3)', async () => {
+    const rig = build();
+    rig.recipients.push({ recipientType: 'dispensary', recipientId: DISP_A });
+    rig.claims.set(DISP_A, { kind: 'nothing', netCents: -2_500 });
 
-    const summary = await runPayoutJob({ now: NOW, deps });
+    const summary = await runPayoutJob({ now: NOW, deps: rig.deps });
 
-    expect(summary.dispensariesProcessed).toBe(2);
-    expect(summary.dispensariesDispatched).toBe(1);
-    expect(summary.dispensariesFailed).toBe(1);
-    expect(payouts.updateStatusCalls).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          status: 'failed',
-          patch: { failureReason: 'aeropay sandbox 500' },
-        }),
-        expect.objectContaining({
-          status: 'processing',
-          patch: expect.objectContaining({ aeropayPayoutRef: expect.any(String) }),
-        }),
-      ]),
+    expect(summary.dispensaries.carriedForward).toBe(1);
+    expect(rig.aeropay.calls).toHaveLength(0);
+  });
+
+  it('skips a recipient without a bank and leaves its earnings unpaid (no stranded pending row)', async () => {
+    const rig = build();
+    rig.recipients.push({ recipientType: 'dispensary', recipientId: DISP_NO_BANK });
+    rig.claims.set(DISP_NO_BANK, { kind: 'created', payout: makePayout({}), entryCount: 1 });
+
+    const summary = await runPayoutJob({ now: NOW, deps: rig.deps });
+
+    expect(summary.dispensaries.skippedNoBank).toBe(1);
+    expect(rig.payouts.rows).toHaveLength(0);
+  });
+
+  it('fails and releases on a definitive Aeropay rejection', async () => {
+    const rig = build();
+    rig.recipients.push({ recipientType: 'driver', recipientId: DRIVER_1 });
+    rig.claims.set(DRIVER_1, {
+      kind: 'created',
+      payout: makePayout({ recipientType: 'driver', recipientId: DRIVER_1 }),
+      entryCount: 2,
+    });
+    rig.aeropay.failWith = new PaymentError('PAYMENT_DECLINED', 'bank closed', {}, 402);
+
+    const summary = await runPayoutJob({ now: NOW, deps: rig.deps });
+
+    expect(summary.drivers.failed).toBe(1);
+    expect(rig.payouts.released).toHaveLength(1);
+  });
+
+  it('leaves the payout pending on an indeterminate Aeropay error (no release, no double pay)', async () => {
+    const rig = build();
+    rig.recipients.push({ recipientType: 'dispensary', recipientId: DISP_A });
+    rig.claims.set(DISP_A, { kind: 'created', payout: makePayout({}), entryCount: 1 });
+    rig.aeropay.failWith = new ExternalServiceError('aeropay', 'socket hang up');
+
+    const summary = await runPayoutJob({ now: NOW, deps: rig.deps });
+
+    expect(summary.dispensaries.pendingRetry).toBe(1);
+    expect(rig.payouts.released).toHaveLength(0);
+    expect(rig.payouts.rows[0]?.status).toBe('pending');
+  });
+
+  it('isolates a recipient whose claim throws and keeps paying the others (M-26)', async () => {
+    const rig = build();
+    rig.recipients.push(
+      { recipientType: 'dispensary', recipientId: DISP_A },
+      { recipientType: 'driver', recipientId: DRIVER_1 },
     );
-  });
-});
-
-describe('runPayoutJob — driver path', () => {
-  it('records driver payouts as pending without dispatching when no bank is linked', async () => {
-    const { deps, drivers, ledger, payouts, aeropay } = build();
-    ledger.set('dispensary', []);
-    ledger.set('refund_reserve', []);
-    ledger.set('driver', [
-      { accountRef: DRIVER_1, netCents: 3_400 },
-      { accountRef: DRIVER_2, netCents: 2_100 },
-    ]);
-    // DRIVER_1 has a profile but no linked bank; DRIVER_2 has no profile row
-    // at all — both keep the earnings pending (owed, not lost).
-    drivers.addUnlinked(DRIVER_1);
-
-    const summary = await runPayoutJob({ now: NOW, deps });
-
-    expect(summary.driversProcessed).toBe(2);
-    expect(summary.driversPendingBank).toBe(2);
-    expect(summary.driversDispatched).toBe(0);
-    expect(summary.driversFailed).toBe(0);
-    expect(aeropay.createPayoutCalls).toHaveLength(0);
-    expect(
-      payouts.createIfAbsentCalls.filter((c) => c.input.recipientType === 'driver'),
-    ).toHaveLength(2);
-    // Pending rows are NOT flipped to failed — the earnings are owed.
-    expect(payouts.updateStatusCalls).toHaveLength(0);
-    expect(
-      payouts.createIfAbsentCalls.find((c) => c.input.recipientId === DRIVER_1)?.input.netCents,
-    ).toBe(3_400);
-  });
-
-  it('dispatches a real Aeropay payout for a driver with a linked bank account', async () => {
-    const { deps, drivers, ledger, payouts, aeropay } = build();
-    ledger.set('dispensary', []);
-    ledger.set('refund_reserve', []);
-    ledger.set('driver', [{ accountRef: DRIVER_1, netCents: 3_400 }]);
-    drivers.addLinked(DRIVER_1, 'bank_driver_1');
-
-    const summary = await runPayoutJob({ now: NOW, deps });
-
-    expect(summary.driversProcessed).toBe(1);
-    expect(summary.driversDispatched).toBe(1);
-    expect(summary.driversPendingBank).toBe(0);
-    expect(aeropay.createPayoutCalls).toHaveLength(1);
-    expect(aeropay.createPayoutCalls[0]?.bankAccountId).toBe('bank_driver_1');
-    expect(aeropay.createPayoutCalls[0]?.amountCents).toBe(3_400);
-    expect(aeropay.createPayoutCalls[0]?.recipientRef).toBe(`driver:${DRIVER_1}`);
-    expect(aeropay.createPayoutCalls[0]?.idempotencyKey).toMatch(/^payout:/);
-    expect(payouts.updateStatusCalls).toEqual([
-      expect.objectContaining({
-        status: 'processing',
-        patch: expect.objectContaining({ aeropayPayoutRef: expect.any(String) }),
-      }),
-    ]);
-  });
-
-  it('marks a driver payout failed when the Aeropay dispatch throws', async () => {
-    const { deps, drivers, ledger, payouts, aeropay } = build();
-    ledger.set('dispensary', []);
-    ledger.set('refund_reserve', []);
-    ledger.set('driver', [{ accountRef: DRIVER_1, netCents: 3_400 }]);
-    drivers.addLinked(DRIVER_1, 'bank_driver_1');
-    aeropay.failNext = true;
-
-    const summary = await runPayoutJob({ now: NOW, deps });
-
-    expect(summary.driversFailed).toBe(1);
-    expect(summary.driversDispatched).toBe(0);
-    expect(payouts.updateStatusCalls).toEqual([
-      expect.objectContaining({
-        status: 'failed',
-        patch: expect.objectContaining({ failureReason: expect.any(String) }),
-      }),
-    ]);
-  });
-
-  it('skips drivers with zero net earnings', async () => {
-    const { deps, ledger, payouts } = build();
-    ledger.set('dispensary', []);
-    ledger.set('refund_reserve', []);
-    ledger.set('driver', [{ accountRef: DRIVER_1, netCents: 0 }]);
-
-    const summary = await runPayoutJob({ now: NOW, deps });
-
-    expect(summary.driversSkippedNoEarnings).toBe(1);
-    expect(summary.driversProcessed).toBe(0);
-    expect(payouts.createIfAbsentCalls).toHaveLength(0);
-  });
-
-  it('counts re-runs against the same driver as already-paid', async () => {
-    const { deps, ledger, payouts } = build();
-    ledger.set('dispensary', []);
-    ledger.set('refund_reserve', []);
-    ledger.set('driver', [{ accountRef: DRIVER_1, netCents: 4_200 }]);
-    payouts.seedExisting({
-      id: 'pre-driver-1',
-      recipientType: 'driver',
-      recipientId: DRIVER_1,
-      periodStart: PERIOD_START_DATE,
-      periodEnd: PERIOD_END_DATE,
-      grossCents: 4_200,
-      feesCents: 0,
-      netCents: 4_200,
-      status: 'pending',
-      scheduledFor: PERIOD_END_DATE,
+    rig.claims.set(DISP_A, new Error('deadlock detected'));
+    rig.claims.set(DRIVER_1, {
+      kind: 'created',
+      payout: makePayout({ id: 'p-driver', recipientType: 'driver', recipientId: DRIVER_1 }),
+      entryCount: 1,
     });
 
-    const summary = await runPayoutJob({ now: NOW, deps });
+    const summary = await runPayoutJob({ now: NOW, deps: rig.deps });
 
-    expect(summary.driversAlreadyPaid).toBe(1);
-    expect(summary.driversPendingBank).toBe(0);
+    expect(summary.dispensaries.errors).toBe(1);
+    expect(summary.drivers.dispatched).toBe(1);
   });
-});
 
-describe('runPayoutJob — orchestration', () => {
-  it('queries the ledger with the computed period window for each accountType', async () => {
-    const { deps, ledger } = build();
-    ledger.set('dispensary', []);
-    ledger.set('refund_reserve', []);
-    ledger.set('driver', []);
+  it('re-dispatches a stale pending payout with the same idempotency key (crash recovery, M-26)', async () => {
+    const rig = build();
+    const stale = makePayout({
+      id: 'p-stale',
+      createdAt: new Date(NOW.getTime() - (STALE_PENDING_MINUTES + 1) * 60_000),
+    });
+    const fresh = makePayout({ id: 'p-fresh', createdAt: NOW });
+    rig.payouts.rows.push(stale, fresh);
 
-    await runPayoutJob({ now: NOW, deps });
+    const summary = await runPayoutJob({ now: NOW, deps: rig.deps });
 
-    const types = ledger.calls.map((c) => c.accountType).sort();
-    expect(types).toEqual(['dispensary', 'driver', 'refund_reserve']);
-    for (const call of ledger.calls) {
-      expect(call.periodStartUtc.toISOString()).toBe(PERIOD_START_UTC.toISOString());
-      expect(call.periodEndUtc.toISOString()).toBe(PERIOD_END_UTC.toISOString());
+    expect(summary.stalePending).toMatchObject({ scanned: 1, dispatched: 1 });
+    expect(rig.aeropay.calls.map((c) => c.idempotencyKey)).toEqual(['payout:p-stale']);
+    expect(stale.status).toBe('processing');
+    expect(fresh.status).toBe('pending');
+  });
+
+  it('keeps a stale pending payout whose recipient still has no bank', async () => {
+    const rig = build();
+    rig.payouts.rows.push(
+      makePayout({
+        id: 'p-nobank',
+        recipientId: DISP_NO_BANK,
+        createdAt: new Date(NOW.getTime() - 60 * 60_000),
+      }),
+    );
+
+    const summary = await runPayoutJob({ now: NOW, deps: rig.deps });
+
+    expect(summary.stalePending).toMatchObject({ scanned: 1, stillPending: 1, dispatched: 0 });
+    expect(rig.aeropay.calls).toHaveLength(0);
+  });
+
+  it('retries a stale payout on the bank it was first sent to, not a re-linked one (M-26)', async () => {
+    const rig = build();
+    const stale = makePayout({
+      id: 'p-pinned',
+      dispatchBankAccountRef: 'ba_old_account',
+      createdAt: new Date(NOW.getTime() - 60 * 60_000),
+    });
+    rig.payouts.rows.push(stale);
+
+    const summary = await runPayoutJob({ now: NOW, deps: rig.deps });
+
+    expect(summary.stalePending).toMatchObject({ dispatched: 1 });
+    expect(rig.aeropay.calls[0]).toMatchObject({
+      bankAccountId: 'ba_old_account',
+      idempotencyKey: 'payout:p-pinned',
+    });
+  });
+
+  it('pins the bank on first dispatch so a later retry reuses it', async () => {
+    const rig = build();
+    rig.recipients.push({ recipientType: 'dispensary', recipientId: DISP_A });
+    const payout = makePayout({ id: 'p-first' });
+    rig.claims.set(DISP_A, { kind: 'created', payout, entryCount: 1 });
+    rig.aeropay.failWith = new ExternalServiceError('aeropay', 'timeout');
+
+    await runPayoutJob({ now: NOW, deps: rig.deps });
+
+    expect(payout.status).toBe('pending');
+    expect(payout.dispatchBankAccountRef).toBe('ba_disp_a');
+  });
+
+  it('treats a 422 on a retried key as indeterminate: no release, no re-pay (M-26)', async () => {
+    const rig = build();
+    const stale = makePayout({
+      id: 'p-conflict',
+      dispatchBankAccountRef: 'ba_disp_a',
+      createdAt: new Date(NOW.getTime() - 60 * 60_000),
+    });
+    rig.payouts.rows.push(stale);
+    rig.aeropay.failWith = new PaymentError(
+      'PAYMENT_DECLINED',
+      'Aeropay rejected the payment request',
+      { status: 422 },
+      402,
+    );
+
+    const summary = await runPayoutJob({ now: NOW, deps: rig.deps });
+
+    expect(summary.stalePending).toMatchObject({ stillPending: 1, failed: 0 });
+    expect(rig.payouts.released).toHaveLength(0);
+    expect(stale.status).toBe('pending');
+  });
+
+  it('still fails and releases a 422 on a payout that was never sent before', async () => {
+    const rig = build();
+    rig.payouts.rows.push(
+      makePayout({ id: 'p-new', createdAt: new Date(NOW.getTime() - 60 * 60_000) }),
+    );
+    rig.aeropay.failWith = new PaymentError('PAYMENT_DECLINED', 'bad', { status: 422 }, 402);
+
+    const summary = await runPayoutJob({ now: NOW, deps: rig.deps });
+
+    expect(summary.stalePending).toMatchObject({ failed: 1 });
+    expect(rig.payouts.released).toHaveLength(1);
+  });
+
+  it('walks every stale page so rows stuck without a bank cannot starve the rest (Workers L1)', async () => {
+    const rig = build();
+    const old = NOW.getTime() - 60 * 60_000;
+    for (let i = 0; i < STALE_PENDING_PAGE_SIZE; i += 1) {
+      rig.payouts.rows.push(
+        makePayout({
+          id: `p-nobank-${String(i).padStart(4, '0')}`,
+          recipientId: DISP_NO_BANK,
+          createdAt: new Date(old - 1_000),
+        }),
+      );
     }
-  });
+    const behind = makePayout({ id: 'p-behind', createdAt: new Date(old) });
+    rig.payouts.rows.push(behind);
 
-  it('returns a summary with the period dates from computePayoutPeriod', async () => {
-    const { deps, ledger } = build();
-    ledger.set('dispensary', []);
-    ledger.set('refund_reserve', []);
-    ledger.set('driver', []);
+    const summary = await runPayoutJob({ now: NOW, deps: rig.deps });
 
-    const summary = await runPayoutJob({ now: NOW, deps });
-
-    expect(summary.periodStartDate).toBe(PERIOD_START_DATE);
-    expect(summary.periodEndDate).toBe(PERIOD_END_DATE);
-  });
-
-  it('processes dispensaries and drivers in the same run', async () => {
-    const { deps, dispensaries, ledger, payouts, aeropay } = build();
-    dispensaries.add(makeDispensary({ id: DISP_A, aeropayAccountRef: 'bank_A' }));
-    ledger.set('dispensary', [{ accountRef: DISP_A, netCents: 6_000 }]);
-    ledger.set('refund_reserve', []);
-    ledger.set('driver', [{ accountRef: DRIVER_1, netCents: 1_500 }]);
-
-    const summary = await runPayoutJob({ now: NOW, deps });
-
-    expect(summary.dispensariesDispatched).toBe(1);
-    expect(summary.driversPendingBank).toBe(1);
-    expect(aeropay.createPayoutCalls).toHaveLength(1);
-    expect(payouts.createIfAbsentCalls.map((c) => c.input.recipientType).sort()).toEqual([
-      'dispensary',
-      'driver',
-    ]);
+    expect(rig.payouts.listCalls).toBe(2);
+    expect(summary.stalePending).toMatchObject({
+      scanned: STALE_PENDING_PAGE_SIZE + 1,
+      stillPending: STALE_PENDING_PAGE_SIZE,
+      dispatched: 1,
+    });
+    expect(behind.status).toBe('processing');
   });
 });

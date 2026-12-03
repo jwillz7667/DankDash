@@ -29,10 +29,44 @@ export {
 } from './migrate.js';
 export * from './repositories/index.js';
 export {
+  isDefinitivePayoutRejection,
+  isDefinitiveProviderRejection,
+  payoutUpstreamWindow,
   resolvePayoutTerminalTransition,
   type PayoutTerminalResolution,
   type PayoutTerminalStatus,
 } from './domain/payout-settlement.js';
+export {
+  FAILED_TERMINAL_ORDER_STATUSES,
+  PAYMENT_STATUS_PREDECESSORS,
+  canAdvancePaymentStatus,
+  isFailedTerminalOrderStatus,
+  type FailedTerminalOrderStatus,
+} from './domain/payment-status.js';
+export {
+  buildRefundLedgerEntries,
+  isOrderDistributed,
+  priorRefundedFromLedger,
+  type RefundLedgerInput,
+  type RefundLedgerLeg,
+  type RefundLedgerOrder,
+} from './domain/refund-ledger.js';
+export {
+  AUTOMATIC_REFUND_REJECTED_REVIEW_REASON,
+  assignHeldDriverEarnings,
+  centralDate,
+  claimUnpaidEntriesForPayout,
+  finalizeRefund,
+  findRefundablePayment,
+  retryPendingRefund,
+  reverseFailedOrderPayment,
+  type FailedOrderReversalOutcome,
+  type FinalizeRefundOutcome,
+  type PaymentFlowDeps,
+  type PaymentReversalGateway,
+  type PayoutClaim,
+  type RefundRetryOutcome,
+} from './services/payment-flows.js';
 export {
   STALE_SHIFT_INACTIVITY_MS,
   isDriverShiftStale,

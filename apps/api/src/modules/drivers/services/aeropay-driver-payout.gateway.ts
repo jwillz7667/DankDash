@@ -46,6 +46,9 @@ export class StubAeropayDriverPayoutGateway implements AeropayDriverPayoutGatewa
     readonly payoutId: string;
     readonly driverUserId: string;
     readonly amountCents: number;
+    readonly periodStart: Date;
+    readonly periodEnd: Date;
+    readonly bankAccountId?: string;
   }): Promise<string | null> {
     this.logger.log(
       {
@@ -65,8 +68,6 @@ export type DriverBankRefReader = Pick<DriversRepository, 'findByUserId'>;
 export interface LiveAeropayDriverPayoutGatewayConfig {
   readonly aeropay: AeropayClientLike;
   readonly drivers: DriverBankRefReader;
-  /** Clock injection for deterministic tests. */
-  readonly clock?: () => Date;
 }
 
 /**
@@ -75,7 +76,8 @@ export interface LiveAeropayDriverPayoutGatewayConfig {
  *
  * Flow (mirrors `dispatchPayout` in the nightly payout job):
  *
- *   1. Resolve the driver's linked bank account via
+ *   1. Use the bank account pinned on the payout row (`bankAccountId`), or
+ *      resolve the driver's linked bank account via
  *      `DriversRepository.findByUserId(driverUserId).aeropayAccountRef`.
  *      Missing driver or missing ref → typed `PaymentError`
  *      (`PAYMENT_METHOD_INVALID`, 422, `reason: driver_bank_account_not_linked`).
@@ -93,29 +95,34 @@ export interface LiveAeropayDriverPayoutGatewayConfig {
  *      the same terminal path dispensary payouts use, keyed on
  *      `aeropay_payout_ref`.
  *
- * The instant cashout has no meaningful period window (unlike the daily
- * batch), so `periodStart == periodEnd == now`. Aeropay treats these as
- * informational metadata on the payout; the durable audit instant is the
- * `payouts.created_at` the service already stamps.
+ * `periodStart` / `periodEnd` are derived by the caller from the persisted
+ * payout row (`payoutUpstreamWindow`), never from the clock, so the payout
+ * sweeper's retry of the same payout sends an identical body under the same
+ * idempotency key. Aeropay treats them as informational metadata.
  */
 export class LiveAeropayDriverPayoutGateway implements AeropayDriverPayoutGateway {
   private readonly aeropay: AeropayClientLike;
   private readonly drivers: DriverBankRefReader;
-  private readonly clock: () => Date;
 
   constructor(config: LiveAeropayDriverPayoutGatewayConfig) {
     this.aeropay = config.aeropay;
     this.drivers = config.drivers;
-    this.clock = config.clock ?? ((): Date => new Date());
   }
 
   async requestPayout(input: {
     readonly payoutId: string;
     readonly driverUserId: string;
     readonly amountCents: number;
+    readonly periodStart: Date;
+    readonly periodEnd: Date;
+    readonly bankAccountId?: string;
   }): Promise<string | null> {
-    const driver = await this.drivers.findByUserId(input.driverUserId);
-    const bankAccountId = driver?.aeropayAccountRef ?? null;
+    // The account pinned on the payout row wins (M-26): a retry must send the
+    // same body under the same idempotency key even if the driver re-linked.
+    const bankAccountId =
+      input.bankAccountId ??
+      (await this.drivers.findByUserId(input.driverUserId))?.aeropayAccountRef ??
+      null;
     if (bankAccountId === null) {
       throw new PaymentError(
         'PAYMENT_METHOD_INVALID',
@@ -125,13 +132,12 @@ export class LiveAeropayDriverPayoutGateway implements AeropayDriverPayoutGatewa
       );
     }
 
-    const now = this.clock();
     const upstream = await this.aeropay.createPayout({
       bankAccountId,
       amountCents: input.amountCents,
       recipientRef: buildDriverCustomerRef(input.driverUserId),
-      periodStart: now,
-      periodEnd: now,
+      periodStart: input.periodStart,
+      periodEnd: input.periodEnd,
       idempotencyKey: `payout:${input.payoutId}`,
     });
     return upstream.id;

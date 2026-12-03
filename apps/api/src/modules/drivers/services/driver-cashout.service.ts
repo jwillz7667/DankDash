@@ -1,71 +1,85 @@
 /**
  * Driver cashout orchestration — POST /v1/driver/cashout.
  *
+ * The driver ledger is the single source of truth for what a driver is owed
+ * (C-2). Settlement credits the `driver` account with the delivery fee and
+ * tip of every order whose payment SETTLED; refunds claw back the tip share;
+ * nightly payouts allocate the entries they pay; and a cashout writes a debit
+ * against the account. Available balance is therefore simply the unpaid
+ * entries of the driver's account, credits minus debits — the same set the
+ * nightly payout job pays — so a cashout and the nightly run can never pay
+ * the same earnings twice.
+ *
  * Flow:
  *
- *   1. Validate `amountCents > 0` (the schema gates this; the service
- *      re-validates so internal callers cannot bypass).
- *   2. Compute available balance:
- *        lifetime delivery earnings (delivery_fee + tip on delivered orders)
- *          − sum of outstanding payouts (non-failed / non-canceled)
- *      Both reads happen in the same scoped repo set. We do NOT take a
- *      DB lock at this layer because the failure mode of two racing
- *      cashouts is "second one over-draws" — caught by a fresh balance
- *      check inside the same scoped read. If real production traffic
- *      shows the race exploited at scale we'll tighten with
- *      `SELECT … FOR UPDATE` on the driver row.
- *   3. Reject with `PAYMENT_AMOUNT_MISMATCH` 422 if requested >
- *      available.
- *   4. Persist a `payouts` row with `status='pending'`. The unique
- *      constraint on `(recipient_type, recipient_id, period_start,
- *      period_end)` exists for the daily windowed-payout job's
- *      idempotency — it doesn't apply to ad-hoc driver cashouts. We
- *      shim around it by setting `period_start = period_end = epoch
- *      + N days` where N is the count of prior payouts for this
- *      driver. The period columns are bookkeeping placeholders the
- *      iOS layer never surfaces; the actual cashout instant lives on
- *      `created_at`.
- *   5. Fire the (stubbed-by-default) upstream call through the
- *      injected `AeropayDriverPayoutGateway`. The stub logs and
- *      returns null; production will return the upstream payout ref
- *      and we'll patch the row to `processing` + record the ref.
- *   6. Return the wire DTO.
- *
- * Phase 20 ships the persistence + balance gate only. The real upstream
- * call is deferred per the plan's locked scope decisions — ops process
- * the persisted requests manually until the integration phase. See
- * ADR 0007 (added in commit 15) for the full rationale.
+ *   1. Validate `amountCents > 0`.
+ *   2. In one transaction, under the recipient lock (advisory lock + the
+ *      driver row `FOR UPDATE`, shared with the nightly payout job):
+ *        - sum the driver's unpaid ledger entries;
+ *        - reject with 422 PAYMENT_AMOUNT_MISMATCH if the request exceeds it;
+ *        - insert a `pending` payout for the amount, pinned to the driver's
+ *          bank account on file (`dispatch_bank_account_ref`, M-26) so every
+ *          dispatch of this payout, including the sweeper's retry, sends the
+ *          same body under the same idempotency key;
+ *        - write DR driver / CR aeropay_clearing for the amount, tagged with
+ *          the payout id. The debit stays unallocated, so the nightly job
+ *          nets it against the earnings it pays.
+ *      Two concurrent cashouts serialise on the lock; the second sees the
+ *      first's debit.
+ *   3. Outside the transaction, call the payout gateway (idempotency key
+ *      `payout:<id>`). On success with an upstream ref the row moves to
+ *      `processing`; the stub gateway returns null and the row stays
+ *      `pending` for the payout sweeper to dispatch. If Aeropay definitively
+ *      rejects it (e.g. no bank account linked), the payout is failed and
+ *      released — the debit is reversed — so the driver's balance is
+ *      restored, and the error is rethrown for the controller. An
+ *      indeterminate failure (timeout, 5xx) leaves the payout pending for the
+ *      sweeper to retry under the same idempotency key: failing it could pay
+ *      the same money twice if the first request did reach Aeropay.
  */
-import { type Database, type OrdersRepository, type PayoutsRepository } from '@dankdash/db';
+import {
+  isDefinitivePayoutRejection,
+  payoutUpstreamWindow,
+  type Database,
+  type LedgerEntriesRepository,
+  type PayoutsRepository,
+} from '@dankdash/db';
 import { PaymentError, ValidationError } from '@dankdash/types';
 import { Injectable, Logger } from '@nestjs/common';
+import { DateTime } from 'luxon';
 import { DriverCashoutResponseSchema, type DriverCashoutResponse } from '../dto/index.js';
 
 export interface DriverCashoutScopedRepos {
-  readonly orders: OrdersRepository;
   readonly payouts: PayoutsRepository;
+  readonly ledger: LedgerEntriesRepository;
 }
 
 export type DriverCashoutScopedReposFactory = (db: Database) => DriverCashoutScopedRepos;
 
+/** Business timezone for the payout row's calendar dates. */
+const PAYOUT_TIMEZONE = 'America/Chicago';
+
 /**
  * Narrow boundary between the cashout service and the upstream Aeropay
- * client. Phase 20 default implementation is the stub (logs + returns
- * a synthetic-success outcome); a future phase will swap in a wrapper
- * around the real `AeropayClient.createPayout`.
+ * client. The default implementation is a stub (logs, returns null); the live
+ * one wraps `AeropayClient.createPayout`.
  */
 export interface AeropayDriverPayoutGateway {
   /**
-   * Push the cashout to Aeropay. Returns the upstream payout ref on
-   * success; the default stub returns `null` so the persisted row
-   * stays the source of truth — ops will reconcile when the real
-   * integration lands. Implementations should throw a typed
-   * PaymentError on rejection.
+   * Push the cashout to Aeropay. Returns the upstream payout ref on success;
+   * the stub returns `null` and the persisted row stays `pending` for the
+   * payout sweeper. Implementations throw a typed PaymentError on rejection.
+   * `periodStart` / `periodEnd` come from the persisted row so a retry of the
+   * same payout sends an identical body under the same idempotency key.
    */
   requestPayout(input: {
     readonly payoutId: string;
     readonly driverUserId: string;
     readonly amountCents: number;
+    readonly periodStart: Date;
+    readonly periodEnd: Date;
+    /** The bank account pinned on the payout row; the gateway must use it when set. */
+    readonly bankAccountId?: string;
   }): Promise<string | null>;
 }
 
@@ -92,118 +106,114 @@ export class DriverCashoutService {
     if (!Number.isInteger(amountCents) || amountCents <= 0) {
       throw new ValidationError('amountCents must be a positive integer', { amountCents });
     }
-
-    const scoped = this.reposFor(this.db);
     const now = this.clock();
+    const today = DateTime.fromJSDate(now, { zone: PAYOUT_TIMEZONE }).toISODate() ?? '';
 
-    // Lifetime delivery earnings (no lower bound). The aggregator uses
-    // delivered_at, so partial / pending orders are correctly excluded.
-    const earnings = await scoped.orders.sumDriverEarnings({
-      driverId: driverUserId,
-      since: null,
-      until: now,
-    });
-    const lifetimeCents = earnings.tipsCents + earnings.deliveryFeesCents;
-    const outstandingCents = await scoped.payouts.sumOutstandingFor('driver', driverUserId);
-    const availableCents = lifetimeCents - outstandingCents;
-
-    if (amountCents > availableCents) {
-      throw new PaymentError(
-        'PAYMENT_AMOUNT_MISMATCH',
-        'requested cashout exceeds available balance',
+    const payout = await this.db.transaction(async (tx) => {
+      const scoped = this.reposFor(tx);
+      await scoped.payouts.lockRecipient('driver', driverUserId);
+      const unpaid = await scoped.ledger.listUnpaidForRecipient('driver', driverUserId);
+      const availableCents = unpaid.reduce((sum, e) => sum + e.creditCents - e.debitCents, 0);
+      if (amountCents > availableCents) {
+        throw new PaymentError(
+          'PAYMENT_AMOUNT_MISMATCH',
+          'requested cashout exceeds available balance',
+          { requestedCents: amountCents, availableCents },
+          422,
+        );
+      }
+      const bankAccountRef = await scoped.payouts.recipientBankAccountRef('driver', driverUserId);
+      const created = await scoped.payouts.create({
+        recipientType: 'driver',
+        recipientId: driverUserId,
+        periodStart: today,
+        periodEnd: today,
+        grossCents: amountCents,
+        feesCents: 0,
+        netCents: amountCents,
+        status: 'pending',
+        scheduledFor: today,
+        dispatchBankAccountRef: bankAccountRef,
+      });
+      await scoped.ledger.recordTransaction([
         {
-          requestedCents: amountCents,
-          availableCents,
-          lifetimeCents,
-          outstandingCents,
+          payoutId: created.id,
+          accountType: 'driver',
+          accountRef: driverUserId,
+          debitCents: amountCents,
+          creditCents: 0,
+          description: `Driver cashout ${created.id}`,
+          occurredAt: now,
         },
-        422,
-      );
-    }
-
-    // Build a deterministic, never-colliding period date pair from the
-    // count of existing payouts for this driver. See the file header
-    // for why this shim exists.
-    const priorCount = await scoped.payouts.countForRecipient('driver', driverUserId);
-    const periodDate = offsetEpochDays(priorCount);
-    const scheduledFor = toCalendarDateString(now);
-
-    const payout = await scoped.payouts.create({
-      recipientType: 'driver',
-      recipientId: driverUserId,
-      periodStart: periodDate,
-      periodEnd: periodDate,
-      grossCents: amountCents,
-      feesCents: 0,
-      netCents: amountCents,
-      status: 'pending',
-      scheduledFor,
+        {
+          payoutId: created.id,
+          accountType: 'aeropay_clearing',
+          accountRef: null,
+          debitCents: 0,
+          creditCents: amountCents,
+          description: `Driver cashout ${created.id} clearing`,
+          occurredAt: now,
+        },
+      ]);
+      return created;
     });
 
-    // Fire the (stubbed) upstream call. Logs + returns null in the
-    // default stub; future production wiring will return the real
-    // Aeropay payout ref and we'll update the row via the webhook
-    // handler.
     let aeropayPayoutRef: string | null;
     try {
       aeropayPayoutRef = await this.aeropay.requestPayout({
         payoutId: payout.id,
         driverUserId,
         amountCents,
+        ...payoutUpstreamWindow(payout),
+        ...(payout.dispatchBankAccountRef === null
+          ? {}
+          : { bankAccountId: payout.dispatchBankAccountRef }),
       });
     } catch (err) {
-      // The persisted row stays in 'pending' for ops to inspect; we do
-      // NOT roll it back — the audit trail is more valuable than a
-      // clean error path. Surface a typed PaymentError so the
-      // controller renders a stable response code.
+      if (!isDefinitivePayoutRejection(err)) {
+        // Timeout / 5xx: the payout may exist upstream. Keep the row pending
+        // (and the balance debited); the payout sweeper retries it with the
+        // same `payout:<id>` key, which Aeropay coalesces.
+        this.logger.warn(
+          { err, payoutId: payout.id, driverUserId },
+          'Aeropay driver payout request indeterminate — left pending for the payout sweeper',
+        );
+        return DriverCashoutResponseSchema.parse({
+          id: payout.id,
+          amountCents: payout.netCents,
+          status: 'pending',
+          requestedAt: payout.createdAt.toISOString(),
+          aeropayPayoutRef: null,
+        });
+      }
+      // Aeropay refused (e.g. no bank linked). Fail the payout and reverse its
+      // ledger debit so the balance is available again.
+      const reason = err instanceof Error ? err.message : 'driver_cashout_request_failed';
+      await this.reposFor(this.db).payouts.failAndRelease(payout.id, ['pending'], reason);
       this.logger.error(
         { err, payoutId: payout.id, driverUserId },
-        'Aeropay driver payout request failed — persisted row remains in pending',
+        'Aeropay driver payout request rejected — payout failed and balance restored',
       );
       throw err;
     }
 
+    let status: 'pending' | 'processing' = 'pending';
     if (aeropayPayoutRef !== null) {
-      await scoped.payouts.updateStatus(payout.id, 'processing', {
-        aeropayPayoutRef,
-        initiatedAt: now,
-      });
+      const moved = await this.reposFor(this.db).payouts.transitionStatus(
+        payout.id,
+        ['pending'],
+        'processing',
+        { aeropayPayoutRef, initiatedAt: now },
+      );
+      status = moved === null ? 'pending' : 'processing';
     }
 
     return DriverCashoutResponseSchema.parse({
       id: payout.id,
       amountCents: payout.netCents,
-      status: aeropayPayoutRef === null ? 'pending' : 'processing',
+      status,
       requestedAt: payout.createdAt.toISOString(),
       aeropayPayoutRef,
     });
   }
-}
-
-/**
- * Postgres `date` column stores `YYYY-MM-DD`; Drizzle's `date` codec
- * is a string round-trip, not a Date. We render `today` in UTC so the
- * value is stable across deployments regardless of server timezone —
- * the iOS layer never reads these columns; only ops dashboards do.
- */
-function toCalendarDateString(date: Date): string {
-  return date.toISOString().slice(0, 10);
-}
-
-/**
- * Derives a deterministic placeholder calendar date for the
- * `period_start` / `period_end` columns. We start at the unix epoch
- * (`1970-01-01`) and add `dayOffset` days — that keeps ad-hoc cashout
- * rows safely outside any realistic windowed-payout job range (which
- * starts at today and walks backwards a few days at most).
- *
- * Pre-2030 ad-hoc cashouts use 1970-2030; the function is correct
- * indefinitely as long as `dayOffset < 10_000_000` (which would push
- * us past year 29345 — fine for our purposes).
- */
-function offsetEpochDays(dayOffset: number): string {
-  const epochMs = 0;
-  const oneDayMs = 86_400_000;
-  const d = new Date(epochMs + dayOffset * oneDayMs);
-  return d.toISOString().slice(0, 10);
 }

@@ -11,11 +11,11 @@ import type {
   PromoCodesRepository,
   PromoRedemptionsRepository,
 } from '@dankdash/db';
-import { ConflictError, ForbiddenError, NotFoundError } from '@dankdash/types';
+import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from '@dankdash/types';
 import { describe, expect, it } from 'vitest';
 import { AdminPromotionsService } from './admin/admin-promotions.service.js';
 import { VendorPromotionsService } from './vendor/vendor-promotions.service.js';
-import type { CreatePromoRequest } from './dto/index.js';
+import { CreatePromoRequestSchema, type CreatePromoRequest } from './dto/index.js';
 import type { PromotionsScopedRepos } from './promotions-repos.js';
 import type { VendorContext } from '../listings/vendor/vendor-context.types.js';
 
@@ -220,6 +220,53 @@ describe('VendorPromotionsService', () => {
       ForbiddenError,
     );
     await expect(rig.vendor.list(vendorCtx('budtender'))).rejects.toBeInstanceOf(ForbiddenError);
+  });
+
+  it('refuses a dispensary-funded percent above 100% minus the platform fee (H-13)', async () => {
+    const rig = makeRig();
+
+    await expect(
+      rig.vendor.create(vendorCtx(), createBody({ code: 'BIG90', value: 90 })),
+    ).rejects.toBeInstanceOf(ValidationError);
+    const ok = await rig.vendor.create(vendorCtx(), createBody({ code: 'MAX85', value: 85 }));
+    expect(ok.value).toBe(85);
+  });
+
+  it('refuses a fixed discount that would exceed the cap on the minimum qualifying cart', async () => {
+    const rig = makeRig();
+
+    // $20 off with no minimum: a $5 cart would leave the dispensary owing money.
+    await expect(
+      rig.vendor.create(
+        vendorCtx(),
+        createBody({ code: 'FIX20', type: 'fixed_amount', value: 2_000, minSubtotalCents: 0 }),
+      ),
+    ).rejects.toBeInstanceOf(ValidationError);
+    // $20 off from a $30 minimum fits (3000 - 450 = 2550 >= 2000).
+    const ok = await rig.vendor.create(
+      vendorCtx(),
+      createBody({ code: 'FIX20B', type: 'fixed_amount', value: 2_000, minSubtotalCents: 3_000 }),
+    );
+    expect(ok.type).toBe('fixed_amount');
+  });
+
+  it('does not cap admin (platform-funded) promos', async () => {
+    const rig = makeRig();
+
+    const res = await rig.admin.create(USER_ID, createBody({ code: 'PLAT90', value: 90 }));
+    expect(res.value).toBe(90);
+  });
+});
+
+describe('CreatePromoRequestSchema', () => {
+  it('rejects free_delivery while delivery is free (L-7)', () => {
+    const parsed = CreatePromoRequestSchema.safeParse({
+      code: 'FREESHIP',
+      type: 'free_delivery',
+      value: 0,
+      startsAt: '2026-05-01T00:00:00.000Z',
+    });
+    expect(parsed.success).toBe(false);
   });
 });
 
