@@ -87,7 +87,7 @@ export interface TestDatabase {
   /**
    * Create a LOGIN role with the production `dankdash_owner` layout
    * (NOSUPERUSER NOBYPASSRLS) and transfer every application object in
-   * `public` to it, exactly as docs/runbooks/database-roles.md step 1 does.
+   * `public` to it, exactly as docs/runbooks/database-roles.md step A1 does.
    * FORCEd row-level security binds it; it keeps the DDL rights the workers'
    * partition jobs need. App roles created afterwards get the runbook's
    * default privileges on objects this role creates later. Ownership goes

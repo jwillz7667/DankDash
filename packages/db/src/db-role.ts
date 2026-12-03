@@ -181,7 +181,7 @@ function assertRoleName(roleName: string, field: string): string {
  * to an extension (PostGIS, pg_trgm, ...) stay with their current owner, and
  * sequences owned by a column follow their table.
  *
- * Mirrors step 1 of docs/runbooks/database-roles.md and must be run by a
+ * Mirrors step A1 of docs/runbooks/database-roles.md and must be run by a
  * superuser (ALTER ... OWNER TO a role the caller is not a member of). The
  * workers' integration suite provisions its job role with exactly these
  * statements, so the suite proves the jobs run under them.
@@ -250,7 +250,7 @@ END$$`,
  * Default privileges so tables and sequences the owner creates later (new
  * migrations, the partitions the workers roll over) are usable by the
  * application role without a manual GRANT. Run as a superuser or as the
- * owner. Mirrors step 2 of docs/runbooks/database-roles.md.
+ * owner. Mirrors step A2 of docs/runbooks/database-roles.md.
  */
 export function appDefaultPrivilegeStatements(
   ownerRoleName: string,

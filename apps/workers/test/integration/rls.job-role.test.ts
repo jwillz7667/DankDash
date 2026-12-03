@@ -7,7 +7,7 @@
  * A superuser skips RLS entirely, so suites that run jobs as one prove
  * nothing about this. Here each job that touches an RLS table or runs DDL is
  * driven through `createJobPool()`, a pool on a role provisioned with
- * `ownerRoleProvisioningStatements` (the runbook's step 1):
+ * `ownerRoleProvisioningStatements` (the runbook's step A1):
  *
  *   - Metrc reconciliation reads `orders` (FORCEd RLS) and writes
  *     `metrc_transactions`. Run without a context it silently matches

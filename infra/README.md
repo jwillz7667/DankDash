@@ -114,8 +114,11 @@ in production or staging** as a SUPERUSER or BYPASSRLS role:
 | migrations | `dankdash_owner` | creates and alters schema objects                                           |
 
 Creating the roles, transferring ownership and building the per-service
-URLs is a one-time procedure: `docs/runbooks/database-roles.md`. Do it
-before the first production deploy that includes migration 0035. For these
+URLs is a one-time procedure: `docs/runbooks/database-roles.md`, on staging
+first, then production. The roles can be created ahead of time, but the
+switch of `DATABASE_URL` to them must go out in the same deploy as the
+release that contains migration 0035, never on its own: a pre-0035 release
+connected as `dankdash_app` sees no rows of the RLS tables. For these
 services `DATABASE_URL` is therefore a literal URL with the role's
 credentials (host, port and database from the `postgis` service), stored in
 the Railway secret manager, not the bare `${{postgis.DATABASE_URL}}`
