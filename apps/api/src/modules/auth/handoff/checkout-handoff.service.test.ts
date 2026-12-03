@@ -344,6 +344,33 @@ describe('CheckoutHandoffService', () => {
       expect((await rig.service.consume(legacy)).amr).toEqual(['pwd']);
     });
 
+    it('round-trips a handed-off driver tip and reports null when none was sent', async () => {
+      const withTip = buildRig(keys);
+      const tipped = await withTip.service.issue(USER_ID, CART_ID, ADDRESS_ID, ['pwd'], 750);
+      expect((await withTip.service.consume(tipped.handoffToken)).driverTipCents).toBe(750);
+
+      const without = buildRig(keys);
+      const plain = await without.service.issue(USER_ID, CART_ID, ADDRESS_ID);
+      expect((await without.service.consume(plain.handoffToken)).driverTipCents).toBeNull();
+    });
+
+    it.each([
+      ['-5', -5],
+      ['fractional', 2.5],
+      ['string', '500'],
+    ])('rejects a signed token whose tip claim is malformed (%s)', async (_label, tip) => {
+      const rig = buildRig(keys);
+      const token = jwt.sign({ cartId: CART_ID, addrId: ADDRESS_ID, tip }, keys.privateKeyPem, {
+        algorithm: 'RS256',
+        issuer: 'dankdash',
+        audience: 'dankdash.checkout',
+        subject: USER_ID,
+        jwtid: JTI,
+        expiresIn: 300,
+      });
+      await expect(rig.service.consume(token)).rejects.toMatchObject({ code: 'TOKEN_INVALID' });
+    });
+
     it('rejects a second exchange of the same token with TOKEN_REVOKED', async () => {
       const rig = buildRig(keys);
       const { handoffToken } = await rig.service.issue(USER_ID, CART_ID, ADDRESS_ID);

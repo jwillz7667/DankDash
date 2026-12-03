@@ -31,6 +31,7 @@ import { workersOtelHandle } from './tracing.js';
 import { AeropayAuth, AeropayClient, HttpClient, createUndiciDispatcher } from '@dankdash/aeropay';
 import { assertBootEnv, createLogger, loadEnv } from '@dankdash/config';
 import {
+  CartsRepository,
   DispatchOffersRepository,
   DispensariesRepository,
   DriverLocationHistoryRepository,
@@ -42,8 +43,10 @@ import {
   OrdersRepository,
   PartitionsRepository,
   PaymentTransactionsRepository,
+  PasswordResetTokensRepository,
   PayoutsRepository,
   RefundsRepository,
+  SessionsRepository,
   WebhookEventsProcessedRepository,
   assignHeldDriverEarnings,
   claimUnpaidEntriesForPayout,
@@ -84,6 +87,7 @@ import {
 } from './jobs/partition-management/index.js';
 import { schedulePayoutReconciliationJob } from './jobs/payout-reconciliation/index.js';
 import { schedulePaymentReversalJob, schedulePayoutJob } from './jobs/payouts/index.js';
+import { scheduleTtlSweeperJob } from './jobs/ttl-sweeper/index.js';
 import { scheduleWebhookEventsCleanupJob } from './jobs/webhook-events/index.js';
 /* eslint-enable import/order */
 
@@ -219,6 +223,17 @@ async function main(): Promise<void> {
   );
   const webhookCleanupTask = scheduleWebhookEventsCleanupJob(
     { webhookEvents, logger },
+    { cronMetrics },
+  );
+  // Hard-deletes expired carts (cart_items cascade), sessions and password
+  // reset tokens every 15 minutes (audit M-12). See ttl-sweeper.job.ts.
+  const ttlSweeperTask = scheduleTtlSweeperJob(
+    {
+      carts: new CartsRepository(pool.db),
+      sessions: new SessionsRepository(pool.db),
+      passwordResetTokens: new PasswordResetTokensRepository(pool.db),
+      logger,
+    },
     { cronMetrics },
   );
   const dispatchTask = scheduleDispatchJob({
@@ -396,6 +411,7 @@ async function main(): Promise<void> {
     paymentReversalTask.stop();
     payoutReconciliationTask.stop();
     webhookCleanupTask.stop();
+    ttlSweeperTask.stop();
     dispatchTask.stop();
     offerExpiryTask.stop();
     scheduledReleaseTask.stop();

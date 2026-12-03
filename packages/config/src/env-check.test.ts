@@ -9,6 +9,7 @@ import {
   assertBootEnv,
   checkFeatureFlagCoherence,
   checkProductionBootSafety,
+  checkGeocodingConfig,
   checkJwtKeyPair,
   checkProductionStrict,
   checkTwilioSenderCoherence,
@@ -54,6 +55,8 @@ const VALID_PROD_BASE: Readonly<Record<string, unknown>> = {
   ENABLE_PERSONA: 'false',
   ENABLE_VERIFF: 'false',
   TWILIO_MESSAGING_SERVICE_SID: 'MG0123456789',
+  GEOCODING_PROVIDER: 'google',
+  GOOGLE_MAPS_API_KEY: 'AIzaSyProdKey0123456789',
 };
 
 function findIssue(issues: readonly EnvIssue[], path: string): EnvIssue | undefined {
@@ -109,6 +112,39 @@ describe('checkProductionStrict', () => {
       const issues = checkProductionStrict({ ...VALID_PROD_BASE, LOG_LEVEL: level });
       expect(findIssue(issues, 'LOG_LEVEL')).toBeUndefined();
     }
+  });
+});
+
+describe('checkGeocodingConfig', () => {
+  it('accepts the google provider with a key', () => {
+    expect(checkGeocodingConfig(VALID_PROD_BASE)).toEqual([]);
+  });
+
+  it('flags the fake provider (and an unset provider, which defaults to fake)', () => {
+    expect(
+      findIssue(
+        checkGeocodingConfig({ ...VALID_PROD_BASE, GEOCODING_PROVIDER: 'fake' }),
+        'GEOCODING_PROVIDER',
+      ),
+    ).toBeDefined();
+    const { GEOCODING_PROVIDER: _omit, ...rest } = VALID_PROD_BASE;
+    expect(findIssue(checkGeocodingConfig(rest), 'GEOCODING_PROVIDER')).toBeDefined();
+  });
+
+  it('flags a missing or test-looking GOOGLE_MAPS_API_KEY', () => {
+    const { GOOGLE_MAPS_API_KEY: _omit, ...rest } = VALID_PROD_BASE;
+    expect(findIssue(checkGeocodingConfig(rest), 'GOOGLE_MAPS_API_KEY')).toBeDefined();
+    expect(
+      findIssue(
+        checkGeocodingConfig({ ...VALID_PROD_BASE, GOOGLE_MAPS_API_KEY: 'test_abc' }),
+        'GOOGLE_MAPS_API_KEY',
+      ),
+    ).toBeDefined();
+  });
+
+  it('is part of checkProductionStrict', () => {
+    const issues = checkProductionStrict({ ...VALID_PROD_BASE, GEOCODING_PROVIDER: 'fake' });
+    expect(findIssue(issues, 'GEOCODING_PROVIDER')).toBeDefined();
   });
 });
 

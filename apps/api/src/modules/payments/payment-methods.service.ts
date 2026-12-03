@@ -36,6 +36,7 @@ import {
   canAdvancePaymentStatus,
   isFailedTerminalOrderStatus,
   priorRefundedFromLedger,
+  CHECKOUT_OUTCOME_UNKNOWN_CODE,
   type Database,
   type LedgerEntriesRepository,
   type NewLedgerEntry,
@@ -297,6 +298,13 @@ export class PaymentMethodsService {
    * payment id; we persisted that same id as
    * `payment_transactions.provider_ref` at checkout time, so a single
    * `findByProviderRef('aeropay', objectId)` resolves the row.
+   *
+   * One exception: a checkout charge whose outcome stayed unknown was failed
+   * closed while its row still carried the `pending:` placeholder ref. If
+   * Aeropay did create that payment, its events match no `provider_ref`;
+   * they are matched by the echoed `order_ref` instead, the real id is
+   * adopted onto the row, and a payment that moved money is reversed
+   * (see {@link reverseOutcomeUnknownCharge}).
    */
   async applyWebhook(outcome: AeropayWebhookOutcome): Promise<void> {
     if (outcome.type === 'bank_account.linked') {
@@ -341,23 +349,44 @@ export class PaymentMethodsService {
       return;
     }
     if (outcome.type === 'payment.authorized') {
-      await this.handlePaymentAuthorized(outcome.objectId, outcome.occurredAt);
+      await this.handlePaymentAuthorized(
+        outcome.objectId,
+        outcome.occurredAt,
+        extractOrderRef(outcome.raw),
+      );
       return;
     }
     if (outcome.type === 'payment.settled') {
-      await this.handlePaymentSettled(outcome.objectId, outcome.occurredAt);
+      await this.handlePaymentSettled(
+        outcome.objectId,
+        outcome.occurredAt,
+        extractOrderRef(outcome.raw),
+      );
       return;
     }
     if (outcome.type === 'payment.failed') {
-      await this.handlePaymentFailed(outcome.objectId, outcome.occurredAt, outcome.raw);
+      await this.handlePaymentFailed(
+        outcome.objectId,
+        outcome.occurredAt,
+        outcome.raw,
+        extractOrderRef(outcome.raw),
+      );
       return;
     }
     if (outcome.type === 'payment.canceled') {
-      await this.handlePaymentCanceled(outcome.objectId, outcome.occurredAt);
+      await this.handlePaymentCanceled(
+        outcome.objectId,
+        outcome.occurredAt,
+        extractOrderRef(outcome.raw),
+      );
       return;
     }
     if (outcome.type === 'payment.refunded') {
-      await this.handlePaymentRefunded(outcome.objectId, outcome.occurredAt);
+      await this.handlePaymentRefunded(
+        outcome.objectId,
+        outcome.occurredAt,
+        extractOrderRef(outcome.raw),
+      );
       return;
     }
     // `ignored` / unknown land here as a noop. Returning silently lets the
@@ -416,9 +445,17 @@ export class PaymentMethodsService {
     return all.find((m) => m.type === 'aeropay_ach' && m.status === 'pending') ?? null;
   }
 
-  private async handlePaymentAuthorized(aeropayPaymentId: string, occurredAt: Date): Promise<void> {
-    const tx = await this.findPaymentTransaction(aeropayPaymentId);
+  private async handlePaymentAuthorized(
+    aeropayPaymentId: string,
+    occurredAt: Date,
+    orderRef: string | null,
+  ): Promise<void> {
+    const tx = await this.findPaymentTransaction(aeropayPaymentId, orderRef);
     if (tx === null) return;
+    if (isOutcomeUnknownCheckoutFailure(tx)) {
+      await this.reverseOrphanedCharge(tx, aeropayPaymentId);
+      return;
+    }
     // Forward-only (M-9): only `initiated` may become `authorized`. A replay,
     // or an authorize that arrives after settle/fail/cancel, is dropped, and
     // the repo's compare-and-set drops it again if another writer moved the
@@ -437,7 +474,74 @@ export class PaymentMethodsService {
    * docs/audits/2026-12-02-remediation-contracts.md.
    */
   async settleAeropayPayment(aeropayPaymentId: string, occurredAt: Date): Promise<void> {
-    await this.handlePaymentSettled(aeropayPaymentId, occurredAt);
+    await this.handlePaymentSettled(aeropayPaymentId, occurredAt, null);
+  }
+
+  /**
+   * Reverses an Aeropay payment that exists for a checkout whose charge was
+   * failed closed with an unknown outcome (audit M-4 review). The order is
+   * already `payment_failed` and its stock restored, so the money must go
+   * back: a payment that has not settled is canceled, a settled one is
+   * refunded in full. The row adopts the real Aeropay id and ends
+   * `canceled` / `refunded` (it never got a placement or settlement ledger,
+   * so there is nothing to reverse in the ledger).
+   *
+   * Callers: the payment webhooks (matched by `order_ref`) and checkout,
+   * when a concurrent attempt saw the charge accepted after another attempt
+   * had failed it closed. Idempotent: a row that is not an outcome-unknown
+   * failure (already reversed, or a normal payment) is left alone, and the
+   * refund carries a per-row idempotency key.
+   */
+  async reverseOutcomeUnknownCharge(aeropayPaymentId: string, orderId: string): Promise<void> {
+    const tx = await this.findPaymentTransaction(aeropayPaymentId, orderId);
+    if (tx === null || !isOutcomeUnknownCheckoutFailure(tx)) return;
+    await this.reverseOrphanedCharge(tx, aeropayPaymentId);
+  }
+
+  private async reverseOrphanedCharge(
+    tx: PaymentTransaction,
+    aeropayPaymentId: string,
+  ): Promise<void> {
+    // Ask Aeropay for the authoritative state; the event that brought us
+    // here may already be stale (authorized, then settled).
+    const live = await this.aeropay.getPayment(aeropayPaymentId);
+    if (live.orderRef !== tx.orderId) {
+      this.logger.error(
+        `aeropay payment ${aeropayPaymentId} reports order_ref ${live.orderRef}, not order ` +
+          `${tx.orderId} of payment_tx ${tx.id}; not reversing, reconcile by hand`,
+      );
+      return;
+    }
+    const reversal = {
+      aeropayPaymentId: live.id,
+      aeropayStatus: live.status,
+      reversedBecause: CHECKOUT_OUTCOME_UNKNOWN_CODE,
+    };
+    if (live.status === 'initiated' || live.status === 'authorized') {
+      await this.aeropay.cancelPayment(live.id);
+      await this.paymentTransactions.updateStatus(tx.id, 'canceled', {
+        canceledAt: new Date(),
+        rawResponse: { ...reversal, reversal: 'canceled' },
+      });
+    } else if (live.status === 'settled') {
+      await this.aeropay.refundPayment({
+        paymentId: live.id,
+        amountCents: live.amountCents,
+        reasonCode: 'checkout_outcome_unknown',
+        idempotencyKey: `checkout-reversal:${tx.id}`,
+      });
+      await this.paymentTransactions.updateStatus(tx.id, 'refunded', {
+        rawResponse: { ...reversal, reversal: 'refunded' },
+      });
+    } else {
+      // failed / canceled / refunded upstream: no money is held. The row
+      // keeps its failed status and now carries the real id.
+      return;
+    }
+    this.logger.warn(
+      `reversed aeropay payment ${live.id} (${live.status}, ${String(live.amountCents)}c) for ` +
+        `order ${tx.orderId}: its checkout had been failed closed with an unknown outcome`,
+    );
   }
 
   /**
@@ -463,9 +567,17 @@ export class PaymentMethodsService {
    * throws: the distribution clamps the share at zero and the platform absorbs
    * the shortfall (see @dankdash/pricing `computeSettlementDistribution`).
    */
-  async handlePaymentSettled(aeropayPaymentId: string, occurredAt: Date): Promise<void> {
-    const tx = await this.findPaymentTransaction(aeropayPaymentId);
+  async handlePaymentSettled(
+    aeropayPaymentId: string,
+    occurredAt: Date,
+    orderRef: string | null,
+  ): Promise<void> {
+    const tx = await this.findPaymentTransaction(aeropayPaymentId, orderRef);
     if (tx === null) return;
+    if (isOutcomeUnknownCheckoutFailure(tx)) {
+      await this.reverseOrphanedCharge(tx, aeropayPaymentId);
+      return;
+    }
     // Replays and late settles on a failed / canceled / refunded row are
     // dropped (forward-only rule).
     if (!canAdvancePaymentStatus(tx.status, 'settled')) return;
@@ -573,8 +685,9 @@ export class PaymentMethodsService {
     aeropayPaymentId: string,
     occurredAt: Date,
     raw: Readonly<Record<string, unknown>>,
+    orderRef: string | null,
   ): Promise<void> {
-    const tx = await this.findPaymentTransaction(aeropayPaymentId);
+    const tx = await this.findPaymentTransaction(aeropayPaymentId, orderRef);
     if (tx === null) return;
     const { failureCode, failureReason } = extractFailureDetails(raw);
 
@@ -689,8 +802,12 @@ export class PaymentMethodsService {
     );
   }
 
-  private async handlePaymentCanceled(aeropayPaymentId: string, occurredAt: Date): Promise<void> {
-    const tx = await this.findPaymentTransaction(aeropayPaymentId);
+  private async handlePaymentCanceled(
+    aeropayPaymentId: string,
+    occurredAt: Date,
+    orderRef: string | null,
+  ): Promise<void> {
+    const tx = await this.findPaymentTransaction(aeropayPaymentId, orderRef);
     if (tx === null) return;
     // Forward-only: a settled / failed / refunded row is never canceled.
     if (!canAdvancePaymentStatus(tx.status, 'canceled')) return;
@@ -719,8 +836,12 @@ export class PaymentMethodsService {
    *
    * Idempotent: once the row is `refunded`, a replay short-circuits.
    */
-  private async handlePaymentRefunded(aeropayPaymentId: string, occurredAt: Date): Promise<void> {
-    const tx = await this.findPaymentTransaction(aeropayPaymentId);
+  private async handlePaymentRefunded(
+    aeropayPaymentId: string,
+    occurredAt: Date,
+    orderRef: string | null,
+  ): Promise<void> {
+    const tx = await this.findPaymentTransaction(aeropayPaymentId, orderRef);
     if (tx === null) {
       this.logger.warn(
         `payment.refunded for unknown aeropay payment ${aeropayPaymentId} — ignoring`,
@@ -790,12 +911,71 @@ export class PaymentMethodsService {
     }
   }
 
+  /**
+   * Resolves the row for an Aeropay payment id. Normally by `provider_ref`.
+   * When that misses and the event names an order, falls back to that
+   * order's outcome-unknown checkout charge (still on its `pending:` ref),
+   * but only after Aeropay confirms the payment really belongs to that order
+   * and is for that amount; the real id is then adopted onto the row
+   * (first-wins), so later events match it directly.
+   */
   private async findPaymentTransaction(
     aeropayPaymentId: string,
+    orderRef: string | null,
   ): Promise<PaymentTransaction | null> {
+    const direct = await this.paymentTransactions.findByProviderRef('aeropay', aeropayPaymentId);
+    if (direct !== null || orderRef === null) return direct;
+    const orphan = await this.paymentTransactions.findOutcomeUnknownCheckoutCharge(orderRef);
+    if (orphan === null) return null;
+    const live = await this.aeropay.getPayment(aeropayPaymentId);
+    if (live.orderRef !== orphan.orderId || live.amountCents !== orphan.amountCents) {
+      this.logger.error(
+        `aeropay payment ${aeropayPaymentId} does not match outcome-unknown payment_tx ` +
+          `${orphan.id} (order_ref ${live.orderRef}, ${String(live.amountCents)}c); not adopting`,
+      );
+      return null;
+    }
+    const adopted = await this.paymentTransactions.adoptProviderRef(
+      orphan.id,
+      orphan.providerRef,
+      aeropayPaymentId,
+    );
+    if (adopted !== null) {
+      this.logger.warn(
+        `aeropay payment ${aeropayPaymentId} matched outcome-unknown checkout payment_tx ` +
+          `${orphan.id} (order ${orphan.orderId}) by order_ref`,
+      );
+      return adopted;
+    }
+    // A concurrent delivery adopted it first.
     return this.paymentTransactions.findByProviderRef('aeropay', aeropayPaymentId);
   }
 }
+
+/**
+ * A checkout charge failed closed because its outcome was unknown. If
+ * Aeropay reports that payment as existing, it must be reversed: the order
+ * is `payment_failed` and will never be fulfilled.
+ */
+function isOutcomeUnknownCheckoutFailure(tx: PaymentTransaction): boolean {
+  return (
+    tx.provider === 'aeropay' &&
+    tx.status === 'failed' &&
+    tx.failureCode === CHECKOUT_OUTCOME_UNKNOWN_CODE
+  );
+}
+
+/** `data.object.order_ref` of a verified `payment.*` webhook envelope. */
+function extractOrderRef(raw: Readonly<Record<string, unknown>>): string | null {
+  const data = raw['data'];
+  if (typeof data !== 'object' || data === null) return null;
+  const object = (data as Record<string, unknown>)['object'];
+  if (typeof object !== 'object' || object === null) return null;
+  const orderRef = (object as Record<string, unknown>)['order_ref'];
+  return typeof orderRef === 'string' && UUID_PATTERN.test(orderRef) ? orderRef : null;
+}
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 
 function toResponse(row: PaymentMethod): PaymentMethodResponse {
   return {

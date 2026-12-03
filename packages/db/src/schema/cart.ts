@@ -5,6 +5,14 @@ import { dispensaries } from './dispensaries.js';
 import { users } from './identity.js';
 import { promoCodes } from './promotions.js';
 
+/**
+ * Upper bound on a single cart line's quantity. The add/patch DTOs cap each
+ * request at this value and the merge-on-add upsert clamps the running total
+ * with `LEAST(...)`, so repeated adds can never overflow the `integer` column
+ * (audit L-11). Backed by the `cart_items_qty_max` CHECK (migration 0036).
+ */
+export const CART_LINE_QUANTITY_MAX = 9_999;
+
 export const carts = pgTable(
   'carts',
   {
@@ -50,6 +58,7 @@ export const cartItems = pgTable(
   (table) => [
     unique('cart_items_cart_listing_uq').on(table.cartId, table.listingId),
     check('cart_items_qty_positive', sql`${table.quantity} > 0`),
+    check('cart_items_qty_max', sql`${table.quantity} <= 9999`),
     index('cart_items_cart_idx').on(table.cartId),
   ],
 );

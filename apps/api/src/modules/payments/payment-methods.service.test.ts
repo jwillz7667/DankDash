@@ -20,7 +20,9 @@
 import {
   type AeropayBankAccount,
   type AeropayLinkSession,
+  type AeropayPayment,
   type AeropayWebhookOutcome,
+  type RefundPaymentInput,
 } from '@dankdash/aeropay';
 import {
   buildRefundLedgerEntries,
@@ -348,9 +350,45 @@ class FakeAeropayClient implements AeropayClientLike {
   // rest. Presence forces AeropayClientLike conformance at compile time
   // so a future interface change does not silently bypass these tests.
   createPayment = (): Promise<never> => Promise.reject(new Error('not used in payment-methods'));
-  getPayment = (): Promise<never> => Promise.reject(new Error('not used in payment-methods'));
-  cancelPayment = (): Promise<never> => Promise.reject(new Error('not used in payment-methods'));
-  refundPayment = (): Promise<never> => Promise.reject(new Error('not used in payment-methods'));
+
+  /** Upstream payments the outcome-unknown reversal path may look up. */
+  paymentsById = new Map<string, AeropayPayment>();
+  getPaymentCalls: string[] = [];
+  cancelCalls: string[] = [];
+  refundCalls: RefundPaymentInput[] = [];
+  /** When set, the next cancel/refund rejects with it. */
+  nextReversalError: Error | null = null;
+
+  getPayment = (id: string): Promise<AeropayPayment> => {
+    this.getPaymentCalls.push(id);
+    const payment = this.paymentsById.get(id);
+    if (payment === undefined) return Promise.reject(new Error(`unexpected getPayment: ${id}`));
+    return Promise.resolve(payment);
+  };
+
+  cancelPayment = (id: string): Promise<AeropayPayment> => {
+    this.cancelCalls.push(id);
+    return this.reversed(id, 'canceled');
+  };
+
+  refundPayment = (input: RefundPaymentInput): Promise<AeropayPayment> => {
+    this.refundCalls.push(input);
+    return this.reversed(input.paymentId, 'refunded');
+  };
+
+  private reversed(id: string, status: AeropayPayment['status']): Promise<AeropayPayment> {
+    if (this.nextReversalError !== null) {
+      const err = this.nextReversalError;
+      this.nextReversalError = null;
+      return Promise.reject(err);
+    }
+    const payment = this.paymentsById.get(id);
+    if (payment === undefined) return Promise.reject(new Error(`unexpected reversal: ${id}`));
+    const next = { ...payment, status };
+    this.paymentsById.set(id, next);
+    return Promise.resolve(next);
+  }
+
   createPayout = (): Promise<never> => Promise.reject(new Error('not used in payment-methods'));
 }
 
@@ -386,6 +424,31 @@ class FakePaymentTransactionsRepo {
     row.reviewReason = reason;
     return Promise.resolve(row);
   };
+  adoptCalls: Array<{ id: string; expectedRef: string; providerRef: string }> = [];
+
+  findOutcomeUnknownCheckoutCharge = (orderId: string): Promise<PaymentTransaction | null> =>
+    Promise.resolve(
+      this.rows.find(
+        (r) =>
+          r.orderId === orderId &&
+          r.provider === 'aeropay' &&
+          r.status === 'failed' &&
+          r.failureCode === 'CHARGE_OUTCOME_UNKNOWN' &&
+          r.providerRef.startsWith('pending:'),
+      ) ?? null,
+    );
+
+  adoptProviderRef = (
+    id: string,
+    expectedRef: string,
+    providerRef: string,
+  ): Promise<PaymentTransaction | null> => {
+    this.adoptCalls.push({ id, expectedRef, providerRef });
+    const row = this.rows.find((r) => r.id === id && r.providerRef === expectedRef);
+    if (row === undefined) return Promise.resolve(null);
+    row.providerRef = providerRef;
+    return Promise.resolve(row);
+  };
 
   findByProviderRef = (
     provider: string,
@@ -414,6 +477,7 @@ class FakePaymentTransactionsRepo {
     if (patch.canceledAt !== undefined) row.canceledAt = patch.canceledAt;
     if (patch.failureCode !== undefined) row.failureCode = patch.failureCode;
     if (patch.failureReason !== undefined) row.failureReason = patch.failureReason;
+    if (patch.rawResponse !== undefined) row.rawResponse = patch.rawResponse;
     row.updatedAt = new Date('2026-05-02T13:00:00.000Z');
     return Promise.resolve(row);
   };
@@ -2521,5 +2585,195 @@ describe('PaymentMethodsService.applyWebhook — payment.refunded', () => {
     txRepo.updateStatus = (): Promise<PaymentTransaction | null> => Promise.resolve(null);
 
     await expect(service.applyWebhook(REFUNDED_EVENT)).rejects.toBeInstanceOf(RepositoryError);
+  });
+});
+
+describe('PaymentMethodsService — late Aeropay events for an outcome-unknown checkout (M-4 review)', () => {
+  const PENDING_REF = `pending:${PAYMENT_TX_ID}`;
+  const LATE_ID = 'pay_late_123';
+
+  function seedUnknownOutcome(status: AeropayPayment['status']): ReturnType<typeof build> & {
+    readonly event: (type: AeropayWebhookOutcome['type']) => AeropayWebhookOutcome;
+  } {
+    const rig = build();
+    rig.txRepo.rows.push(
+      makePaymentTransaction({
+        providerRef: PENDING_REF,
+        status: 'failed',
+        failureCode: 'CHARGE_OUTCOME_UNKNOWN',
+        failedAt: new Date('2026-05-01T00:00:05.000Z'),
+      }),
+    );
+    rig.ordersRepo.rows.push(makeOrder({ status: 'payment_failed' }));
+    rig.aeropay.paymentsById.set(LATE_ID, {
+      id: LATE_ID,
+      status,
+      amountCents: SAMPLE_ORDER_TOTAL_CENTS,
+      bankAccountId: 'apm_abc123',
+      customerRef: USER_ID,
+      orderRef: ORDER_ID,
+      createdAt: new Date('2026-05-01T00:00:01.000Z'),
+    });
+    const event = (type: AeropayWebhookOutcome['type']): AeropayWebhookOutcome =>
+      ({
+        type,
+        eventId: `evt_${type}`,
+        objectId: LATE_ID,
+        occurredAt: WEBHOOK_OCCURRED_AT,
+        raw: { data: { object: { id: LATE_ID, order_ref: ORDER_ID } } },
+      }) as AeropayWebhookOutcome;
+    return { ...rig, event };
+  }
+
+  it('does not drop a late payment.settled: it adopts the real id and refunds the payment', async () => {
+    const { service, txRepo, aeropay, ledgerRepo, event } = seedUnknownOutcome('settled');
+
+    await service.applyWebhook(event('payment.settled'));
+
+    expect(txRepo.adoptCalls).toEqual([
+      { id: PAYMENT_TX_ID, expectedRef: PENDING_REF, providerRef: LATE_ID },
+    ]);
+    expect(aeropay.refundCalls).toEqual([
+      {
+        paymentId: LATE_ID,
+        amountCents: SAMPLE_ORDER_TOTAL_CENTS,
+        reasonCode: 'checkout_outcome_unknown',
+        idempotencyKey: `checkout-reversal:${PAYMENT_TX_ID}`,
+      },
+    ]);
+    const row = txRepo.rows[0];
+    expect(row?.providerRef).toBe(LATE_ID);
+    expect(row?.status).toBe('refunded');
+    // Never booked, so nothing to reverse in the ledger, and never settled
+    // into the distribution ledger either.
+    expect(ledgerRepo.recordTransactionCalls).toEqual([]);
+  });
+
+  it('cancels a late payment that is only authorized', async () => {
+    const { service, txRepo, aeropay, event } = seedUnknownOutcome('authorized');
+
+    await service.applyWebhook(event('payment.authorized'));
+
+    expect(aeropay.cancelCalls).toEqual([LATE_ID]);
+    expect(aeropay.refundCalls).toEqual([]);
+    expect(txRepo.rows[0]?.status).toBe('canceled');
+    expect(txRepo.rows[0]?.canceledAt).not.toBeNull();
+  });
+
+  it('refunds when Aeropay says the authorized payment has since settled', async () => {
+    const { service, aeropay, txRepo, event } = seedUnknownOutcome('settled');
+
+    await service.applyWebhook(event('payment.authorized'));
+
+    expect(aeropay.cancelCalls).toEqual([]);
+    expect(aeropay.refundCalls).toHaveLength(1);
+    expect(txRepo.rows[0]?.status).toBe('refunded');
+  });
+
+  it('is idempotent: a replayed event after the reversal changes nothing', async () => {
+    const { service, aeropay, event } = seedUnknownOutcome('settled');
+
+    await service.applyWebhook(event('payment.settled'));
+    await service.applyWebhook(event('payment.settled'));
+    await service.applyWebhook(event('payment.refunded'));
+
+    expect(aeropay.refundCalls).toHaveLength(1);
+  });
+
+  it('keeps the row reversible when the reversal call fails (the webhook retries)', async () => {
+    const { service, aeropay, txRepo, event } = seedUnknownOutcome('settled');
+    aeropay.nextReversalError = new Error('aeropay 503');
+
+    await expect(service.applyWebhook(event('payment.settled'))).rejects.toThrow('aeropay 503');
+    expect(txRepo.rows[0]?.status).toBe('failed');
+    expect(txRepo.rows[0]?.providerRef).toBe(LATE_ID);
+
+    // Retry finds the row by its adopted id and completes the refund.
+    await service.applyWebhook(event('payment.settled'));
+    expect(txRepo.rows[0]?.status).toBe('refunded');
+    expect(aeropay.refundCalls).toHaveLength(2);
+  });
+
+  it('records a late payment.failed without reversing anything', async () => {
+    const { service, aeropay, txRepo, event } = seedUnknownOutcome('failed');
+
+    await service.applyWebhook(event('payment.failed'));
+
+    expect(txRepo.rows[0]?.providerRef).toBe(LATE_ID);
+    expect(txRepo.rows[0]?.status).toBe('failed');
+    expect(aeropay.cancelCalls).toEqual([]);
+    expect(aeropay.refundCalls).toEqual([]);
+  });
+
+  it('refuses to adopt a payment Aeropay attributes to a different order or amount', async () => {
+    const { service, aeropay, txRepo, event } = seedUnknownOutcome('settled');
+    const live = aeropay.paymentsById.get(LATE_ID);
+    if (live === undefined) throw new TypeError('fixture');
+    aeropay.paymentsById.set(LATE_ID, { ...live, amountCents: 1 });
+
+    await service.applyWebhook(event('payment.settled'));
+
+    expect(txRepo.adoptCalls).toEqual([]);
+    expect(txRepo.rows[0]?.providerRef).toBe(PENDING_REF);
+    expect(aeropay.refundCalls).toEqual([]);
+  });
+
+  it('ignores an unmatched event that carries no usable order_ref', async () => {
+    const { service, aeropay, txRepo } = seedUnknownOutcome('settled');
+
+    await service.applyWebhook({
+      type: 'payment.settled',
+      eventId: 'evt_x',
+      objectId: LATE_ID,
+      occurredAt: WEBHOOK_OCCURRED_AT,
+      raw: { data: { object: { id: LATE_ID, order_ref: 'not-a-uuid' } } },
+    });
+
+    expect(aeropay.getPaymentCalls).toEqual([]);
+    expect(txRepo.rows[0]?.providerRef).toBe(PENDING_REF);
+  });
+
+  it('reverseOutcomeUnknownCharge (checkout lost race) reverses by order id', async () => {
+    const { service, aeropay, txRepo } = seedUnknownOutcome('authorized');
+
+    await service.reverseOutcomeUnknownCharge(LATE_ID, ORDER_ID);
+
+    expect(aeropay.cancelCalls).toEqual([LATE_ID]);
+    expect(txRepo.rows[0]?.status).toBe('canceled');
+  });
+
+  it('reverseOutcomeUnknownCharge leaves a normal payment alone', async () => {
+    const { service, aeropay, txRepo } = build();
+    txRepo.rows.push(makePaymentTransaction({ status: 'authorized' }));
+
+    await service.reverseOutcomeUnknownCharge(AEROPAY_PAYMENT_ID, ORDER_ID);
+
+    expect(aeropay.getPaymentCalls).toEqual([]);
+    expect(txRepo.rows[0]?.status).toBe('authorized');
+  });
+
+  it('does not reverse when Aeropay reports a different order for an adopted id', async () => {
+    const { service, aeropay, txRepo } = build();
+    txRepo.rows.push(
+      makePaymentTransaction({
+        providerRef: LATE_ID,
+        status: 'failed',
+        failureCode: 'CHARGE_OUTCOME_UNKNOWN',
+      }),
+    );
+    aeropay.paymentsById.set(LATE_ID, {
+      id: LATE_ID,
+      status: 'settled',
+      amountCents: SAMPLE_ORDER_TOTAL_CENTS,
+      bankAccountId: 'apm_abc123',
+      customerRef: USER_ID,
+      orderRef: '01935f3d-0000-7000-8000-0000000000ff',
+      createdAt: new Date('2026-05-01T00:00:01.000Z'),
+    });
+
+    await service.reverseOutcomeUnknownCharge(LATE_ID, ORDER_ID);
+
+    expect(aeropay.refundCalls).toEqual([]);
+    expect(txRepo.rows[0]?.status).toBe('failed');
   });
 });

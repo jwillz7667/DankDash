@@ -195,6 +195,7 @@ export class AuthController {
       body.cartId,
       body.deliveryAddressId,
       user.amr ?? AMR_PASSWORD,
+      body.driverTipCents,
     );
   }
 
@@ -220,6 +221,7 @@ export class AuthController {
       expiresInSeconds: session.expiresInSeconds,
       cartId: claims.cartId,
       deliveryAddressId: claims.deliveryAddressId,
+      driverTipCents: claims.driverTipCents,
     };
   }
 }

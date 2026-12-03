@@ -297,6 +297,56 @@ describe('/v1/carts — CRUD + compliance preview', () => {
     });
     expect(read.statusCode).toBe(404);
   });
+
+  it('an expired cart is dead: 410 on read/add, and POST /v1/carts starts a fresh one (M-12)', async () => {
+    const token = signTokenFor(app, { userId: SEED_IDS.user.customer1, role: 'customer' });
+    const create = await app.inject({
+      method: 'POST',
+      url: '/v1/carts',
+      headers: { ...bearer(token), 'content-type': 'application/json' },
+      payload: { dispensaryId: SEED_IDS.dispensary.mpls },
+    });
+    const cart = create.json<CartBody>();
+    const add = await app.inject({
+      method: 'POST',
+      url: `/v1/carts/${cart.id}/items`,
+      headers: { ...bearer(token), 'content-type': 'application/json' },
+      payload: { listingId: SEED_IDS.listing.mplsNorthernLights7g, quantity: 1 },
+    });
+    expect(add.statusCode).toBe(201);
+    // Tie the expiry to the (frozen) app clock, which is what the API compares
+    // against; postgres-js .unsafe needs an ISO string for timestamptz.
+    await getPool().sql.unsafe(`UPDATE carts SET expires_at = $2 WHERE id = $1`, [
+      cart.id,
+      new Date(Date.now() - 60_000).toISOString(),
+    ]);
+
+    const read = await app.inject({
+      method: 'GET',
+      url: `/v1/carts/${cart.id}`,
+      headers: bearer(token),
+    });
+    expect(read.statusCode).toBe(410);
+    expect(read.json<{ error: { code: string } }>().error.code).toBe('CART_EXPIRED');
+    const addAgain = await app.inject({
+      method: 'POST',
+      url: `/v1/carts/${cart.id}/items`,
+      headers: { ...bearer(token), 'content-type': 'application/json' },
+      payload: { listingId: SEED_IDS.listing.mplsNorthernLights7g, quantity: 1 },
+    });
+    expect(addAgain.statusCode).toBe(410);
+
+    const fresh = await app.inject({
+      method: 'POST',
+      url: '/v1/carts',
+      headers: { ...bearer(token), 'content-type': 'application/json' },
+      payload: { dispensaryId: SEED_IDS.dispensary.mpls },
+    });
+    expect(fresh.statusCode).toBe(201);
+    const freshCart = fresh.json<CartBody>();
+    expect(freshCart.id).not.toBe(cart.id);
+    expect(freshCart.items).toEqual([]);
+  });
 });
 
 function aliceAddressId(): string {

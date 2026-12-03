@@ -8,6 +8,9 @@
  * checkout.service.ts for the rationale).
  *
  * AuthModule is imported for RolesGuard (the controller's @UseGuards).
+ * OrdersModule supplies OrderTransitionService (a declined charge moves the
+ * order to `payment_failed` through the chokepoint); PaymentsModule supplies
+ * the Aeropay client and PaymentMethodsService (sync-settlement handler).
  * JwtAuthGuard is already bound globally so any non-@Public request
  * reaches the controller with `req.user` populated.
  *
@@ -21,6 +24,7 @@ import {
   DispensaryListingsRepository,
   LedgerEntriesRepository,
   OrderEventsRepository,
+  OrderInventoryRestorationsRepository,
   OrderItemsRepository,
   OrdersRepository,
   PaymentMethodsRepository,
@@ -37,6 +41,9 @@ import { ConfigService } from '@nestjs/config';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { DRIZZLE_DB } from '../../infrastructure/drizzle.module.js';
 import { AuthModule } from '../auth/auth.module.js';
+import { OrderTransitionService } from '../orders/order-transition.service.js';
+import { OrdersModule } from '../orders/orders.module.js';
+import { PaymentMethodsService } from '../payments/payment-methods.service.js';
 import { PaymentsModule } from '../payments/payments.module.js';
 import { AEROPAY_CLIENT, type AeropayClientLike } from '../payments/tokens.js';
 import { CheckoutCapabilitiesController } from './checkout-capabilities.controller.js';
@@ -68,17 +75,27 @@ export function createCheckoutScopedRepos(scopedDb: Database): CheckoutScopedRep
     ledgerEntries: new LedgerEntriesRepository(scopedDb),
     promoCodes: new PromoCodesRepository(scopedDb),
     promoRedemptions: new PromoRedemptionsRepository(scopedDb),
+    inventoryRestorations: new OrderInventoryRestorationsRepository(scopedDb),
   };
 }
 
 const checkoutServiceProvider: FactoryProvider<CheckoutService> = {
   provide: CheckoutService,
-  inject: [DRIZZLE_DB, AEROPAY_CLIENT, ConfigService, EventEmitter2],
+  inject: [
+    DRIZZLE_DB,
+    AEROPAY_CLIENT,
+    ConfigService,
+    EventEmitter2,
+    OrderTransitionService,
+    PaymentMethodsService,
+  ],
   useFactory: (
     db: Database,
     aeropay: AeropayClientLike,
     config: ConfigService,
     eventEmitter: EventEmitter2,
+    orderTransitions: OrderTransitionService,
+    paymentMethods: PaymentMethodsService,
   ): CheckoutService =>
     new CheckoutService(
       db,
@@ -86,11 +103,13 @@ const checkoutServiceProvider: FactoryProvider<CheckoutService> = {
       aeropay,
       config.get<boolean>('PAYMENTS_BYPASS_ENABLED') ?? false,
       eventEmitter,
+      orderTransitions,
+      paymentMethods,
     ),
 };
 
 @Module({
-  imports: [AuthModule, PaymentsModule],
+  imports: [AuthModule, PaymentsModule, OrdersModule],
   controllers: [CheckoutController, CheckoutCapabilitiesController],
   providers: [checkoutServiceProvider],
   exports: [CheckoutService],

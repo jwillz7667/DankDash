@@ -1,12 +1,13 @@
 /**
  * Apple §10.4 checkout-handoff token service.
  *
- *   issue(userId, cartId, deliveryAddressId)
+ *   issue(userId, cartId, deliveryAddressId, driverTipCents?)
  *     - Verifies cart ownership (CartsRepository.findByIdForUser)
  *     - Verifies address ownership (UserAddressesRepository.findById + userId
  *       match + not soft-deleted)
  *     - Mints a short-lived RS256-signed JWT (5-min TTL by default) scoped
  *       to `aud: 'dankdash.checkout'`, carrying { sub, cartId, addrId, jti }
+ *       plus `tip` (integer cents) when the app handed off a driver tip
  *     - Returns { handoffToken, exchangeUrl, expiresAt } — exchangeUrl is
  *       fully composed against CHECKOUT_BASE_URL so iOS never templates URLs.
  *
@@ -76,6 +77,8 @@ export interface CheckoutHandoffClaims {
   readonly amr: readonly AuthMethod[];
   readonly cartId: string;
   readonly deliveryAddressId: string;
+  /** Driver tip chosen in the app, in cents; `null` when none was sent. */
+  readonly driverTipCents: number | null;
   readonly jti: string;
   readonly issuedAt: Date;
   readonly expiresAt: Date;
@@ -124,6 +127,7 @@ export class CheckoutHandoffService {
     cartId: string,
     deliveryAddressId: string,
     amr: readonly AuthMethod[] = AMR_PASSWORD,
+    driverTipCents?: number,
   ): Promise<CheckoutHandoffResponse> {
     const repos = this.reposFor(this.db);
 
@@ -161,6 +165,7 @@ export class CheckoutHandoffService {
         cartId,
         addrId: deliveryAddressId,
         amr: [...amr],
+        ...(driverTipCents !== undefined ? { tip: driverTipCents } : {}),
       },
       this.privateKey,
       options,
@@ -239,6 +244,7 @@ export class CheckoutHandoffService {
     const sub = raw['sub'];
     const cartId = raw['cartId'];
     const addrId = raw['addrId'];
+    const tip = raw['tip'];
     const jti = raw['jti'];
     const iat = raw['iat'];
     const exp = raw['exp'];
@@ -248,7 +254,8 @@ export class CheckoutHandoffService {
       typeof addrId !== 'string' ||
       typeof jti !== 'string' ||
       typeof iat !== 'number' ||
-      typeof exp !== 'number'
+      typeof exp !== 'number' ||
+      (tip !== undefined && !(typeof tip === 'number' && Number.isInteger(tip) && tip >= 0))
     ) {
       throw new AuthError('TOKEN_INVALID', 'checkout handoff token claims malformed');
     }
@@ -257,6 +264,7 @@ export class CheckoutHandoffService {
       amr: parseAmr(raw['amr']),
       cartId,
       deliveryAddressId: addrId,
+      driverTipCents: typeof tip === 'number' ? tip : null,
       jti,
       issuedAt: new Date(iat * 1000),
       expiresAt: new Date(exp * 1000),

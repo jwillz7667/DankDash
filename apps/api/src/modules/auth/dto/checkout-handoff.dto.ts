@@ -2,7 +2,7 @@
  * /v1/auth/checkout-handoff DTOs.
  *
  *   POST /v1/auth/checkout-handoff
- *     body     { cartId, deliveryAddressId }
+ *     body     { cartId, deliveryAddressId, driverTipCents? }
  *     response { handoffToken, exchangeUrl, expiresAt }
  *
  * The iOS consumer mints a single-shot token, opens the returned
@@ -18,11 +18,19 @@
  */
 import { createZodDto } from 'nestjs-zod';
 import { z } from 'zod';
+import { MAX_DRIVER_TIP_CENTS, MIN_DRIVER_TIP_CENTS } from '../../checkout/dto/index.js';
 
+/**
+ * `driverTipCents` (optional) carries the tip the customer picked in the iOS
+ * cart into checkout-web, which pre-selects it (remediation contracts,
+ * "Checkout handoff tip"). Same bounds as the checkout request's tip; the
+ * checkout request remains the authoritative tip.
+ */
 export const CheckoutHandoffRequestSchema = z
   .object({
     cartId: z.string().uuid(),
     deliveryAddressId: z.string().uuid(),
+    driverTipCents: z.number().int().min(MIN_DRIVER_TIP_CENTS).max(MAX_DRIVER_TIP_CENTS).optional(),
   })
   .strict();
 export class CheckoutHandoffRequestDto extends createZodDto(CheckoutHandoffRequestSchema) {}
@@ -41,7 +49,7 @@ export type CheckoutHandoffResponse = z.infer<typeof CheckoutHandoffResponseSche
  *
  *   body     { handoff }   — the single-shot JWT from the iOS hand-off
  *   response { accessToken, tokenType, expiresInSeconds, cartId,
- *              deliveryAddressId }
+ *              deliveryAddressId, driverTipCents }
  *
  * checkout-web (the Apple §10.4 web surface) calls this server-side the
  * moment Safari opens `${CHECKOUT_BASE_URL}/checkout?handoff=<jwt>`. The
@@ -69,6 +77,8 @@ export const CheckoutHandoffExchangeResponseSchema = z
     expiresInSeconds: z.number().int().positive(),
     cartId: z.string().uuid(),
     deliveryAddressId: z.string().uuid(),
+    /** The tip chosen in the app, or `null` when none was handed off. */
+    driverTipCents: z.number().int().nullable(),
   })
   .strict();
 export type CheckoutHandoffExchangeResponse = z.infer<typeof CheckoutHandoffExchangeResponseSchema>;

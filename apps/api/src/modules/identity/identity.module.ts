@@ -31,9 +31,12 @@ import {
   type Database,
 } from '@dankdash/db';
 import { Module, type FactoryProvider } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { DRIZZLE_DB } from '../../infrastructure/drizzle.module.js';
 import { AuthModule } from '../auth/auth.module.js';
 import { SessionRevocationService } from '../auth/jwt/session-revocation.service.js';
+import { GeocodingModule } from '../geocoding/geocoding.module.js';
+import { GEOCODING_SERVICE, type GeocodingService } from '../geocoding/geocoding.types.js';
 import {
   AccountDeletionService,
   type AccountDeletionScopedRepos,
@@ -90,13 +93,15 @@ const identityServiceProvider: FactoryProvider<IdentityService> = {
 
 const addressesServiceProvider: FactoryProvider<AddressesService> = {
   provide: AddressesService,
-  inject: [DRIZZLE_DB],
-  useFactory: (db: Database): AddressesService =>
+  inject: [DRIZZLE_DB, GEOCODING_SERVICE, ConfigService],
+  useFactory: (db: Database, geocoder: GeocodingService, config: ConfigService): AddressesService =>
     new AddressesService(
       db,
       (scopedDb): AddressesScopedRepos => ({
         userAddresses: new UserAddressesRepository(scopedDb),
       }),
+      geocoder,
+      { maxDriftMeters: config.get<number>('GEOCODING_MAX_DRIFT_METERS') ?? 300 },
     ),
 };
 
@@ -120,7 +125,7 @@ const accountDeletionServiceProvider: FactoryProvider<AccountDeletionService> = 
 };
 
 @Module({
-  imports: [AuthModule, PersonaModule],
+  imports: [AuthModule, PersonaModule, GeocodingModule],
   controllers: [IdentityController, KycWebhookController, AddressesController],
   providers: [
     dispensaryStaffRepositoryProvider,

@@ -46,6 +46,27 @@ export type UpdateUserAddressPatch = Partial<{
   readonly deliveryInstructions: NewUserAddress['deliveryInstructions'];
 }>;
 
+/**
+ * The address fields a server-side geocode was computed from. A verified
+ * update is applied only while the row still holds exactly these values, so
+ * a concurrent edit that changed one of them cannot be combined with this
+ * one into an address that was never geocoded.
+ */
+export interface GeocodedAddressFields {
+  readonly line1: string;
+  readonly city: string;
+  readonly region: string;
+  readonly postalCode: string;
+  readonly country: string;
+}
+
+/** Stamp for an update whose merged address the API has just geocoded. */
+export interface AddressVerificationStamp {
+  readonly validatedAt: Date;
+  /** The pre-update row values the geocoded (merged) address was built on. */
+  readonly ifUnchanged: GeocodedAddressFields;
+}
+
 interface UserAddressRow extends Omit<UserAddress, 'location'> {
   readonly location: string;
 }
@@ -386,18 +407,58 @@ export class UserAddressesRepository extends BaseRepository {
    * row (location parsed back into a GeoPoint), or `null` if no row matches —
    * the caller decides whether that means 404 or cross-user RLS reject.
    * `setDefault` is the only path for flipping `is_default`.
+   *
+   * Validation flag (audit H-2): pass `verification` when the API has just
+   * geocoded the patched address server-side; the row is then stamped
+   * `is_validated = true`. Without it, any change to a location-bearing
+   * field (street, city, region, ZIP, country, coordinates) clears the flag,
+   * so an unverified edit can never inherit an earlier verification.
+   *
+   * A verified update is conditional: it applies only while the row's
+   * street, city, region, ZIP and country still equal
+   * `verification.ifUnchanged` (the values the geocoded address was merged
+   * from). If a concurrent PATCH changed any of them, nothing is written and
+   * `null` comes back; the caller re-reads, re-geocodes and retries.
    */
-  async update(id: string, patch: UpdateUserAddressPatch): Promise<UserAddress | null> {
+  async update(
+    id: string,
+    patch: UpdateUserAddressPatch,
+    verification?: AddressVerificationStamp,
+  ): Promise<UserAddress | null> {
     const { location, ...rest } = patch;
+    const touchesLocation =
+      location !== undefined ||
+      patch.line1 !== undefined ||
+      patch.city !== undefined ||
+      patch.region !== undefined ||
+      patch.postalCode !== undefined ||
+      patch.country !== undefined;
+    const validation =
+      verification !== undefined
+        ? { isValidated: true, validatedAt: verification.validatedAt }
+        : touchesLocation
+          ? { isValidated: false, validatedAt: null }
+          : {};
     const payload = {
       ...rest,
       ...(location !== undefined ? { location: pointToSql(location) } : {}),
+      ...validation,
       updatedAt: new Date(),
     };
+    const unchanged =
+      verification === undefined
+        ? []
+        : [
+            eq(userAddresses.line1, verification.ifUnchanged.line1),
+            eq(userAddresses.city, verification.ifUnchanged.city),
+            eq(userAddresses.region, verification.ifUnchanged.region),
+            eq(userAddresses.postalCode, verification.ifUnchanged.postalCode),
+            eq(userAddresses.country, verification.ifUnchanged.country),
+          ];
     const [updated] = await this.db
       .update(userAddresses)
       .set(payload)
-      .where(and(eq(userAddresses.id, id), isNull(userAddresses.deletedAt)))
+      .where(and(eq(userAddresses.id, id), isNull(userAddresses.deletedAt), ...unchanged))
       .returning({ id: userAddresses.id });
     if (updated === undefined) return null;
     return this.findById(updated.id);

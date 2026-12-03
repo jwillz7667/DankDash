@@ -39,7 +39,8 @@ export type WorkerJobName =
   | 'payouts'
   | 'payment-reversal'
   | 'payout-reconciliation'
-  | 'webhook-events-cleanup';
+  | 'webhook-events-cleanup'
+  | 'ttl-sweeper';
 
 export interface CronMetrics {
   readonly durationSeconds: Histogram;

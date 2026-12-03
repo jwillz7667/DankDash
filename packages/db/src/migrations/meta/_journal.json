@@ -183,6 +183,13 @@
       "when": 1751472000033,
       "tag": "0033_auth_platform",
       "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "7",
+      "when": 1764633600036,
+      "tag": "0036_checkout_hardening",
+      "breakpoints": true
     }
   ]
 }

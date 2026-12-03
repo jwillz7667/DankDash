@@ -140,6 +140,7 @@ export function checkProductionStrict(env: Readonly<Record<string, unknown>>): r
   issues.push(...checkProductionBootSafety(env));
   issues.push(...checkFeatureFlagCoherence(env));
   issues.push(...checkTwilioSenderCoherence(env));
+  issues.push(...checkGeocodingConfig(env));
 
   return issues;
 }
@@ -226,6 +227,37 @@ function readFlag(
   const v = env[key];
   if (v === undefined || v === '') return defaultValue;
   return readBoolean(env, key);
+}
+
+/**
+ * Server-side geocoding is the interstate guard for delivery addresses
+ * (audit H-2): production must use the real provider with a credential. The
+ * deterministic `fake` provider derives the state from the ZIP code and trusts
+ * the client's coordinates, which is fine for local development only.
+ */
+export function checkGeocodingConfig(env: Readonly<Record<string, unknown>>): readonly EnvIssue[] {
+  const issues: EnvIssue[] = [];
+  const provider = readString(env, 'GEOCODING_PROVIDER') ?? 'fake';
+  if (provider !== 'google') {
+    issues.push({
+      path: 'GEOCODING_PROVIDER',
+      message: `must be "google" in production (got ${JSON.stringify(provider)}); the fake geocoder trusts client coordinates`,
+    });
+  }
+  const key = readString(env, 'GOOGLE_MAPS_API_KEY');
+  if (key === undefined) {
+    issues.push({
+      path: 'GOOGLE_MAPS_API_KEY',
+      message: 'must be set in production (server-side address geocoding)',
+    });
+  } else if (looksLikeTestCredential(key)) {
+    issues.push({
+      path: 'GOOGLE_MAPS_API_KEY',
+      message:
+        'GOOGLE_MAPS_API_KEY looks like a test credential (prefix matches test_/sandbox_/dev_)',
+    });
+  }
+  return issues;
 }
 
 interface FeatureGroup {

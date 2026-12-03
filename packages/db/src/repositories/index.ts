@@ -11,6 +11,12 @@ export {
 export { AuditLogRepository } from './audit.repo.js';
 export { CartItemsRepository, CartsRepository, CART_TTL_MS } from './cart.repo.js';
 export {
+  isUniqueViolation,
+  pgErrorFields,
+  PG_UNIQUE_VIOLATION,
+  type PgErrorFields,
+} from './pg-errors.js';
+export {
   DispensaryListingsRepository,
   ProductCategoriesRepository,
   ProductLabResultsRepository,
@@ -48,7 +54,9 @@ export {
   type StaffWithUserRow,
 } from './dispensaries.repo.js';
 export {
+  type AddressVerificationStamp,
   type CreateUserAddressInput,
+  type GeocodedAddressFields,
   PasswordResetTokensRepository,
   type RotateSessionInput,
   SessionsRepository,
@@ -67,6 +75,9 @@ export {
   type ApplyTransitionOptions,
   INVENTORY_RESTORE_STATUSES,
   type LockedOrderSnapshot,
+  CHECKOUT_IDEMPOTENCY_KEY_CONSTRAINT,
+  type CheckoutIdempotencyMatch,
+  ORDERS_SHORT_CODE_CONSTRAINT,
   OrderEventsRepository,
   OrderItemsRepository,
   OrdersRepository,
@@ -74,6 +85,7 @@ export {
   type OrderStatusTimestampColumn,
   type OrderTransitionPatch,
   type OrderUpdatePatch,
+  SHORT_CODE_MAX_ATTEMPTS,
   type OrderStatusTransitionInput,
   type TransitionDecision,
   type TransitionResolver,
@@ -81,6 +93,8 @@ export {
   type VendorQueueOrderRow,
 } from './orders.repo.js';
 export {
+  CHECKOUT_OUTCOME_UNKNOWN_CODE,
+  CHECKOUT_PENDING_PROVIDER_REF_PREFIX,
   LedgerEntriesRepository,
   PaymentMethodsRepository,
   PaymentTransactionsRepository,

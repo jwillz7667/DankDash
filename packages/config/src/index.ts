@@ -6,6 +6,7 @@ export {
   assertBootEnv,
   checkFeatureFlagCoherence,
   checkProductionBootSafety,
+  checkGeocodingConfig,
   checkJwtKeyPair,
   checkProductionStrict,
   checkTwilioSenderCoherence,

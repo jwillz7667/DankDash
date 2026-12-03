@@ -92,10 +92,20 @@ const RESPONSE: CheckoutResponse = {
 };
 
 class FakeCheckoutService {
-  public calls: { userId: string; cartId: string; body: CheckoutRequest }[] = [];
+  public calls: {
+    userId: string;
+    cartId: string;
+    body: CheckoutRequest;
+    idempotencyKey: string | undefined;
+  }[] = [];
 
-  checkout = (userId: string, cartId: string, body: CheckoutRequest): Promise<CheckoutResponse> => {
-    this.calls.push({ userId, cartId, body });
+  checkout = (
+    userId: string,
+    cartId: string,
+    body: CheckoutRequest,
+    idempotencyKey?: string,
+  ): Promise<CheckoutResponse> => {
+    this.calls.push({ userId, cartId, body, idempotencyKey });
     return Promise.resolve(RESPONSE);
   };
 }
@@ -116,10 +126,21 @@ describe('CheckoutController.create', () => {
       driverTipCents: 500,
     };
 
-    const res = await controller.create(PRINCIPAL, CART_ID, body);
+    const res = await controller.create(PRINCIPAL, CART_ID, body, undefined);
 
-    expect(svc.calls).toEqual([{ userId: USER_ID, cartId: CART_ID, body }]);
+    expect(svc.calls).toEqual([
+      { userId: USER_ID, cartId: CART_ID, body, idempotencyKey: undefined },
+    ]);
     expect(res).toBe(RESPONSE);
+  });
+
+  it('forwards the Idempotency-Key header to the service', async () => {
+    const { controller, svc } = makeController();
+    const body: CheckoutRequest = { deliveryAddressId: ADDRESS_ID, driverTipCents: 500 };
+
+    await controller.create(PRINCIPAL, CART_ID, body, 'retry-key-1');
+
+    expect(svc.calls[0]?.idempotencyKey).toBe('retry-key-1');
   });
 
   it('passes an optional deliveryInstructions field through to the service', async () => {
@@ -130,7 +151,7 @@ describe('CheckoutController.create', () => {
       deliveryInstructions: 'Leave at door',
     };
 
-    await controller.create(PRINCIPAL, CART_ID, body);
+    await controller.create(PRINCIPAL, CART_ID, body, undefined);
 
     expect(svc.calls[0]?.body.deliveryInstructions).toBe('Leave at door');
   });
@@ -139,11 +160,16 @@ describe('CheckoutController.create', () => {
     const { controller, svc } = makeController();
     const paymentMethodId = '01935f3d-0000-7000-8000-000000000070';
 
-    await controller.create(PRINCIPAL, CART_ID, {
-      deliveryAddressId: ADDRESS_ID,
-      driverTipCents: 200,
-      paymentMethodId,
-    });
+    await controller.create(
+      PRINCIPAL,
+      CART_ID,
+      {
+        deliveryAddressId: ADDRESS_ID,
+        driverTipCents: 200,
+        paymentMethodId,
+      },
+      undefined,
+    );
 
     expect(svc.calls[0]?.body.paymentMethodId).toBe(paymentMethodId);
   });

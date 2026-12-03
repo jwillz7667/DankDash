@@ -1,5 +1,5 @@
 import { RepositoryError } from '@dankdash/types';
-import { and, asc, desc, eq, gt, inArray, isNull, lt, or, sql, sum, type SQL } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, inArray, isNull, like, lt, or, sql, sum, type SQL } from 'drizzle-orm';
 import { type AnyPgColumn } from 'drizzle-orm/pg-core';
 import {
   FAILED_TERMINAL_ORDER_STATUSES,
@@ -171,6 +171,20 @@ export class PaymentMethodsRepository extends BaseRepository {
   }
 }
 
+/**
+ * Placeholder prefix for `payment_transactions.provider_ref` while a checkout
+ * charge has not been answered by Aeropay (the column is NOT NULL and UNIQUE
+ * per provider; the placeholder embeds the row id).
+ */
+export const CHECKOUT_PENDING_PROVIDER_REF_PREFIX = 'pending:';
+
+/**
+ * `failure_code` of a checkout charge whose outcome stayed unknown after a
+ * retry (transport error). The order was failed closed; Aeropay may still
+ * have created the payment, and a late webhook for it must be reversed.
+ */
+export const CHECKOUT_OUTCOME_UNKNOWN_CODE = 'CHARGE_OUTCOME_UNKNOWN';
+
 export class PaymentTransactionsRepository extends BaseRepository {
   async findById(id: string): Promise<PaymentTransaction | null> {
     const [row] = await this.db
@@ -215,6 +229,81 @@ export class PaymentTransactionsRepository extends BaseRepository {
       .returning();
     if (row === undefined) throw new RepositoryError('payment_transactions insert returned no row');
     return row;
+  }
+
+  /**
+   * Conditional update for a row still in `initiated`. Checkout persists the
+   * row as `initiated` before it calls the payment provider (no row lock is
+   * held across that HTTP call), then records the provider's answer here.
+   * The `status = 'initiated'` guard makes the write first-wins: a retried
+   * checkout that raced the original, or a webhook that already advanced the
+   * row, gets `null` back and must re-read instead of clobbering it.
+   */
+  async completeInitiated(
+    id: string,
+    patch: Pick<NewPaymentTransaction, 'status'> &
+      Partial<
+        Pick<
+          NewPaymentTransaction,
+          | 'providerRef'
+          | 'authorizedAt'
+          | 'failedAt'
+          | 'failureCode'
+          | 'failureReason'
+          | 'rawResponse'
+        >
+      >,
+  ): Promise<PaymentTransaction | null> {
+    const [row] = await this.db
+      .update(paymentTransactions)
+      .set({ ...patch, updatedAt: new Date() })
+      .where(and(eq(paymentTransactions.id, id), eq(paymentTransactions.status, 'initiated')))
+      .returning();
+    return row ?? null;
+  }
+
+  /**
+   * The checkout charge row for `orderId` that was failed closed with an
+   * unknown outcome (`failure_code = CHECKOUT_OUTCOME_UNKNOWN_CODE`) while it
+   * still carried its `pending:` placeholder provider ref. Aeropay may have
+   * created that payment after all; its webhooks carry the Aeropay id, which
+   * matches no `provider_ref`, so the webhook handler finds the row by the
+   * echoed `order_ref` through this lookup instead.
+   */
+  async findOutcomeUnknownCheckoutCharge(orderId: string): Promise<PaymentTransaction | null> {
+    const [row] = await this.db
+      .select()
+      .from(paymentTransactions)
+      .where(
+        and(
+          eq(paymentTransactions.orderId, orderId),
+          eq(paymentTransactions.provider, 'aeropay'),
+          eq(paymentTransactions.status, 'failed'),
+          eq(paymentTransactions.failureCode, CHECKOUT_OUTCOME_UNKNOWN_CODE),
+          like(paymentTransactions.providerRef, `${CHECKOUT_PENDING_PROVIDER_REF_PREFIX}%`),
+        ),
+      )
+      .limit(1);
+    return row ?? null;
+  }
+
+  /**
+   * Replaces a `pending:` placeholder provider ref with the real provider
+   * id. Conditional on the row still carrying `expectedRef`, so two
+   * deliveries racing to adopt the same row write once; the loser gets
+   * `null` and re-reads by the new ref.
+   */
+  async adoptProviderRef(
+    id: string,
+    expectedRef: string,
+    providerRef: string,
+  ): Promise<PaymentTransaction | null> {
+    const [row] = await this.db
+      .update(paymentTransactions)
+      .set({ providerRef, updatedAt: new Date() })
+      .where(and(eq(paymentTransactions.id, id), eq(paymentTransactions.providerRef, expectedRef)))
+      .returning();
+    return row ?? null;
   }
 
   /**
