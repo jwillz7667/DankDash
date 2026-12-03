@@ -41,6 +41,7 @@ import { type CartsRepository, type Database, type UserAddressesRepository } fro
 import { AuthError, NotFoundError } from '@dankdash/types';
 import { Injectable, Logger } from '@nestjs/common';
 import jwt, { type Algorithm, type SignOptions, type VerifyOptions } from 'jsonwebtoken';
+import { AMR_PASSWORD, parseAmr, type AuthMethod } from '../auth-methods.js';
 import type { RedisClient } from '../../../infrastructure/redis.module.js';
 import type { CheckoutHandoffResponse } from '../dto/index.js';
 
@@ -66,6 +67,13 @@ export interface CheckoutHandoffServiceConfig {
 
 export interface CheckoutHandoffClaims {
   readonly userId: string;
+  /**
+   * Authentication methods of the session that issued the hand-off (H-15).
+   * The checkout session inherits them, so an MFA session's privileged user
+   * keeps passing the MFA gate on checkout-web. A token without the claim
+   * parses as `['pwd']`, the weakest assumption.
+   */
+  readonly amr: readonly AuthMethod[];
   readonly cartId: string;
   readonly deliveryAddressId: string;
   readonly jti: string;
@@ -115,6 +123,7 @@ export class CheckoutHandoffService {
     userId: string,
     cartId: string,
     deliveryAddressId: string,
+    amr: readonly AuthMethod[] = AMR_PASSWORD,
   ): Promise<CheckoutHandoffResponse> {
     const repos = this.reposFor(this.db);
 
@@ -151,6 +160,7 @@ export class CheckoutHandoffService {
         iat: Math.floor(now.getTime() / 1000),
         cartId,
         addrId: deliveryAddressId,
+        amr: [...amr],
       },
       this.privateKey,
       options,
@@ -244,6 +254,7 @@ export class CheckoutHandoffService {
     }
     return {
       userId: sub,
+      amr: parseAmr(raw['amr']),
       cartId,
       deliveryAddressId: addrId,
       jti,

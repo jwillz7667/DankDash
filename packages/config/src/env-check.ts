@@ -12,6 +12,7 @@
  * `apps/api/src/cli/env-check.ts` and `docs/LAUNCH-CHECKLIST.md` §2.3.
  */
 import { createPrivateKey, createPublicKey } from 'node:crypto';
+import { EnvValidationError } from './env.js';
 
 export interface EnvIssue {
   readonly path: string;
@@ -136,10 +137,95 @@ export function checkProductionStrict(env: Readonly<Record<string, unknown>>): r
     });
   }
 
+  issues.push(...checkProductionBootSafety(env));
   issues.push(...checkFeatureFlagCoherence(env));
   issues.push(...checkTwilioSenderCoherence(env));
 
   return issues;
+}
+
+/**
+ * Explicit operator acknowledgements that let a production process boot with
+ * a flag that is otherwise refused. Each must be set to the literal string
+ * `true`; any other value (including `1`) is treated as absent so the
+ * override is never switched on by accident.
+ */
+export const PRODUCTION_OVERRIDE_KEYS = {
+  metrcDisabled: 'ALLOW_METRC_DISABLED_IN_PRODUCTION',
+  apiDocs: 'ALLOW_API_DOCS_IN_PRODUCTION',
+} as const;
+
+/**
+ * Flags that must never reach a production process silently.
+ *
+ *   PAYMENTS_BYPASS_ENABLED=true  — refused, no override. It skips the real
+ *                                   Aeropay charge, so every order would be
+ *                                   free. There is no legitimate production
+ *                                   use.
+ *   ENABLE_METRC=false            — refused unless
+ *                                   ALLOW_METRC_DISABLED_IN_PRODUCTION=true.
+ *                                   Without Metrc no delivered order produces
+ *                                   a state traceability receipt.
+ *   ENABLE_API_DOCS=true          — refused unless
+ *                                   ALLOW_API_DOCS_IN_PRODUCTION=true. The
+ *                                   Swagger UI publishes the whole internal
+ *                                   API surface.
+ *
+ * Only evaluated when NODE_ENV=production. `apps/api` and `apps/workers` run
+ * this at boot (via {@link assertBootEnv}), not just in the manual env-check
+ * CLI, so a bad flag stops the deploy instead of serving traffic.
+ */
+export function checkProductionBootSafety(
+  env: Readonly<Record<string, unknown>>,
+): readonly EnvIssue[] {
+  if (readString(env, 'NODE_ENV') !== 'production') return [];
+  const issues: EnvIssue[] = [];
+
+  if (readBoolean(env, 'PAYMENTS_BYPASS_ENABLED')) {
+    issues.push({
+      path: 'PAYMENTS_BYPASS_ENABLED',
+      message:
+        'must be false in production: the bypass skips the real Aeropay charge for every order',
+    });
+  }
+
+  if (!readFlag(env, 'ENABLE_METRC', false) && !isAcknowledged(env, 'metrcDisabled')) {
+    issues.push({
+      path: 'ENABLE_METRC',
+      message: `must be true in production (delivered orders must produce Metrc receipts); set ${PRODUCTION_OVERRIDE_KEYS.metrcDisabled}=true only for a deliberate pre-launch deploy`,
+    });
+  }
+
+  if (readFlag(env, 'ENABLE_API_DOCS', false) && !isAcknowledged(env, 'apiDocs')) {
+    issues.push({
+      path: 'ENABLE_API_DOCS',
+      message: `exposes the full internal API schema; set ${PRODUCTION_OVERRIDE_KEYS.apiDocs}=true to acknowledge, or turn it off`,
+    });
+  }
+
+  return issues;
+}
+
+function isAcknowledged(
+  env: Readonly<Record<string, unknown>>,
+  key: keyof typeof PRODUCTION_OVERRIDE_KEYS,
+): boolean {
+  const value = env[PRODUCTION_OVERRIDE_KEYS[key]];
+  return value === true || value === 'true';
+}
+
+/**
+ * Reads a feature flag that may be absent. Absent means the schema default,
+ * which callers pass in explicitly so this module does not import EnvSchema.
+ */
+function readFlag(
+  env: Readonly<Record<string, unknown>>,
+  key: string,
+  defaultValue: boolean,
+): boolean {
+  const v = env[key];
+  if (v === undefined || v === '') return defaultValue;
+  return readBoolean(env, key);
 }
 
 interface FeatureGroup {
@@ -348,6 +434,22 @@ export function runAllChecks(env: Readonly<Record<string, unknown>>): readonly E
     issues.push(...checkProductionStrict(env));
   }
   return issues;
+}
+
+/**
+ * Boot-time gate shared by `apps/api` and `apps/workers`.
+ *
+ * Always runs the JWT pair check when both halves are present. In production
+ * it also runs the full strict overlay ({@link checkProductionStrict}, which
+ * includes {@link checkProductionBootSafety}). Any issue throws
+ * EnvValidationError so the process exits before it accepts traffic or
+ * starts a job loop.
+ */
+export function assertBootEnv(env: Readonly<Record<string, unknown>>): void {
+  const issues = runAllChecks(env);
+  if (issues.length > 0) {
+    throw new EnvValidationError(issues);
+  }
 }
 
 export function formatIssueReport(issues: readonly EnvIssue[]): string {

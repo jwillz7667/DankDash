@@ -1,5 +1,5 @@
 import { RepositoryError } from '@dankdash/types';
-import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNotNull, isNull, ne, sql } from 'drizzle-orm';
 import { type GeoPoint, type GeoPolygon } from '../schema/custom-types.js';
 import {
   dispensaries,
@@ -95,7 +95,42 @@ function inflateDispensary(row: DispensaryRow): Dispensary {
   };
 }
 
+/**
+ * Result of a staff mutation that must preserve the last-owner invariant.
+ * See {@link DispensaryStaffRepository.mutateWithOwnerGuard}.
+ */
+export type GuardedStaffMutationResult =
+  | { readonly status: 'ok'; readonly member: DispensaryStaffMember }
+  | { readonly status: 'not_found' }
+  | { readonly status: 'last_owner' }
+  | { readonly status: 'forbidden' };
+
+/** The staff member performing a guarded mutation (L-14). */
+export interface GuardedStaffMutationActor {
+  /** The actor's per-dispensary role at the time of the request. */
+  readonly staffRole: StaffRole;
+}
+
+export type GuardedStaffMutation =
+  | { readonly kind: 'role'; readonly role: StaffRole }
+  | { readonly kind: 'remove'; readonly at: Date };
+
 export class DispensariesRepository extends BaseRepository {
+  /**
+   * Lightweight status probe for authorization (VendorContextGuard): no geo
+   * projection. Null when the row does not exist.
+   */
+  async findAccessState(
+    id: string,
+  ): Promise<{ readonly status: Dispensary['status']; readonly deletedAt: Date | null } | null> {
+    const [row] = await this.db
+      .select({ status: dispensaries.status, deletedAt: dispensaries.deletedAt })
+      .from(dispensaries)
+      .where(eq(dispensaries.id, id))
+      .limit(1);
+    return row ?? null;
+  }
+
   async findById(id: string): Promise<Dispensary | null> {
     const [row] = await this.db
       .select(SELECT_COLUMNS)
@@ -347,6 +382,172 @@ export class DispensaryStaffRepository extends BaseRepository {
 
   async accept(id: string, at: Date): Promise<void> {
     await this.db.update(dispensaryStaff).set({ acceptedAt: at }).where(eq(dispensaryStaff.id, id));
+  }
+
+  /**
+   * Accepts the caller's own pending invite. Conditional on the row being
+   * active and not yet accepted, so a removed invite cannot be accepted and a
+   * double-accept is a no-op. Returns the accepted row or null.
+   */
+  async acceptInvite(
+    dispensaryId: string,
+    userId: string,
+    at: Date,
+  ): Promise<DispensaryStaffMember | null> {
+    const [row] = await this.db
+      .update(dispensaryStaff)
+      .set({ acceptedAt: at })
+      .where(
+        and(
+          eq(dispensaryStaff.dispensaryId, dispensaryId),
+          eq(dispensaryStaff.userId, userId),
+          isNull(dispensaryStaff.removedAt),
+          isNull(dispensaryStaff.acceptedAt),
+        ),
+      )
+      .returning();
+    return row ?? null;
+  }
+
+  /**
+   * Re-invites a previously removed member by UPDATING their existing row
+   * (M-29). The `(dispensary_id, user_id)` unique constraint means a second
+   * INSERT can never succeed. Conditional on `removed_at IS NOT NULL` so it
+   * cannot clobber an active membership. Acceptance is reset: the invitee
+   * confirms again.
+   */
+  async reinvite(
+    id: string,
+    input: { readonly role: StaffRole; readonly invitedBy: string; readonly invitedAt: Date },
+  ): Promise<DispensaryStaffMember | null> {
+    const [row] = await this.db
+      .update(dispensaryStaff)
+      .set({
+        role: input.role,
+        invitedBy: input.invitedBy,
+        invitedAt: input.invitedAt,
+        acceptedAt: null,
+        removedAt: null,
+      })
+      .where(and(eq(dispensaryStaff.id, id), isNotNull(dispensaryStaff.removedAt)))
+      .returning();
+    return row ?? null;
+  }
+
+  /**
+   * Attaches `userId` as an ACCEPTED owner of a dispensary (admin
+   * provisioning, C-6): inserts the row, or revives / promotes an existing
+   * one. Runs in one statement via ON CONFLICT on the unique pair.
+   */
+  async upsertAcceptedOwner(input: {
+    readonly dispensaryId: string;
+    readonly userId: string;
+    readonly invitedBy: string | null;
+    readonly at: Date;
+  }): Promise<DispensaryStaffMember> {
+    const [row] = await this.db
+      .insert(dispensaryStaff)
+      .values({
+        id: newId(),
+        dispensaryId: input.dispensaryId,
+        userId: input.userId,
+        role: 'owner',
+        invitedBy: input.invitedBy,
+        invitedAt: input.at,
+        acceptedAt: input.at,
+      })
+      .onConflictDoUpdate({
+        target: [dispensaryStaff.dispensaryId, dispensaryStaff.userId],
+        set: {
+          role: 'owner',
+          acceptedAt: sql`COALESCE(${dispensaryStaff.acceptedAt}, ${input.at.toISOString()}::timestamptz)`,
+          removedAt: null,
+        },
+      })
+      .returning();
+    if (row === undefined) throw new RepositoryError('dispensary_staff upsert returned no row');
+    return row;
+  }
+
+  /**
+   * Applies a role change or removal while preserving the invariant that a
+   * dispensary keeps at least one ACCEPTED active owner (L-14).
+   *
+   * Everything runs in one transaction. It first locks every active owner
+   * row of the dispensary plus the target row (`FOR UPDATE`), then counts the
+   * accepted owners other than the target. Two concurrent demotions of the
+   * last two owners therefore serialize: the second sees the first one's
+   * committed demotion and is refused with `last_owner`.
+   *
+   * The owner-only rule (only an owner may change or remove an owner row) is
+   * also re-checked here against the LOCKED target, so a manager's demotion
+   * or removal that races an owner's concurrent promotion of the same member
+   * to `owner` is refused with `forbidden` instead of applying to what is
+   * now an owner row.
+   */
+  async mutateWithOwnerGuard(
+    dispensaryId: string,
+    staffId: string,
+    mutation: GuardedStaffMutation,
+    actor: GuardedStaffMutationActor,
+  ): Promise<GuardedStaffMutationResult> {
+    return this.db.transaction(async (tx) => {
+      await tx
+        .select({ id: dispensaryStaff.id })
+        .from(dispensaryStaff)
+        .where(
+          and(
+            eq(dispensaryStaff.dispensaryId, dispensaryId),
+            eq(dispensaryStaff.role, 'owner'),
+            isNull(dispensaryStaff.removedAt),
+          ),
+        )
+        .orderBy(dispensaryStaff.id)
+        .for('update');
+      const [target] = await tx
+        .select()
+        .from(dispensaryStaff)
+        .where(
+          and(
+            eq(dispensaryStaff.id, staffId),
+            eq(dispensaryStaff.dispensaryId, dispensaryId),
+            isNull(dispensaryStaff.removedAt),
+          ),
+        )
+        .for('update');
+      if (target === undefined) return { status: 'not_found' } as const;
+      if (target.role === 'owner' && actor.staffRole !== 'owner') {
+        return { status: 'forbidden' } as const;
+      }
+
+      const losesOwner =
+        target.role === 'owner' &&
+        target.acceptedAt !== null &&
+        (mutation.kind === 'remove' || mutation.role !== 'owner');
+      if (losesOwner) {
+        const [others] = await tx
+          .select({ count: sql<number>`COUNT(*)::int` })
+          .from(dispensaryStaff)
+          .where(
+            and(
+              eq(dispensaryStaff.dispensaryId, dispensaryId),
+              eq(dispensaryStaff.role, 'owner'),
+              isNull(dispensaryStaff.removedAt),
+              isNotNull(dispensaryStaff.acceptedAt),
+              ne(dispensaryStaff.id, staffId),
+            ),
+          );
+        if ((others?.count ?? 0) < 1) return { status: 'last_owner' } as const;
+      }
+
+      const [updated] = await tx
+        .update(dispensaryStaff)
+        .set(mutation.kind === 'role' ? { role: mutation.role } : { removedAt: mutation.at })
+        .where(eq(dispensaryStaff.id, staffId))
+        .returning();
+      if (updated === undefined) return { status: 'not_found' } as const;
+      return { status: 'ok', member: updated } as const;
+    });
   }
 
   async remove(id: string, at: Date): Promise<void> {

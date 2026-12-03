@@ -42,6 +42,7 @@ import {
 import { ConflictError, NotFoundError } from '@dankdash/types';
 import { Injectable } from '@nestjs/common';
 import type { AccountDeletionResponse } from './dto/index.js';
+import type { SessionRevocationService } from '../auth/jwt/session-revocation.service.js';
 
 export interface AccountDeletionScopedRepos {
   readonly users: UsersRepository;
@@ -55,15 +56,19 @@ export interface AccountDeletionScopedRepos {
 
 export type AccountDeletionScopedReposFactory = (db: Database) => AccountDeletionScopedRepos;
 
+/** Told about the sessions a deletion revoked, after commit (M-6). */
+export type AccountDeletionRevocation = Pick<SessionRevocationService, 'markRevoked'>;
+
 @Injectable()
 export class AccountDeletionService {
   constructor(
     private readonly db: Database,
     private readonly reposFor: AccountDeletionScopedReposFactory,
+    private readonly revocation: AccountDeletionRevocation,
   ) {}
 
   async deleteAccount(userId: string): Promise<AccountDeletionResponse> {
-    return this.db.transaction(async (tx) => {
+    const outcome = await this.db.transaction(async (tx) => {
       const repos = this.reposFor(tx);
 
       const user = await repos.users.findById(userId);
@@ -88,7 +93,7 @@ export class AccountDeletionService {
 
       // Log out everywhere and kill credential-recovery vectors. Inside the
       // tx, so an in-flight refresh/reset racing the delete loses at commit.
-      await repos.sessions.revokeAllForUser(userId);
+      const revokedSessionIds = await repos.sessions.revokeAllForUser(userId);
       await repos.passwordResetTokens.invalidateAllActiveForUser(userId);
 
       // PII teardown on the user's owned, non-statutory records.
@@ -108,7 +113,17 @@ export class AccountDeletionService {
         throw new NotFoundError('User', userId);
       }
 
-      return { deletedAt: anonymized.deletedAt.toISOString() };
+      return {
+        response: { deletedAt: anonymized.deletedAt.toISOString() },
+        revokedSessionIds,
+      };
     });
+    // Post-commit (M-6): mark the revoked sessions so the deleted user's
+    // access tokens fail JwtAuthGuard at once and their realtime sockets are
+    // evicted. Running this after the transaction resolves means a rollback
+    // never publishes an eviction for sessions that are still live.
+    // markRevoked never throws; the DB revocation is the source of truth.
+    await this.revocation.markRevoked(outcome.revokedSessionIds);
+    return outcome.response;
   }
 }

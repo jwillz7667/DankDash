@@ -34,6 +34,10 @@ const StaffRoleSchema = z.enum(['budtender', 'manager', 'owner']);
 
 export const DispensaryMembershipSchema = z
   .object({
+    /** Contracts doc name for the dispensary id (same value as `id`). */
+    dispensaryId: z.string().uuid(),
+    /** Contracts doc name for the display name (same value as `displayName`). */
+    dispensaryName: z.string().min(1),
     id: z.string().uuid(),
     displayName: z.string().min(1),
     staffRole: StaffRoleSchema,
@@ -53,3 +57,13 @@ export type DispensaryMembershipsResponse = z.infer<typeof DispensaryMemberships
 export class DispensaryMembershipsResponseDto extends createZodDto(
   DispensaryMembershipsResponseSchema,
 ) {}
+
+/** `POST /v1/me/dispensaries/:dispensaryId/accept-invite` response (C-6). */
+export const AcceptInviteResponseSchema = z
+  .object({
+    dispensaryId: z.string().uuid(),
+    staffRole: StaffRoleSchema,
+    acceptedAt: z.string().datetime({ offset: true }),
+  })
+  .strict();
+export type AcceptInviteResponse = z.infer<typeof AcceptInviteResponseSchema>;

@@ -141,6 +141,23 @@ describe('POST /v1/auth/checkout-handoff/exchange', () => {
     expect(cartRead.json<CartBody>().id).toBe(cart.id);
   });
 
+  it('mints the checkout session with the issuing session amr (H-15)', async () => {
+    for (const amr of [['pwd', 'otp'], ['pwd']] as const) {
+      const token = signTokenFor(app, { userId: SEED_IDS.user.customer1, role: 'customer', amr });
+      const cart = await buildCart(app, token);
+      const handoff = await issueHandoff(app, token, cart.id);
+      const resp = await exchange(app, handoff.handoffToken);
+      expect(resp.statusCode, resp.body).toBe(200);
+      const payload = JSON.parse(
+        Buffer.from(
+          resp.json<ExchangeBody>().accessToken.split('.')[1] ?? '',
+          'base64url',
+        ).toString('utf8'),
+      ) as { amr?: unknown };
+      expect(payload.amr).toEqual(amr);
+    }
+  });
+
   it('is one-shot — a second exchange of the same token is rejected', async () => {
     const customerToken = signTokenFor(app, { userId: SEED_IDS.user.customer1, role: 'customer' });
     const cart = await buildCart(app, customerToken);

@@ -16,10 +16,18 @@
  *                                            AuthError TOKEN_REVOKED with
  *                                            `reuse_detected: true` detail
  *                   * else                 → atomically issue successor,
- *                                            stamp predecessor.rotated_to
+ *                                            stamp predecessor.rotated_to.
+ *                                            Losing a concurrent rotation of
+ *                                            the same token is ALSO reuse
+ *                                            (L-6): family revoked, 401.
+ *                 The successor inherits the predecessor's `amr`, so refresh
+ *                 never upgrades or drops the second factor (H-15).
  *
- *   revoke       → revokes a single session (logout)
+ *   revoke       → logout: revokes the presented token's whole family
  *   revokeAllForUser → revokes every active session for a user
+ *
+ * Every revocation is reported to SessionRevocationService so access
+ * tokens bound to the revoked sessions stop working at once (M-6).
  *
  * Reuse detection is the defence against refresh-token theft: even if an
  * attacker exfiltrates one valid token, the moment the *legitimate* client
@@ -31,6 +39,8 @@ import { type SessionsRepository } from '@dankdash/db';
 import { AuthError } from '@dankdash/types';
 import { Injectable } from '@nestjs/common';
 import { uuidv7 } from 'uuidv7';
+import { AMR_PASSWORD, parseAmr, type AuthMethod } from '../auth-methods.js';
+import type { SessionRevocationService } from './session-revocation.service.js';
 
 export interface RefreshTokenServiceConfig {
   readonly refreshTtlSeconds: number;
@@ -44,6 +54,8 @@ export interface RefreshTokenServiceConfig {
 
 export interface IssueRefreshTokenInput {
   readonly userId: string;
+  /** Authentication methods this login proved. Defaults to ['pwd']. */
+  readonly amr?: readonly AuthMethod[];
   readonly deviceId?: string;
   readonly deviceFingerprint?: Record<string, unknown>;
   readonly ipAddress?: string;
@@ -64,7 +76,11 @@ export interface IssuedRefreshToken {
   readonly familyId: string;
   readonly userId: string;
   readonly expiresAt: Date;
+  readonly amr: readonly AuthMethod[];
 }
+
+/** The slice of SessionRevocationService this service reports to. */
+export type RevocationSink = Pick<SessionRevocationService, 'markRevoked'>;
 
 const REFRESH_TOKEN_BYTES = 32;
 
@@ -77,6 +93,7 @@ export class RefreshTokenService {
   constructor(
     private readonly sessions: SessionsRepository,
     config: RefreshTokenServiceConfig,
+    private readonly revocation: RevocationSink = { markRevoked: () => Promise.resolve() },
   ) {
     this.ttl = config.refreshTtlSeconds;
     this.rng = config.rng ?? randomBytes;
@@ -101,6 +118,7 @@ export class RefreshTokenService {
       ...(input.ipAddress !== undefined ? { ipAddress: input.ipAddress } : {}),
       ...(input.userAgent !== undefined ? { userAgent: input.userAgent } : {}),
       expiresAt,
+      amr: [...(input.amr ?? AMR_PASSWORD)],
     });
     return {
       rawToken,
@@ -108,6 +126,7 @@ export class RefreshTokenService {
       familyId: created.familyId,
       userId: created.userId,
       expiresAt: created.expiresAt,
+      amr: parseAmr(created.amr),
     };
   }
 
@@ -128,12 +147,7 @@ export class RefreshTokenService {
       // Token reuse: the legitimate client (or an attacker) is presenting
       // a token we've already rotated. Burn the whole family — even if the
       // attacker still holds the most recent token, it's about to be gone.
-      const revoked = await this.sessions.revokeFamily(existing.familyId);
-      throw new AuthError('TOKEN_REVOKED', 'refresh token reused — session family revoked', {
-        reuse_detected: true,
-        family_id: existing.familyId,
-        revoked_count: revoked,
-      });
+      return this.reuseDetected(existing.familyId);
     }
 
     const successorRawToken = this.mintToken();
@@ -158,32 +172,62 @@ export class RefreshTokenService {
         ...(input.ipAddress !== undefined ? { ipAddress: input.ipAddress } : {}),
         ...(input.userAgent !== undefined ? { userAgent: input.userAgent } : {}),
         expiresAt,
+        amr: [...parseAmr(existing.amr)],
       },
     });
+    if (successor === null) {
+      // Lost a concurrent rotation of the same token: someone else already
+      // rotated it a moment ago. Two holders of one refresh token is exactly
+      // what reuse detection exists for (L-6).
+      return this.reuseDetected(existing.familyId);
+    }
     return {
       rawToken: successorRawToken,
       sessionId: successor.id,
       familyId: successor.familyId,
       userId: successor.userId,
       expiresAt: successor.expiresAt,
+      amr: parseAmr(successor.amr),
     };
   }
 
+  /**
+   * Logout. Revokes every session in the presented token's family (one
+   * family = one login on one device), so the access token minted alongside
+   * any member of the chain stops working too. Idempotent; an unknown token
+   * is silently accepted (no oracle).
+   */
   async revoke(rawToken: string): Promise<void> {
     const hash = hashToken(rawToken);
     const existing = await this.sessions.findByRefreshTokenHash(hash);
-    if (existing === null) {
-      // Idempotent — logging out an unknown token is not an error worth
-      // surfacing to the caller (and not surfacing prevents an enumeration
-      // oracle on hash collisions, even though SHA-256 makes that academic).
-      return;
-    }
-    if (existing.revokedAt !== null) return;
-    await this.sessions.revoke(existing.id);
+    if (existing === null) return;
+    await this.revokeFamilyById(existing.familyId);
+  }
+
+  /** Revokes the family a session belongs to (e.g. superseded by MFA confirm). */
+  async revokeFamilyOfSession(sessionId: string): Promise<void> {
+    const session = await this.sessions.findById(sessionId);
+    if (session === null) return;
+    await this.revokeFamilyById(session.familyId);
   }
 
   async revokeAllForUser(userId: string): Promise<void> {
-    await this.sessions.revokeAllForUser(userId);
+    const ids = await this.sessions.revokeAllForUser(userId);
+    await this.revocation.markRevoked(ids);
+  }
+
+  private async revokeFamilyById(familyId: string): Promise<void> {
+    await this.sessions.revokeFamily(familyId);
+    await this.revocation.markRevoked(await this.sessions.listIdsForFamily(familyId));
+  }
+
+  private async reuseDetected(familyId: string): Promise<never> {
+    await this.revokeFamilyById(familyId);
+    // Internal identifiers (family id, counts) stay in the log via the
+    // filter's err field; the client only learns that reuse was detected.
+    throw new AuthError('TOKEN_REVOKED', 'refresh token reused — session family revoked', {
+      reuse_detected: true,
+    });
   }
 
   private mintToken(): string {

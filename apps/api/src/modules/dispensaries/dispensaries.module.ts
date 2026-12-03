@@ -22,6 +22,7 @@ import {
   DispensariesRepository,
   DispensaryListingsRepository,
   DispensaryStaffRepository,
+  UsersRepository,
   type Database,
 } from '@dankdash/db';
 import { Module, type FactoryProvider } from '@nestjs/common';
@@ -29,7 +30,10 @@ import { DRIZZLE_DB } from '../../infrastructure/drizzle.module.js';
 import { AuthModule } from '../auth/auth.module.js';
 import { CatalogCacheService } from '../catalog-cache/catalog-cache.service.js';
 import { AdminDispensariesController } from './admin/admin-dispensaries.controller.js';
-import { AdminDispensariesService } from './admin/admin-dispensaries.service.js';
+import {
+  AdminDispensariesService,
+  type AdminDispensaryTransaction,
+} from './admin/admin-dispensaries.service.js';
 import { DispensariesController } from './dispensaries.controller.js';
 import { DispensariesService } from './dispensaries.service.js';
 
@@ -63,12 +67,29 @@ const dispensariesServiceProvider: FactoryProvider<DispensariesService> = {
 
 const adminDispensariesServiceProvider: FactoryProvider<AdminDispensariesService> = {
   provide: AdminDispensariesService,
-  inject: [DispensariesRepository, DispensaryStaffRepository, CatalogCacheService],
+  inject: [
+    DispensariesRepository,
+    DispensaryStaffRepository,
+    CatalogCacheService,
+    UsersRepository,
+    DRIZZLE_DB,
+  ],
   useFactory: (
     dispensaries: DispensariesRepository,
     staff: DispensaryStaffRepository,
     cache: CatalogCacheService,
-  ): AdminDispensariesService => new AdminDispensariesService(dispensaries, staff, cache),
+    users: UsersRepository,
+    db: Database,
+  ): AdminDispensariesService =>
+    new AdminDispensariesService(dispensaries, staff, cache, users, ((fn) =>
+      // Dispensary insert + owner row + owner role promotion commit together.
+      db.transaction((tx) =>
+        fn({
+          dispensaries: new DispensariesRepository(tx),
+          staff: new DispensaryStaffRepository(tx),
+          users: new UsersRepository(tx),
+        }),
+      )) satisfies AdminDispensaryTransaction),
 };
 
 @Module({

@@ -13,8 +13,8 @@
  * access at the next connect). Cache invalidation across pods is a future
  * concern if the lookup ever becomes hot.
  */
-import { dispensaryStaff, drivers, orders } from '@dankdash/db';
-import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { dispensaries, dispensaryStaff, drivers, orders, sessions } from '@dankdash/db';
+import { and, desc, eq, inArray, isNotNull, isNull, sql } from 'drizzle-orm';
 import type { Database, OrderStatus } from '@dankdash/db';
 
 /**
@@ -48,7 +48,21 @@ const ACTIVE_DELIVERY_STATUSES: readonly OrderStatus[] = [
   'id_scan_passed',
 ];
 
+/**
+ * Staff access mirrors the API's VendorContextGuard (M-1): the membership
+ * must be active AND accepted, and the dispensary must be operating
+ * (onboarding / active, not deleted). Invited-but-unaccepted staff and
+ * staff of a suspended store get no order stream.
+ */
+const OPERATING_DISPENSARY = sql`${dispensaries.status} IN ('onboarding', 'active') AND ${dispensaries.deletedAt} IS NULL`;
+
 export interface MembershipRepository {
+  /**
+   * True when the session row exists and is revoked, or belongs to another
+   * user. A sid without a row (checkout hand-off tokens) is not revoked,
+   * matching the API's SessionRevocationService.
+   */
+  isSessionRevoked(sessionId: string, userId: string): Promise<boolean>;
   isStaffOfDispensary(userId: string, dispensaryId: string): Promise<boolean>;
   listStaffDispensariesForUser(userId: string): Promise<readonly string[]>;
   isDriver(userId: string, driverId: string): Promise<boolean>;
@@ -66,15 +80,29 @@ export interface MembershipRepository {
 export class DrizzleMembershipRepository implements MembershipRepository {
   constructor(private readonly db: Database) {}
 
+  async isSessionRevoked(sessionId: string, userId: string): Promise<boolean> {
+    const rows = await this.db
+      .select({ userId: sessions.userId, revokedAt: sessions.revokedAt })
+      .from(sessions)
+      .where(eq(sessions.id, sessionId))
+      .limit(1);
+    const row = rows[0];
+    if (row === undefined) return false;
+    return row.revokedAt !== null || row.userId !== userId;
+  }
+
   async isStaffOfDispensary(userId: string, dispensaryId: string): Promise<boolean> {
     const rows = await this.db
       .select({ one: sql<number>`1` })
       .from(dispensaryStaff)
+      .innerJoin(dispensaries, eq(dispensaries.id, dispensaryStaff.dispensaryId))
       .where(
         and(
           eq(dispensaryStaff.userId, userId),
           eq(dispensaryStaff.dispensaryId, dispensaryId),
           isNull(dispensaryStaff.removedAt),
+          isNotNull(dispensaryStaff.acceptedAt),
+          OPERATING_DISPENSARY,
         ),
       )
       .limit(1);
@@ -85,7 +113,15 @@ export class DrizzleMembershipRepository implements MembershipRepository {
     const rows = await this.db
       .select({ dispensaryId: dispensaryStaff.dispensaryId })
       .from(dispensaryStaff)
-      .where(and(eq(dispensaryStaff.userId, userId), isNull(dispensaryStaff.removedAt)));
+      .innerJoin(dispensaries, eq(dispensaries.id, dispensaryStaff.dispensaryId))
+      .where(
+        and(
+          eq(dispensaryStaff.userId, userId),
+          isNull(dispensaryStaff.removedAt),
+          isNotNull(dispensaryStaff.acceptedAt),
+          OPERATING_DISPENSARY,
+        ),
+      );
     return rows.map((r) => r.dispensaryId);
   }
 

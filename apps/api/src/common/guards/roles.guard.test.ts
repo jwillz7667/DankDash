@@ -15,6 +15,10 @@ import { ROLES_KEY } from '../../modules/auth/decorators/roles.decorator.js';
 import { RolesGuard } from '../../modules/auth/guards/roles.guard.js';
 import type { UserRoleDto } from '../../modules/auth/dto/user-summary.dto.js';
 import type { AuthenticatedUser } from '../../modules/auth/guards/auth-types.js';
+import {
+  VENDOR_CONTEXT_REQUEST_KEY,
+  type VendorContext,
+} from '../../modules/listings/vendor/vendor-context.types.js';
 import type { ExecutionContext } from '@nestjs/common';
 
 class FakeRolesController {
@@ -24,6 +28,7 @@ class FakeRolesController {
 function makeContext(
   user: AuthenticatedUser | undefined,
   roles: readonly UserRoleDto[] | undefined,
+  vendor?: VendorContext,
 ): ExecutionContext {
   const handler = (): void => undefined;
   if (roles !== undefined) {
@@ -33,7 +38,10 @@ function makeContext(
     getHandler: (): unknown => handler,
     getClass: (): unknown => FakeRolesController,
     switchToHttp: (): unknown => ({
-      getRequest: (): { user?: AuthenticatedUser } => (user === undefined ? {} : { user }),
+      getRequest: (): Record<string, unknown> => ({
+        ...(user === undefined ? {} : { user }),
+        ...(vendor === undefined ? {} : { [VENDOR_CONTEXT_REQUEST_KEY]: vendor }),
+      }),
       getResponse: (): unknown => ({}),
       getNext: (): unknown => ({}),
     }),
@@ -71,18 +79,39 @@ describe('RolesGuard', () => {
     expect(() => guard.canActivate(makeContext(customer, ['admin']))).toThrowError(ForbiddenError);
   });
 
-  it('attaches required + actual role to the ForbiddenError details', () => {
+  it('does not echo the required / actual roles in the error details', () => {
     const driver: AuthenticatedUser = { ...ADMIN, role: 'driver' };
-    try {
-      guard.canActivate(makeContext(driver, ['manager', 'owner']));
-      expect.fail('expected ForbiddenError');
-    } catch (err) {
-      expect(err).toBeInstanceOf(ForbiddenError);
-      expect((err as ForbiddenError).details).toMatchObject({
-        required: ['manager', 'owner'],
-        actual: 'driver',
-      });
-    }
+    const err = (() => {
+      try {
+        guard.canActivate(makeContext(driver, ['manager', 'owner']));
+        return null;
+      } catch (e) {
+        return e;
+      }
+    })();
+    expect(err).toBeInstanceOf(ForbiddenError);
+    expect((err as ForbiddenError).details).toEqual({});
+  });
+
+  it('inside a vendor context, uses the per-dispensary staff role (M-1)', () => {
+    const vendor: VendorContext = {
+      dispensaryId: 'd',
+      userId: ADMIN.userId,
+      staffRole: 'budtender',
+      staffMemberId: 's',
+    };
+    const globalOwner: AuthenticatedUser = { ...ADMIN, role: 'owner' };
+    expect(() =>
+      guard.canActivate(makeContext(globalOwner, ['manager', 'owner'], vendor)),
+    ).toThrowError(ForbiddenError);
+    const globalBudtender: AuthenticatedUser = { ...ADMIN, role: 'budtender' };
+    expect(
+      guard.canActivate(
+        makeContext(globalBudtender, ['manager'], { ...vendor, staffRole: 'manager' }),
+      ),
+    ).toBe(true);
+    // Platform admins keep listed privileges.
+    expect(guard.canActivate(makeContext(ADMIN, ['manager', 'admin'], vendor))).toBe(true);
   });
 
   it('throws ForbiddenError when @Roles is set but the route has no principal', () => {

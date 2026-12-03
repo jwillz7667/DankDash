@@ -33,10 +33,17 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { RateLimit } from '../../../common/decorators/rate-limit.decorator.js';
+import { CurrentUser } from '../../auth/decorators/current-user.decorator.js';
 import { Roles } from '../../auth/decorators/roles.decorator.js';
 import { RolesGuard } from '../../auth/guards/roles.guard.js';
 import { AdminDispensariesService } from './admin-dispensaries.service.js';
-import { CreateDispensaryRequestDto, PatchDispensaryRequestDto } from './dto/index.js';
+import {
+  AttachOwnerRequestDto,
+  CreateDispensaryRequestDto,
+  PatchDispensaryRequestDto,
+  type AttachOwnerResponse,
+} from './dto/index.js';
+import type { AuthenticatedUser } from '../../auth/guards/auth-types.js';
 import type { DispensaryResponse } from '../dto/index.js';
 
 @Controller('admin/dispensaries')
@@ -48,8 +55,23 @@ export class AdminDispensariesController {
   @Post()
   @HttpCode(HttpStatus.CREATED)
   @RateLimit({ name: 'admin-dispensary-create', tracker: 'user', limit: 20, windowMs: 60_000 })
-  create(@Body() body: CreateDispensaryRequestDto): Promise<DispensaryResponse> {
-    return this.admin.create(body);
+  create(
+    @Body() body: CreateDispensaryRequestDto,
+    @CurrentUser() actor: AuthenticatedUser,
+  ): Promise<DispensaryResponse> {
+    return this.admin.create(body, new Date(), actor.userId);
+  }
+
+  /** Attach an existing user as an accepted owner (C-6). */
+  @Post(':id/owner')
+  @HttpCode(HttpStatus.OK)
+  @RateLimit({ name: 'admin-dispensary-owner', tracker: 'user', limit: 30, windowMs: 60_000 })
+  attachOwner(
+    @Param('id', new ParseUUIDPipe()) id: string,
+    @Body() body: AttachOwnerRequestDto,
+    @CurrentUser() actor: AuthenticatedUser,
+  ): Promise<AttachOwnerResponse> {
+    return this.admin.attachOwner(id, body.email, actor.userId);
   }
 
   @Patch(':id')

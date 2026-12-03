@@ -19,6 +19,8 @@
  *   sub  — user id (UUIDv7)
  *   sid  — session id (UUIDv7) — ties token to a refresh-token chain
  *   role — primary role at issue time (manager / driver / customer / ...)
+ *   amr  — authentication methods behind the session (['pwd'] or
+ *          ['pwd','otp']); the MFA gate for privileged roles reads it
  *   iss  — "dankdash"
  *   aud  — "dankdash.app" (single audience for now; extend on partner API)
  *   kid  — key id, prepares for rotation by indexing future keys
@@ -34,6 +36,7 @@ import { deriveJwsAlgorithm } from '@dankdash/config';
 import { AuthError } from '@dankdash/types';
 import { Injectable } from '@nestjs/common';
 import jwt, { type Algorithm, type SignOptions } from 'jsonwebtoken';
+import { parseAmr, type AuthMethod } from '../auth-methods.js';
 
 export interface JwtServiceConfig {
   readonly privateKeyPem: string;
@@ -48,6 +51,8 @@ export interface AccessTokenClaims {
   readonly sub: string;
   readonly sid: string;
   readonly role: string;
+  /** Absent on tokens minted before amr existed: parsed as ['pwd']. */
+  readonly amr: readonly AuthMethod[];
   readonly iss: string;
   readonly aud: string;
   readonly iat: number;
@@ -59,7 +64,26 @@ export interface IssueAccessTokenInput {
   readonly userId: string;
   readonly sessionId: string;
   readonly role: string;
+  readonly amr: readonly AuthMethod[];
 }
+
+export interface IssueSocketTicketInput extends IssueAccessTokenInput {
+  /**
+   * `exp` (epoch seconds) of the access token the ticket is exchanged for.
+   * Carried as `aexp` so the realtime service disconnects the socket when
+   * that access token would have expired, not after the ticket's 60s.
+   */
+  readonly accessExpiresAt: number;
+}
+
+export interface SocketTicket {
+  readonly ticket: string;
+  readonly expiresAt: Date;
+}
+
+/** Audience of realtime connection tickets (contracts doc). */
+export const SOCKET_TICKET_AUDIENCE = 'dankdash.socket';
+export const SOCKET_TICKET_TTL_SECONDS = 60;
 
 const DEFAULT_ISSUER = 'dankdash';
 const DEFAULT_AUDIENCE = 'dankdash.app';
@@ -97,7 +121,45 @@ export class JwtService {
       keyid: this.keyId,
       subject: input.userId,
     };
-    return jwt.sign({ sid: input.sessionId, role: input.role }, this.privateKey, options);
+    return jwt.sign(
+      { sid: input.sessionId, role: input.role, amr: [...input.amr] },
+      this.privateKey,
+      options,
+    );
+  }
+
+  /**
+   * Short-lived realtime connection ticket (`POST /v1/auth/socket-ticket`).
+   * Same key and claims as an access token, but `aud = dankdash.socket`
+   * and a 60s lifetime, so it can never be replayed against the HTTP API
+   * (verifyAccessToken pins `aud = dankdash.app`).
+   */
+  signSocketTicket(input: IssueSocketTicketInput, now: Date = new Date()): SocketTicket {
+    const options: SignOptions = {
+      algorithm: this.algorithm,
+      expiresIn: SOCKET_TICKET_TTL_SECONDS,
+      issuer: this.issuer,
+      audience: SOCKET_TICKET_AUDIENCE,
+      keyid: this.keyId,
+      subject: input.userId,
+    };
+    const ticket = jwt.sign(
+      {
+        sid: input.sessionId,
+        role: input.role,
+        amr: [...input.amr],
+        aexp: input.accessExpiresAt,
+        iat: Math.floor(now.getTime() / 1000),
+      },
+      this.privateKey,
+      options,
+    );
+    return {
+      ticket,
+      expiresAt: new Date(
+        Math.floor(now.getTime() / 1000) * 1000 + SOCKET_TICKET_TTL_SECONDS * 1000,
+      ),
+    };
   }
 
   /**
@@ -137,6 +199,7 @@ export class JwtService {
         sub,
         sid,
         role,
+        amr: parseAmr(claims['amr']),
         iss: this.issuer,
         aud: this.audience,
         iat,

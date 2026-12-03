@@ -21,3 +21,21 @@ export function dispensaryRoom(dispensaryId: string): string {
 export function driverRoom(driverId: string): string {
   return `driver:${driverId}`;
 }
+
+/**
+ * Every socket joins the room of the session (`sid`) it authenticated with,
+ * so a `session_revoked` control message can disconnect exactly those
+ * sockets (M-6). Server-internal: clients never join it explicitly.
+ */
+export function sessionRoom(sessionId: string): string {
+  return `session:${sessionId}`;
+}
+
+/**
+ * A vendor socket joins one member room per dispensary it serves, so a
+ * `staff_removed` control message can drop that member's sockets for that
+ * dispensary. Server-internal.
+ */
+export function vendorMemberRoom(dispensaryId: string, userId: string): string {
+  return `vendor-member:${dispensaryId}:${userId}`;
+}

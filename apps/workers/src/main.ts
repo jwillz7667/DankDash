@@ -29,7 +29,7 @@
 /* eslint-disable import/order -- tracing must be imported before any other module that OTel auto-instruments (pg, undici, etc.). */
 import { workersOtelHandle } from './tracing.js';
 import { AeropayAuth, AeropayClient, HttpClient, createUndiciDispatcher } from '@dankdash/aeropay';
-import { createLogger, loadEnv } from '@dankdash/config';
+import { assertBootEnv, createLogger, loadEnv } from '@dankdash/config';
 import {
   DispatchOffersRepository,
   DispensariesRepository,
@@ -83,6 +83,9 @@ import { scheduleWebhookEventsCleanupJob } from './jobs/webhook-events/index.js'
 
 async function main(): Promise<void> {
   const env = loadEnv();
+  // Same boot gate as apps/api: refuses a production start with the payment
+  // bypass on, Metrc off (unacknowledged), or a broken JWT pair.
+  assertBootEnv(env);
   const logger = createLogger({ name: 'workers', environment: env.NODE_ENV });
 
   // The registry is a process-global singleton inside @dankdash/observability;

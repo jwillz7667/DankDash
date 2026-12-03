@@ -8,25 +8,36 @@
  *                Unique-email/phone collisions surface as a single enumeration-
  *                safe ConflictError('ACCOUNT_ALREADY_REGISTERED').
  *
- *   login      — verify password, branch on user.mfaEnabled:
- *                  - MFA off                 → mint tokens immediately
+ *   login      — per-account failure cap first (H-16), then ALWAYS one argon2
+ *                verify (missing / deleted / banned accounts burn the same
+ *                work, so latency is not an existence or status oracle, L-6),
+ *                then branch on user.mfaEnabled:
+ *                  - MFA off                 → mint tokens (amr ['pwd']);
+ *                                              privileged roles additionally
+ *                                              get mfaEnrollmentRequired: true
+ *                                              and are gated by JwtAuthGuard
  *                  - MFA on, no code         → return { status: 'mfa_required' }
  *                                              with an opaque challengeId (UI
  *                                              hint only — no server state)
- *                  - MFA on, code present    → verify code, mint tokens
+ *                  - MFA on, code present    → verify + consume code, mint
+ *                                              tokens with amr ['pwd','otp']
  *                No half-authenticated server state: the second call re-verifies
  *                password + code together, which avoids a Redis-backed challenge
  *                table and the cleanup story that comes with it.
  *
  *   refresh    — RefreshTokenService.rotate (atomic, family-aware reuse detect),
- *                mint a fresh access token bound to the successor session id.
+ *                mint a fresh access token bound to the successor session id,
+ *                carrying the session's stored amr.
  *
- *   logout     — RefreshTokenService.revoke (idempotent, no enumeration oracle).
+ *   logout     — RefreshTokenService.revoke (whole family; idempotent).
  *
- *   mfaSetup / mfaConfirm / mfaVerify / mfaDisable — pass-through to MfaService.
- *                Surfaces here (instead of routing controllers straight at the
- *                MfaService) so the surface stays consistent and the controller
- *                can keep one dependency.
+ *   mfaSetup / mfaConfirm / mfaVerify / mfaDisable — MfaService plus the
+ *                re-authentication (current password) and session handling
+ *                the contracts doc pins: confirm mints a fresh ['pwd','otp']
+ *                session and revokes the caller's; disable needs code AND
+ *                password and revokes every session.
+ *
+ *   socket ticket — 60s realtime handshake JWT for the caller's session.
  *
  * Every authenticated mint persists `users.last_login_at` so dashboards and
  * audit queries don't have to derive it from session rows.
@@ -39,6 +50,14 @@ import { AuthError, ConflictError, NotFoundError } from '@dankdash/types';
 import { Injectable } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { uuidv7 } from 'uuidv7';
+import { AuthAttemptLimiter } from './auth-attempt-limiter.js';
+import {
+  AMR_PASSWORD,
+  AMR_PASSWORD_OTP,
+  isPrivilegedRole,
+  type AuthMethod,
+} from './auth-methods.js';
+import { CurrentPasswordInvalidError } from './auth.errors.js';
 import { JwtService } from './jwt/jwt.service.js';
 import { RefreshTokenService } from './jwt/refresh-token.service.js';
 import { MfaService } from './mfa/mfa.service.js';
@@ -47,12 +66,16 @@ import { USER_REGISTERED_EVENT, UserRegisteredEvent } from './user-registered.ev
 import type {
   LoginRequestDto,
   LoginResponse,
+  MfaConfirmResponse,
+  MfaSetupResponse,
   RegisterRequestDto,
   RegisterResponse,
   RefreshResponse,
+  SocketTicketResponse,
   TokenPair,
   UserSummary,
 } from './dto/index.js';
+import type { AuthenticatedUser } from './guards/auth-types.js';
 
 export interface AuthServiceConfig {
   readonly accessTtlSeconds: number;
@@ -92,6 +115,7 @@ export class AuthService {
     private readonly refresh: RefreshTokenService,
     private readonly mfa: MfaService,
     private readonly events: EventEmitter2,
+    private readonly limiter: AuthAttemptLimiter,
     config: AuthServiceConfig,
   ) {
     this.accessTtl = config.accessTtlSeconds;
@@ -133,32 +157,32 @@ export class AuthService {
       new UserRegisteredEvent({ userId: created.id, firstName: input.firstName }),
     );
 
-    const tokens = await this.issueTokens(created, ctx);
+    const tokens = await this.issueTokens(created, ctx, AMR_PASSWORD);
     return { user: toUserSummary(created), tokens };
   }
 
   async login(input: LoginInput, ctx: AuthRequestContext = {}): Promise<LoginResponse> {
+    const scope = { kind: 'login', email: input.email } as const;
+    await this.limiter.assertNotLocked(scope);
+
     const user = await this.users.findByEmail(input.email);
-    if (user === null) {
-      // Burn an argon2 round so the missing-user path takes roughly the same
-      // wall-clock time as the wrong-password path. Hashing the input (instead
-      // of verifying against a precomputed dummy) is a single argon2id work
-      // unit — identical cost to a real verify, no module-init wiring needed.
-      await this.password.hash(input.password).catch(() => '');
-      throw new AuthError('INVALID_CREDENTIALS', 'email or password is incorrect');
-    }
-    if (user.deletedAt !== null) {
-      throw new AuthError('INVALID_CREDENTIALS', 'email or password is incorrect');
-    }
-    if (user.status === 'banned' || user.status === 'suspended') {
-      throw new AuthError('INVALID_CREDENTIALS', 'email or password is incorrect');
-    }
-
-    const ok = await this.password.verify(input.password, user.passwordHash);
-    if (!ok) {
+    // Exactly one argon2 operation on every path (L-6): verify against the
+    // stored hash when there is a verifiable one, otherwise burn a hash of
+    // the input. Eligibility (deleted / banned / suspended) is only checked
+    // AFTER that work, so it cannot be told apart by latency.
+    const passwordOk = await this.verifyPasswordUniformly(input.password, user);
+    if (
+      user === null ||
+      !passwordOk ||
+      user.deletedAt !== null ||
+      user.status === 'banned' ||
+      user.status === 'suspended'
+    ) {
+      await this.limiter.recordFailure(scope);
       throw new AuthError('INVALID_CREDENTIALS', 'email or password is incorrect');
     }
 
+    let amr: readonly AuthMethod[] = AMR_PASSWORD;
     if (user.mfaEnabled) {
       if (input.mfaCode === undefined) {
         const now = this.clock();
@@ -172,11 +196,19 @@ export class AuthService {
           challengeExpiresAt: new Date(now.getTime() + MFA_CHALLENGE_TTL_MS).toISOString(),
         };
       }
+      // Per-user code failure cap + replay protection live in MfaService.
       await this.mfa.verifyCode({ userId: user.id, code: input.mfaCode });
+      amr = AMR_PASSWORD_OTP;
     }
 
-    const tokens = await this.issueTokens(user, ctx);
-    return { status: 'authenticated', user: toUserSummary(user), tokens };
+    await this.limiter.recordSuccess(scope);
+    const tokens = await this.issueTokens(user, ctx, amr);
+    return {
+      status: 'authenticated',
+      user: toUserSummary(user),
+      tokens,
+      mfaEnrollmentRequired: isPrivilegedRole(user.role) && !user.mfaEnabled,
+    };
   }
 
   async refreshTokens(
@@ -204,6 +236,9 @@ export class AuthService {
       userId: user.id,
       sessionId: rotated.sessionId,
       role: user.role,
+      // The session's amr, never upgraded: a password-only session stays
+      // password-only across refreshes (H-15).
+      amr: rotated.amr,
     });
     const now = this.clock();
     const tokens: TokenPair = {
@@ -220,28 +255,71 @@ export class AuthService {
     await this.refresh.revoke(rawRefreshToken);
   }
 
-  async startMfaEnrollment(userId: string): Promise<{
-    readonly secretBase32: string;
-    readonly otpauthUrl: string;
-  }> {
-    // Resolve the user's email here so the otpauth URL label is human-readable
-    // ("DankDash:jane@example.com") in the authenticator app. MfaService is
-    // stateless about labels; AuthService owns the email lookup.
-    const user = await this.users.findById(userId);
-    if (user === null) throw new NotFoundError('User', userId);
-    return this.mfa.beginEnrollment({ userId, accountLabel: user.email });
+  async startMfaEnrollment(userId: string, currentPassword: string): Promise<MfaSetupResponse> {
+    const user = await this.requireLiveUser(userId);
+    await this.reauthenticate(user, currentPassword);
+    // The email labels the entry in the authenticator app
+    // ("DankDash:jane@example.com"); MfaService is stateless about labels.
+    const enrollment = await this.mfa.beginEnrollment({ userId, accountLabel: user.email });
+    return {
+      secretBase32: enrollment.secretBase32,
+      otpauthUrl: enrollment.otpauthUrl,
+      expiresAt: enrollment.expiresAt.toISOString(),
+    };
   }
 
-  async confirmMfaEnrollment(userId: string, secretBase32: string, code: string): Promise<void> {
-    await this.mfa.confirmEnrollment({ userId, secretBase32, currentCode: code });
+  /**
+   * Activates the pending secret, then replaces the caller's session with a
+   * fresh one that proved both factors. The old session family is revoked
+   * so a password-only token cannot outlive the upgrade.
+   */
+  async confirmMfaEnrollment(
+    principal: Pick<AuthenticatedUser, 'userId' | 'sessionId'>,
+    code: string,
+    ctx: AuthRequestContext = {},
+  ): Promise<MfaConfirmResponse> {
+    const user = await this.mfa.confirmEnrollment({
+      userId: principal.userId,
+      currentCode: code,
+    });
+    await this.refresh.revokeFamilyOfSession(principal.sessionId);
+    const tokens = await this.issueTokens(user, ctx, AMR_PASSWORD_OTP);
+    return { user: toUserSummary(user), tokens };
   }
 
   async verifyMfaCode(userId: string, code: string): Promise<void> {
     await this.mfa.verifyCode({ userId, code });
   }
 
-  async disableMfa(userId: string, currentCode: string): Promise<void> {
+  /** Requires the current code AND password; revokes every session after. */
+  async disableMfa(userId: string, currentCode: string, currentPassword: string): Promise<void> {
+    const user = await this.requireLiveUser(userId);
+    await this.reauthenticate(user, currentPassword);
     await this.mfa.disable({ userId, currentCode });
+    await this.refresh.revokeAllForUser(userId);
+  }
+
+  /**
+   * 60s realtime handshake ticket for the caller's own session (contracts
+   * doc). Carries the same sub/role/sid/amr; `aexp` is the caller's access
+   * token expiry so realtime disconnects the socket when that token would
+   * have lapsed.
+   */
+  issueSocketTicket(principal: AuthenticatedUser): SocketTicketResponse {
+    const now = this.clock();
+    const accessExpiresAt =
+      principal.tokenExpiresAt ?? Math.floor(now.getTime() / 1000) + this.accessTtl;
+    const { ticket, expiresAt } = this.jwt.signSocketTicket(
+      {
+        userId: principal.userId,
+        sessionId: principal.sessionId,
+        role: principal.role,
+        amr: principal.amr ?? AMR_PASSWORD,
+        accessExpiresAt,
+      },
+      now,
+    );
+    return { ticket, expiresAt: expiresAt.toISOString() };
   }
 
   /**
@@ -259,7 +337,10 @@ export class AuthService {
    * `JwtAuthGuard` verifies the JWT without a DB session lookup, so an
    * unbacked session id is correct here.
    */
-  async issueCheckoutSession(userId: string): Promise<CheckoutSession> {
+  async issueCheckoutSession(
+    userId: string,
+    amr: readonly AuthMethod[] = AMR_PASSWORD,
+  ): Promise<CheckoutSession> {
     const user = await this.users.findById(userId);
     if (user === null) {
       throw new AuthError(
@@ -274,6 +355,9 @@ export class AuthService {
       userId: user.id,
       sessionId: uuidv7(),
       role: user.role,
+      // The issuing session's methods, carried in the hand-off claims (H-15):
+      // an MFA session's privileged user keeps passing the MFA gate.
+      amr,
     });
     return {
       accessToken,
@@ -282,9 +366,47 @@ export class AuthService {
     };
   }
 
-  private async issueTokens(user: User, ctx: AuthRequestContext): Promise<TokenPair> {
+  private async requireLiveUser(userId: string): Promise<User> {
+    const user = await this.users.findById(userId);
+    if (user?.deletedAt !== null) throw new NotFoundError('User', userId);
+    return user;
+  }
+
+  /**
+   * Current-password re-authentication for MFA changes (L-5). Shares the
+   * per-user `mfa` failure cap so a stolen access token cannot be used to
+   * grind the password through these routes.
+   */
+  private async reauthenticate(user: User, currentPassword: string): Promise<void> {
+    const scope = { kind: 'mfa', userId: user.id } as const;
+    await this.limiter.assertNotLocked(scope);
+    if (!(await this.verifyPasswordUniformly(currentPassword, user))) {
+      await this.limiter.recordFailure(scope);
+      throw new CurrentPasswordInvalidError();
+    }
+  }
+
+  /**
+   * One argon2 operation regardless of the account's state. A null user or
+   * a non-argon2 sentinel (deleted accounts carry one) burns a hash of the
+   * input instead of a verify, at the same cost, and returns false.
+   */
+  private async verifyPasswordUniformly(plaintext: string, user: User | null): Promise<boolean> {
+    if (!user?.passwordHash.startsWith(ARGON2ID_PREFIX)) {
+      await this.password.hash(plaintext);
+      return false;
+    }
+    return this.password.verify(plaintext, user.passwordHash);
+  }
+
+  private async issueTokens(
+    user: User,
+    ctx: AuthRequestContext,
+    amr: readonly AuthMethod[],
+  ): Promise<TokenPair> {
     const issued = await this.refresh.issueOnLogin({
       userId: user.id,
+      amr,
       ...(ctx.deviceId !== undefined ? { deviceId: ctx.deviceId } : {}),
       ...(ctx.ipAddress !== undefined ? { ipAddress: ctx.ipAddress } : {}),
       ...(ctx.userAgent !== undefined ? { userAgent: ctx.userAgent } : {}),
@@ -293,6 +415,7 @@ export class AuthService {
       userId: user.id,
       sessionId: issued.sessionId,
       role: user.role,
+      amr: issued.amr,
     });
     const now = this.clock();
     await this.users.recordLogin(user.id, now);
@@ -307,6 +430,7 @@ export class AuthService {
 }
 
 const MFA_CHALLENGE_TTL_MS = 5 * 60 * 1000;
+const ARGON2ID_PREFIX = '$argon2id$';
 
 function toUserSummary(user: User): UserSummary {
   return {

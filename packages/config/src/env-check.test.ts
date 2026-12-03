@@ -6,7 +6,9 @@ import { generateKeyPairSync, type KeyObject } from 'node:crypto';
 import { beforeAll, describe, expect, it } from 'vitest';
 import {
   type EnvIssue,
+  assertBootEnv,
   checkFeatureFlagCoherence,
+  checkProductionBootSafety,
   checkJwtKeyPair,
   checkProductionStrict,
   checkTwilioSenderCoherence,
@@ -45,6 +47,10 @@ const VALID_PROD_BASE: Readonly<Record<string, unknown>> = {
   OTEL_EXPORTER_OTLP_ENDPOINT: 'https://otel.example.com',
   ENABLE_AEROPAY: 'false',
   ENABLE_METRC: 'false',
+  // Metrc credentials are not part of this fixture, so the base acknowledges
+  // the disabled integration explicitly; checkProductionBootSafety refuses a
+  // production boot with ENABLE_METRC=false otherwise.
+  ALLOW_METRC_DISABLED_IN_PRODUCTION: 'true',
   ENABLE_PERSONA: 'false',
   ENABLE_VERIFF: 'false',
   TWILIO_MESSAGING_SERVICE_SID: 'MG0123456789',
@@ -281,6 +287,85 @@ describe('runAllChecks', () => {
       JWT_PUBLIC_KEY_BASE64: pair.pubBase64,
     });
     expect(issues).toEqual([]);
+  });
+});
+
+describe('checkProductionBootSafety', () => {
+  it('ignores non-production environments entirely', () => {
+    expect(
+      checkProductionBootSafety({
+        NODE_ENV: 'staging',
+        PAYMENTS_BYPASS_ENABLED: 'true',
+        ENABLE_METRC: 'false',
+        ENABLE_API_DOCS: 'true',
+      }),
+    ).toEqual([]);
+  });
+
+  it('refuses PAYMENTS_BYPASS_ENABLED in production with no override', () => {
+    for (const value of ['true', '1', 'yes', true]) {
+      const issues = checkProductionBootSafety({
+        ...VALID_PROD_BASE,
+        PAYMENTS_BYPASS_ENABLED: value,
+        // Not an override for the bypass; must not silence it.
+        ALLOW_API_DOCS_IN_PRODUCTION: 'true',
+      });
+      expect(findIssue(issues, 'PAYMENTS_BYPASS_ENABLED')).toBeDefined();
+    }
+  });
+
+  it('refuses ENABLE_METRC=false (or unset) in production unless acknowledged', () => {
+    const { ALLOW_METRC_DISABLED_IN_PRODUCTION: _ack, ...unacked } = VALID_PROD_BASE;
+    expect(findIssue(checkProductionBootSafety(unacked), 'ENABLE_METRC')).toBeDefined();
+    const { ENABLE_METRC: _flag, ...unset } = unacked;
+    expect(findIssue(checkProductionBootSafety(unset), 'ENABLE_METRC')).toBeDefined();
+    // Only the literal string "true" counts as an acknowledgement.
+    expect(
+      findIssue(
+        checkProductionBootSafety({ ...unacked, ALLOW_METRC_DISABLED_IN_PRODUCTION: '1' }),
+        'ENABLE_METRC',
+      ),
+    ).toBeDefined();
+    expect(findIssue(checkProductionBootSafety(VALID_PROD_BASE), 'ENABLE_METRC')).toBeUndefined();
+    expect(
+      findIssue(checkProductionBootSafety({ ...unacked, ENABLE_METRC: 'true' }), 'ENABLE_METRC'),
+    ).toBeUndefined();
+  });
+
+  it('refuses ENABLE_API_DOCS in production unless acknowledged', () => {
+    const on = { ...VALID_PROD_BASE, ENABLE_API_DOCS: 'true' };
+    expect(findIssue(checkProductionBootSafety(on), 'ENABLE_API_DOCS')).toBeDefined();
+    expect(
+      findIssue(
+        checkProductionBootSafety({ ...on, ALLOW_API_DOCS_IN_PRODUCTION: 'true' }),
+        'ENABLE_API_DOCS',
+      ),
+    ).toBeUndefined();
+    expect(
+      findIssue(checkProductionBootSafety(VALID_PROD_BASE), 'ENABLE_API_DOCS'),
+    ).toBeUndefined();
+  });
+
+  it('is part of checkProductionStrict', () => {
+    const issues = checkProductionStrict({ ...VALID_PROD_BASE, PAYMENTS_BYPASS_ENABLED: true });
+    expect(findIssue(issues, 'PAYMENTS_BYPASS_ENABLED')).toBeDefined();
+  });
+});
+
+describe('assertBootEnv', () => {
+  it('throws EnvValidationError listing every issue in production', () => {
+    expect(() =>
+      assertBootEnv({ ...VALID_PROD_BASE, PAYMENTS_BYPASS_ENABLED: 'true' }),
+    ).toThrowError(/PAYMENTS_BYPASS_ENABLED/u);
+  });
+
+  it('passes a clean production env and any non-production env', () => {
+    expect(() => {
+      assertBootEnv(VALID_PROD_BASE);
+    }).not.toThrow();
+    expect(() => {
+      assertBootEnv({ NODE_ENV: 'development', PAYMENTS_BYPASS_ENABLED: 'true' });
+    }).not.toThrow();
   });
 });
 

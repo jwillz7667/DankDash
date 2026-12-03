@@ -42,15 +42,52 @@ describe('JwtService', () => {
         userId: 'user-123',
         sessionId: 'sess-456',
         role: 'customer',
+        amr: ['pwd', 'otp'],
       });
       const claims = service.verifyAccessToken(token);
       expect(claims.sub).toBe('user-123');
       expect(claims.sid).toBe('sess-456');
       expect(claims.role).toBe('customer');
+      expect(claims.amr).toEqual(['pwd', 'otp']);
       expect(claims.iss).toBe('dankdash');
       expect(claims.aud).toBe('dankdash.app');
       expect(claims.exp).toBeGreaterThan(claims.iat);
       expect(claims.exp - claims.iat).toBe(900);
+    });
+
+    it('parses a token without amr (minted before amr existed) as password-only', () => {
+      const legacy = jwt.sign({ sid: 's', role: 'owner' }, keys.privateKeyPem, {
+        algorithm: 'RS256',
+        expiresIn: 900,
+        issuer: 'dankdash',
+        audience: 'dankdash.app',
+        keyid: 'v1',
+        subject: 'u',
+      });
+      expect(service.verifyAccessToken(legacy).amr).toEqual(['pwd']);
+      const forged = jwt.sign(
+        { sid: 's', role: 'owner', amr: ['otp', 'magic'] },
+        keys.privateKeyPem,
+        {
+          algorithm: 'RS256',
+          expiresIn: 900,
+          issuer: 'dankdash',
+          audience: 'dankdash.app',
+          keyid: 'v1',
+          subject: 'u',
+        },
+      );
+      expect(service.verifyAccessToken(forged).amr).toEqual(['otp']);
+    });
+
+    it('socket tickets use a separate audience and cannot authenticate HTTP requests', () => {
+      const now = new Date('2026-05-18T12:00:00Z');
+      const { ticket, expiresAt } = service.signSocketTicket(
+        { userId: 'u', sessionId: 's', role: 'owner', amr: ['pwd', 'otp'], accessExpiresAt: 42 },
+        now,
+      );
+      expect(expiresAt.getTime()).toBe(now.getTime() + 60_000);
+      expect(() => service.verifyAccessToken(ticket)).toThrow(AuthError);
     });
 
     it('produces RS256-typed JWT headers', () => {
@@ -58,6 +95,7 @@ describe('JwtService', () => {
         userId: 'u',
         sessionId: 's',
         role: 'driver',
+        amr: ['pwd'],
       });
       const header = JSON.parse(
         Buffer.from(token.split('.')[0] ?? '', 'base64url').toString('utf8'),
@@ -128,6 +166,7 @@ describe('JwtService', () => {
         userId: 'u',
         sessionId: 's',
         role: 'r',
+        amr: ['pwd'],
       });
       const parts = token.split('.');
       const tampered = `${parts[0] ?? ''}.${parts[1] ?? ''}.AAAA${(parts[2] ?? '').slice(4)}`;

@@ -55,6 +55,18 @@ const SENSITIVE_LEAF_KEYS: readonly string[] = [
   'refreshTokenHash',
   'access_token',
   'accessToken',
+  // MFA enrollment / re-auth / realtime tickets (audit 2026-12-02 L-5, M-6)
+  'currentPassword',
+  'current_password',
+  'secretBase32',
+  'secret_base32',
+  'otpauthUrl',
+  'otpauth_url',
+  'mfa_pending_secret_enc',
+  'mfaPendingSecretEnc',
+  'mfaCode',
+  'mfa_code',
+  'ticket',
   // Identity — Restricted (§8.1)
   'date_of_birth',
   'dateOfBirth',

@@ -10,7 +10,9 @@
  * `/health/ready` issues a trivial query against each dependency with
  * a short timeout. Both must succeed for the route to return 200; any
  * failure returns 503 + the standard error envelope so a load balancer
- * deactivates the instance until recovery. The pool/redis snapshots
+ * deactivates the instance until recovery. The envelope only says which
+ * dependency is `unavailable`; the underlying error is logged, never
+ * returned, because the route is unauthenticated. The pool/redis snapshots
  * are also written to the corresponding Prometheus gauges so the
  * Grafana db-pool dashboard surfaces saturation without needing a
  * separate scraper.
@@ -81,14 +83,21 @@ export class HealthController {
   async ready(): Promise<ReadyResponse> {
     const [pg, redis] = await Promise.allSettled([this.probePostgres(), this.probeRedis()]);
     if (pg.status === 'rejected' || redis.status === 'rejected') {
+      // The probe is public: the response carries only ok/unavailable. Raw
+      // driver errors (hostnames, ports, auth failures) go to the log
+      // (L-20).
+      this.logger.warn(
+        `readiness failed: postgres=${pg.status === 'fulfilled' ? 'ok' : describeReason(pg.reason)} ` +
+          `redis=${redis.status === 'fulfilled' ? 'ok' : describeReason(redis.reason)}`,
+      );
       throw new HttpException(
         {
           error: {
             code: 'NOT_READY',
             message: 'one or more dependencies are unavailable',
             details: {
-              postgres: pg.status === 'fulfilled' ? 'ok' : describeReason(pg.reason),
-              redis: redis.status === 'fulfilled' ? 'ok' : describeReason(redis.reason),
+              postgres: pg.status === 'fulfilled' ? 'ok' : 'unavailable',
+              redis: redis.status === 'fulfilled' ? 'ok' : 'unavailable',
             },
           },
         },

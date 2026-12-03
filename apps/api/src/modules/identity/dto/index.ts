@@ -13,6 +13,8 @@ export {
   type UserAddressResponse,
 } from './address.dto.js';
 export {
+  AcceptInviteResponseSchema,
+  type AcceptInviteResponse,
   DispensaryMembershipSchema,
   DispensaryMembershipsResponseDto,
   DispensaryMembershipsResponseSchema,

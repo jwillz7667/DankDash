@@ -97,8 +97,14 @@ describe('repository coverage', () => {
       const patched = await users.update(inserted.id, { lastName: 'Updated' });
       expect(patched?.lastName).toBe('Updated');
 
-      const verified = await users.markKycVerified(inserted.id, 'persona', 'inq_abc');
+      await users.update(inserted.id, { kycProvider: 'persona', kycProviderRef: 'inq_abc' });
+      const verified = await users.markKycVerified(inserted.id, {
+        provider: 'persona',
+        providerRef: 'inq_abc',
+        dateOfBirth: '1999-12-31',
+      });
       expect(verified?.status).toBe('active');
+      expect(verified?.dateOfBirth).toBe('1999-12-31');
       expect(verified?.kycProvider).toBe('persona');
 
       const loginAt = new Date('2026-05-01T12:00:00Z');
@@ -464,12 +470,12 @@ describe('repository coverage', () => {
         },
       });
 
-      expect(second.familyId).toBe(familyId);
-      expect(second.id).not.toBe(first.id);
+      expect(second?.familyId).toBe(familyId);
+      expect(second?.id).not.toBe(first.id);
 
       const predAfter = await sessions.findById(first.id);
       expect(predAfter?.rotatedAt).not.toBeNull();
-      expect(predAfter?.rotatedTo).toBe(second.id);
+      expect(predAfter?.rotatedTo).toBe(second?.id);
     });
 
     it('rotate refuses to double-rotate a predecessor (reuse safety)', async () => {
@@ -499,6 +505,8 @@ describe('repository coverage', () => {
         },
       });
 
+      // A second rotation of the same predecessor returns null (the caller
+      // treats it as reuse) and inserts no successor row.
       await expect(
         sessions.rotate({
           predecessorId: first.id,
@@ -509,7 +517,8 @@ describe('repository coverage', () => {
             expiresAt: new Date(Date.now() + 86_400_000),
           },
         }),
-      ).rejects.toThrow('predecessor session unavailable for rotation');
+      ).resolves.toBeNull();
+      expect(await sessions.findByRefreshTokenHash(h3)).toBeNull();
     });
 
     it('revokeFamily burns every non-revoked row sharing a familyId', async () => {

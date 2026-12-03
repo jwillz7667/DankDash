@@ -14,21 +14,24 @@
  *
  *   startKyc(userId)        — calls PersonaService.createInquiry and persists
  *                              the inquiry id on users.kyc_provider_ref so the
- *                              webhook can correlate back. Idempotent on the
- *                              caller side — re-starting just mints a new
- *                              inquiry.
+ *                              webhook can correlate back. Refused (409) once
+ *                              the user is already verified: every call opens
+ *                              a paid Persona inquiry (L-7; the route is also
+ *                              rate limited).
  *
  *   applyKycOutcome(outcome) — invoked by the webhook controller after
  *                              PersonaService.handleWebhook returns. On
- *                              `kyc.completed` we flip status=active and stamp
- *                              kyc_verified_at + kyc_provider + provider_ref.
- *                              Failures and expirations are accepted (audit-
- *                              logged elsewhere) but do not mutate the user —
- *                              they can re-enroll.
+ *                              `kyc.completed` one conditional UPDATE stamps
+ *                              kyc_verified_at + provider + the Persona DOB and
+ *                              moves pending_kyc → active, only if the inquiry
+ *                              id matches users.kyc_provider_ref. It never
+ *                              reactivates a suspended / banned account (L-4).
+ *                              Failures and expirations do not mutate the user.
  *
- * No DB transaction wrapper is needed here: each update is a single-row UPDATE
- * the repository already executes atomically. When Phase 3 introduces a
- * KYC-event ledger, that write will join the user UPDATE in one transaction.
+ *   acceptInvite(userId, dispensaryId) — accepts the caller's own pending
+ *                              staff invite and raises their global role to the
+ *                              accepted staff role when that is higher (C-6).
+ *                              Both writes commit in one transaction.
  */
 import {
   DispensariesRepository,
@@ -37,10 +40,12 @@ import {
   type Dispensary,
   type DispensaryStaffMember,
 } from '@dankdash/db';
-import { NotFoundError } from '@dankdash/types';
-import { Injectable } from '@nestjs/common';
+import { ConflictError, NotFoundError } from '@dankdash/types';
+import { Injectable, Logger } from '@nestjs/common';
+import { promotableFrom } from '../staff/staff-roles.js';
 import { PersonaService, type WebhookOutcome } from './persona/persona.service.js';
 import type {
+  AcceptInviteResponse,
   DispensaryMembership,
   DispensaryMembershipsResponse,
   KycStartResponse,
@@ -50,13 +55,33 @@ import type {
 
 const PROVIDER_NAME = 'persona';
 
+/** Dispensary statuses whose staff may see and act on them (M-1). */
+const OPERATING_DISPENSARY_STATUSES: ReadonlySet<Dispensary['status']> = new Set([
+  'onboarding',
+  'active',
+]);
+
+/** Repos bound to one transaction for invite acceptance (C-6). */
+export interface AcceptInviteTxRepos {
+  readonly staff: Pick<DispensaryStaffRepository, 'acceptInvite'>;
+  readonly users: Pick<UsersRepository, 'promoteRole'>;
+}
+
+/** Runs `fn` in one database transaction (production: `db.transaction`). */
+export type AcceptInviteTransaction = <T>(
+  fn: (repos: AcceptInviteTxRepos) => Promise<T>,
+) => Promise<T>;
+
 @Injectable()
 export class IdentityService {
+  private readonly logger = new Logger(IdentityService.name);
+
   constructor(
     private readonly users: UsersRepository,
     private readonly persona: PersonaService,
     private readonly dispensaryStaff: DispensaryStaffRepository,
     private readonly dispensaries: DispensariesRepository,
+    private readonly transaction: AcceptInviteTransaction,
   ) {}
 
   async getMe(userId: string): Promise<MeResponse> {
@@ -111,11 +136,11 @@ export class IdentityService {
    * future addition to either repo does not silently widen this API
    * surface.
    *
-   * Soft-deleted or non-active dispensaries are filtered out — a staff
-   * member of a dispensary that has been deactivated by the admin
-   * shouldn't see it in the picker. The same is true for soft-deleted
-   * dispensaries; the foreign key uses `ON DELETE RESTRICT` so a
-   * `deletedAt IS NOT NULL` is the only "gone" signal.
+   * Soft-deleted, paused and terminated dispensaries are filtered out (the
+   * same set VendorContextGuard refuses). `onboarding` stays visible: the
+   * owner of a freshly provisioned dispensary has to reach it to finish
+   * setup and invite staff (C-6). Pending invites ARE included, with
+   * `acceptedAt: null`, so the portal can offer "Accept invitation".
    */
   async listDispensaries(userId: string): Promise<DispensaryMembershipsResponse> {
     const memberships = await this.dispensaryStaff.listActiveForUser(userId);
@@ -131,7 +156,7 @@ export class IdentityService {
       const dispensary = dispensaryRows[i];
       if (membership === undefined || dispensary === null || dispensary === undefined) continue;
       if (dispensary.deletedAt !== null) continue;
-      if (dispensary.status !== 'active') continue;
+      if (!OPERATING_DISPENSARY_STATUSES.has(dispensary.status)) continue;
       projected.push(projectMembership(membership, dispensary));
     }
 
@@ -141,10 +166,44 @@ export class IdentityService {
     return { memberships: projected };
   }
 
+  /**
+   * Accepts the caller's own pending invite (contracts doc: POST
+   * /v1/me/dispensaries/:dispensaryId/accept-invite). 404 when there is no
+   * pending invite for this user at that dispensary (never accepted twice,
+   * never a removed row). The global role is raised to the staff role when
+   * it is a lower vendor tier (customer < budtender < manager < owner);
+   * it is never lowered and admin / superadmin / driver are left alone.
+   */
+  async acceptInvite(userId: string, dispensaryId: string): Promise<AcceptInviteResponse> {
+    const access = await this.dispensaries.findAccessState(dispensaryId);
+    if (access?.deletedAt !== null || !OPERATING_DISPENSARY_STATUSES.has(access.status)) {
+      throw new NotFoundError('StaffInvite', dispensaryId);
+    }
+    // Accept + promotion in one transaction: an accepted member whose global
+    // role was never raised would skip the login MFA requirement and the
+    // realtime privileged-role gate (C-6, H-15).
+    const accepted = await this.transaction(async (tx) => {
+      const row = await tx.staff.acceptInvite(dispensaryId, userId, new Date());
+      if (row?.acceptedAt == null) {
+        throw new NotFoundError('StaffInvite', dispensaryId);
+      }
+      await tx.users.promoteRole(userId, row.role, promotableFrom(row.role));
+      return { ...row, acceptedAt: row.acceptedAt };
+    });
+    return {
+      dispensaryId: accepted.dispensaryId,
+      staffRole: accepted.role,
+      acceptedAt: accepted.acceptedAt.toISOString(),
+    };
+  }
+
   async startKyc(userId: string): Promise<KycStartResponse> {
     const user = await this.users.findById(userId);
     if (user?.deletedAt !== null) {
       throw new NotFoundError('User', userId);
+    }
+    if (user.kycVerifiedAt !== null) {
+      throw new ConflictError('KYC_ALREADY_VERIFIED', 'identity verification is already complete');
     }
     const inquiry = await this.persona.createInquiry(userId);
     await this.users.update(userId, {
@@ -156,24 +215,30 @@ export class IdentityService {
 
   async applyKycOutcome(outcome: WebhookOutcome): Promise<void> {
     if (outcome.type === 'kyc.completed') {
-      // markKycVerified sets kyc_verified_at + provider + provider_ref +
-      // status='active'. Idempotent: re-completing an already-verified user
-      // just updates the timestamp, which is harmless for audit.
-      await this.users.markKycVerified(outcome.userId, PROVIDER_NAME, outcome.inquiryId);
-      // Persist the Persona-verified DOB over whatever the user typed at
-      // registration. The DOB column has a CHECK constraint disallowing
-      // pre-1900 dates; Persona's value has already passed our age gate, so
-      // it is guaranteed to satisfy that.
-      await this.users.update(outcome.userId, { dateOfBirth: outcome.dateOfBirth });
+      // One statement: verification stamp + Persona-verified DOB + the
+      // pending_kyc → active move, conditional on the inquiry being the one
+      // this user started (L-4). The DOB column's CHECK (> 1900-01-01) holds
+      // because Persona's value has already passed our age gate.
+      const updated = await this.users.markKycVerified(outcome.userId, {
+        provider: PROVIDER_NAME,
+        providerRef: outcome.inquiryId,
+        dateOfBirth: outcome.dateOfBirth,
+      });
+      if (updated === null) {
+        // Stale or foreign inquiry (the user restarted KYC, or the reference
+        // id does not belong to this account). Acknowledge the webhook so
+        // Persona stops retrying, but change nothing.
+        this.logger.warn(
+          `ignored kyc.completed for user ${outcome.userId}: inquiry does not match the active one`,
+        );
+      }
       return;
     }
     // kyc.failed / kyc.expired / ignored:
     //   The user row is intentionally NOT mutated. The applicant can retry,
     //   and we don't want a transient Persona issue to lock them out. The
     //   webhook controller has already acked the event (204) so Persona will
-    //   not retry. The compliance audit trail captures the failed inquiry
-    //   through the inbound LoggingInterceptor — once Phase 4 ships the
-    //   kyc_events ledger, that becomes an explicit row here.
+    //   not retry.
   }
 }
 
@@ -188,6 +253,8 @@ function projectMembership(
   // the fallback is always a real date.
   const joinedAt = acceptedAt ?? membership.invitedAt;
   return {
+    dispensaryId: dispensary.id,
+    dispensaryName: displayName,
     id: dispensary.id,
     displayName,
     staffRole: membership.role,

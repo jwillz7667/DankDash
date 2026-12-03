@@ -24,8 +24,7 @@
 // is enforced here intentionally over the lint rule.
 /* eslint-disable import/order */
 import { apiOtelHandle } from './infrastructure/tracing.js';
-import { loadEnv } from '@dankdash/config';
-import { registerGracefulShutdown } from '@dankdash/observability';
+import { assertBootEnv, loadEnv } from '@dankdash/config';
 import helmet from '@fastify/helmet';
 import { Logger } from '@nestjs/common';
 import { NestFactory, Reflector } from '@nestjs/core';
@@ -38,7 +37,9 @@ import { LoggingInterceptor } from './common/interceptors/logging.interceptor.js
 import { RequestIdInterceptor } from './common/interceptors/request-id.interceptor.js';
 import { ZodValidationPipe } from './common/pipes/zod-validation.pipe.js';
 import { RATE_LIMIT_STORE, type RateLimitStore } from './common/rate-limit/rate-limit-store.js';
+import { apiAdapterOptions } from './infrastructure/http-adapter.js';
 import { resolveLogger } from './infrastructure/logger.js';
+import { installApiShutdown } from './infrastructure/shutdown.js';
 import {
   EXCEPTION_COUNTERS,
   HTTP_HISTOGRAMS,
@@ -46,6 +47,7 @@ import {
 } from './infrastructure/observability.module.js';
 import { JwtAuthGuard } from './modules/auth/guards/jwt-auth.guard.js';
 import { JwtService } from './modules/auth/jwt/jwt.service.js';
+import { SessionRevocationService } from './modules/auth/jwt/session-revocation.service.js';
 import type { ExceptionCounters, HttpHistograms, SentryHandle } from '@dankdash/observability';
 /* eslint-enable import/order */
 
@@ -56,6 +58,11 @@ async function bootstrap(): Promise<void> {
   const env = loadEnv({
     allowPartial: process.env['ALLOW_PARTIAL_ENV'] === '1',
   });
+  // Semantic env gate (feature-flag coherence, JWT key pair, and in
+  // production the refusal of PAYMENTS_BYPASS_ENABLED / unacknowledged
+  // ENABLE_METRC=false / unacknowledged ENABLE_API_DOCS). Throws before
+  // anything listens, so a dangerous flag stops the deploy.
+  assertBootEnv(env);
   const logger = resolveLogger(env);
 
   if (env.PAYMENTS_BYPASS_ENABLED) {
@@ -67,12 +74,9 @@ async function bootstrap(): Promise<void> {
     );
   }
 
-  const adapter = new FastifyAdapter({
-    logger: false, // pino is the single source of structured logs
-    trustProxy: true, // Railway sits behind a TCP proxy
-    bodyLimit: 1_048_576, // 1 MiB — webhook bodies fit comfortably
-    disableRequestLogging: true,
-  });
+  // trustProxy is a hop count (TRUST_PROXY_HOPS), never `true` — see
+  // apiAdapterOptions for why (H-16).
+  const adapter = new FastifyAdapter(apiAdapterOptions(env));
 
   const app = await NestFactory.create<NestFastifyApplication>(AppModule, adapter, {
     bufferLogs: true,
@@ -85,7 +89,9 @@ async function bootstrap(): Promise<void> {
 
   app.useLogger(new Logger());
   app.setGlobalPrefix('v1', { exclude: ['health', 'health/ready', 'health/live'] });
-  app.enableShutdownHooks();
+  // NOTE: no app.enableShutdownHooks(). installApiShutdown below is the one
+  // signal handler; it awaits app.close() (which runs the same Nest
+  // lifecycle hooks) before flushing telemetry and exiting (M-5).
 
   await app.register(helmet, {
     contentSecurityPolicy: false, // API responds JSON; CSP belongs on the web tiers
@@ -141,7 +147,7 @@ async function bootstrap(): Promise<void> {
   // runs AFTER JwtAuthGuard so the 'user' tracker can read req.user; guards
   // execute in declaration order.
   app.useGlobalGuards(
-    new JwtAuthGuard(reflector, jwtService),
+    new JwtAuthGuard(reflector, jwtService, app.get(SessionRevocationService)),
     new RateLimitGuard(reflector, rateLimitStore),
   );
 
@@ -150,7 +156,8 @@ async function bootstrap(): Promise<void> {
   // production that is reconnaissance handed to an attacker, so mount it
   // only outside production, or when an operator explicitly opts in via
   // ENABLE_API_DOCS (e.g. a locked-down internal prod). A default
-  // production deploy never exposes it.
+  // production deploy never exposes it, and assertBootEnv refuses
+  // ENABLE_API_DOCS in production unless ALLOW_API_DOCS_IN_PRODUCTION=true.
   if (env.NODE_ENV !== 'production' || env.ENABLE_API_DOCS) {
     const swagger = new DocumentBuilder()
       .setTitle('DankDash API')
@@ -166,13 +173,15 @@ async function bootstrap(): Promise<void> {
     logger.info('OpenAPI docs mounted at /docs');
   }
 
-  // Wire SIGTERM/SIGINT to flush OTel + Sentry before exit. Registered
-  // before `app.listen` so a signal arriving mid-bootstrap still drains;
-  // the bootstrap().catch at the bottom of this file owns the
-  // listen-failure path so we don't leak signal handlers there either.
-  registerGracefulShutdown({
-    otel: apiOtelHandle,
+  // Single SIGTERM/SIGINT path: drain in-flight requests via app.close(),
+  // then flush OTel + Sentry, then exit. Registered before `app.listen` so a
+  // signal arriving mid-bootstrap still drains; the bootstrap().catch at the
+  // bottom of this file owns the listen-failure path.
+  installApiShutdown({
+    app,
+    otelShutdown: () => apiOtelHandle.shutdown(),
     sentryClose: (timeoutMs) => sentryHandle.close(timeoutMs),
+    logger,
   });
 
   await app.listen({ port: env.PORT, host: '0.0.0.0' });

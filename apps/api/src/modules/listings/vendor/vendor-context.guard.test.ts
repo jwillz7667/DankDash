@@ -1,29 +1,31 @@
 /**
- * Unit tests for VendorContextGuard.
+ * Unit tests for VendorContextGuard (M-1, H-15).
  *
- *   1. No req.user (route misconfigured @Public) — AuthError UNAUTHENTICATED.
- *   2. Missing X-Dispensary-Id header — ValidationError (422), distinct
- *      from 401/403 because the request itself is malformed.
- *   3. Non-UUID header value — ValidationError.
- *   4. Header references a dispensary the user does not staff —
- *      ForbiddenError. 403 not 404 so we do not leak whether the
- *      dispensary itself exists.
- *   5. Header references a dispensary the user *did* staff but has been
- *      removed from (`removedAt IS NOT NULL`) — ForbiddenError.
- *   6. Happy path — attaches { dispensaryId, userId, staffRole,
- *      staffMemberId } to req[VENDOR_CONTEXT_REQUEST_KEY].
- *   7. Header lookup is case-insensitive (Fastify normalizes to
- *      lowercase, but the regex is /iu so an uppercase UUID passes).
- *   8. Invited-but-unaccepted staff (`acceptedAt IS NULL`,
- *      `removedAt IS NULL`) are allowed — acceptedAt is an invitation
- *      UX state, not authorization.
+ *   - Request shape: no principal → 401; missing / non-UUID header → 422.
+ *   - Membership: none or removed → 403 FORBIDDEN; pending invite → 403
+ *     STAFF_INVITE_PENDING.
+ *   - Dispensary: paused / terminated / deleted / missing → 403
+ *     DISPENSARY_UNAVAILABLE; onboarding and active pass.
+ *   - Authorization uses the PER-DISPENSARY staff role against @Roles; the
+ *     global role only matters for platform admins.
+ *   - manager / owner staff roles require amr `otp`.
+ *   - Happy path attaches the VendorContext.
  */
 import { AuthError, ForbiddenError, ValidationError } from '@dankdash/types';
+import { Reflector } from '@nestjs/core';
 import { describe, expect, it } from 'vitest';
+import { MfaEnrollmentRequiredError, VendorAccessError } from '../../auth/auth.errors.js';
+import { ROLES_KEY } from '../../auth/decorators/roles.decorator.js';
 import { VendorContextGuard } from './vendor-context.guard.js';
 import { VENDOR_CONTEXT_REQUEST_KEY, type VendorContext } from './vendor-context.types.js';
+import type { UserRoleDto } from '../../auth/dto/user-summary.dto.js';
 import type { AuthenticatedUser } from '../../auth/guards/auth-types.js';
-import type { DispensaryStaffMember, DispensaryStaffRepository } from '@dankdash/db';
+import type {
+  DispensariesRepository,
+  Dispensary,
+  DispensaryStaffMember,
+  DispensaryStaffRepository,
+} from '@dankdash/db';
 import type { ExecutionContext } from '@nestjs/common';
 
 const USER_ID = '01935f3d-0000-7000-8000-000000000001';
@@ -36,7 +38,13 @@ interface FakeRequest {
   [VENDOR_CONTEXT_REQUEST_KEY]?: VendorContext;
 }
 
-function makeContext(req: FakeRequest): ExecutionContext {
+class FakeVendorController {
+  readonly kind = 'fake-vendor' as const;
+}
+
+function makeContext(req: FakeRequest, roles?: readonly UserRoleDto[]): ExecutionContext {
+  const handler = (): void => undefined;
+  if (roles !== undefined) Reflect.defineMetadata(ROLES_KEY, roles, handler);
   return {
     switchToHttp: (): unknown => ({
       getRequest: (): FakeRequest => req,
@@ -45,23 +53,25 @@ function makeContext(req: FakeRequest): ExecutionContext {
     }),
     switchToRpc: (): unknown => ({}),
     switchToWs: (): unknown => ({}),
-    getHandler: (): unknown => undefined,
-    getClass: (): unknown => undefined,
+    getHandler: (): unknown => handler,
+    getClass: (): unknown => FakeVendorController,
     getArgs: (): readonly unknown[] => [],
     getArgByIndex: (): unknown => undefined,
     getType: (): string => 'http',
   } as unknown as ExecutionContext;
 }
 
-function makeAuthenticatedUser(): AuthenticatedUser {
+function user(overrides: Partial<AuthenticatedUser> = {}): AuthenticatedUser {
   return {
     userId: USER_ID,
     sessionId: '01935f3d-0000-7000-8000-000000000099',
     role: 'manager',
+    amr: ['pwd', 'otp'],
+    ...overrides,
   };
 }
 
-function makeMembership(overrides: Partial<DispensaryStaffMember> = {}): DispensaryStaffMember {
+function membership(overrides: Partial<DispensaryStaffMember> = {}): DispensaryStaffMember {
   return {
     id: STAFF_ID,
     dispensaryId: DISPENSARY_ID,
@@ -76,117 +86,130 @@ function makeMembership(overrides: Partial<DispensaryStaffMember> = {}): Dispens
   };
 }
 
-class FakeStaffRepo {
-  public next: DispensaryStaffMember | null = null;
-  public calls: { dispensaryId: string; userId: string }[] = [];
-
-  findByDispensaryAndUser = (
-    dispensaryId: string,
-    userId: string,
-  ): Promise<DispensaryStaffMember | null> => {
-    this.calls.push({ dispensaryId, userId });
-    return Promise.resolve(this.next);
+function build(): {
+  guard: VendorContextGuard;
+  staff: { next: DispensaryStaffMember | null };
+  disp: { next: { status: Dispensary['status']; deletedAt: Date | null } | null };
+} {
+  const staff = { next: membership() as DispensaryStaffMember | null };
+  const disp = {
+    next: { status: 'active', deletedAt: null } as {
+      status: Dispensary['status'];
+      deletedAt: Date | null;
+    } | null,
   };
+  const guard = new VendorContextGuard(
+    {
+      findByDispensaryAndUser: () => Promise.resolve(staff.next),
+    } as unknown as DispensaryStaffRepository,
+    { findAccessState: () => Promise.resolve(disp.next) } as unknown as DispensariesRepository,
+    new Reflector(),
+  );
+  return { guard, staff, disp };
 }
 
-function buildGuard(): { guard: VendorContextGuard; staff: FakeStaffRepo } {
-  const staff = new FakeStaffRepo();
-  const guard = new VendorContextGuard(staff as unknown as DispensaryStaffRepository);
-  return { guard, staff };
-}
+const req = (u: AuthenticatedUser = user()): FakeRequest => ({
+  headers: { 'x-dispensary-id': DISPENSARY_ID },
+  user: u,
+});
 
 describe('VendorContextGuard', () => {
-  it('throws UNAUTHENTICATED when req.user is missing (route misconfigured @Public)', async () => {
-    const { guard } = buildGuard();
-    const req: FakeRequest = { headers: { 'x-dispensary-id': DISPENSARY_ID } };
-
-    await expect(guard.canActivate(makeContext(req))).rejects.toBeInstanceOf(AuthError);
+  it('401s without a principal and 422s on a missing / malformed header', async () => {
+    const { guard } = build();
+    await expect(
+      guard.canActivate(makeContext({ headers: { 'x-dispensary-id': DISPENSARY_ID } })),
+    ).rejects.toBeInstanceOf(AuthError);
+    await expect(
+      guard.canActivate(makeContext({ headers: {}, user: user() })),
+    ).rejects.toBeInstanceOf(ValidationError);
+    await expect(
+      guard.canActivate(makeContext({ headers: { 'x-dispensary-id': 'nope' }, user: user() })),
+    ).rejects.toBeInstanceOf(ValidationError);
   });
 
-  it('throws ValidationError when the X-Dispensary-Id header is missing', async () => {
-    const { guard } = buildGuard();
-    const req: FakeRequest = { headers: {}, user: makeAuthenticatedUser() };
-
-    await expect(guard.canActivate(makeContext(req))).rejects.toBeInstanceOf(ValidationError);
-  });
-
-  it('throws ValidationError when the X-Dispensary-Id header is not a UUID', async () => {
-    const { guard } = buildGuard();
-    const req: FakeRequest = {
-      headers: { 'x-dispensary-id': 'not-a-uuid' },
-      user: makeAuthenticatedUser(),
-    };
-
-    await expect(guard.canActivate(makeContext(req))).rejects.toBeInstanceOf(ValidationError);
-  });
-
-  it('throws ForbiddenError when the user is not a staff member of the dispensary', async () => {
-    const { guard, staff } = buildGuard();
+  it('403s without an active membership', async () => {
+    const { guard, staff } = build();
     staff.next = null;
-    const req: FakeRequest = {
-      headers: { 'x-dispensary-id': DISPENSARY_ID },
-      user: makeAuthenticatedUser(),
-    };
-
-    await expect(guard.canActivate(makeContext(req))).rejects.toBeInstanceOf(ForbiddenError);
-    expect(staff.calls).toEqual([{ dispensaryId: DISPENSARY_ID, userId: USER_ID }]);
+    await expect(guard.canActivate(makeContext(req()))).rejects.toBeInstanceOf(ForbiddenError);
+    staff.next = membership({ removedAt: new Date() });
+    await expect(guard.canActivate(makeContext(req()))).rejects.toBeInstanceOf(ForbiddenError);
   });
 
-  it('throws ForbiddenError when the staff membership has been revoked (removedAt set)', async () => {
-    const { guard, staff } = buildGuard();
-    staff.next = makeMembership({ removedAt: new Date('2026-04-01T00:00:00.000Z') });
-    const req: FakeRequest = {
-      headers: { 'x-dispensary-id': DISPENSARY_ID },
-      user: makeAuthenticatedUser(),
-    };
-
-    await expect(guard.canActivate(makeContext(req))).rejects.toBeInstanceOf(ForbiddenError);
-  });
-
-  it('attaches VendorContext on the happy path', async () => {
-    const { guard, staff } = buildGuard();
-    staff.next = makeMembership({ role: 'owner' });
-    const req: FakeRequest = {
-      headers: { 'x-dispensary-id': DISPENSARY_ID },
-      user: makeAuthenticatedUser(),
-    };
-
-    await expect(guard.canActivate(makeContext(req))).resolves.toBe(true);
-    expect(req[VENDOR_CONTEXT_REQUEST_KEY]).toEqual({
-      dispensaryId: DISPENSARY_ID,
-      userId: USER_ID,
-      staffRole: 'owner',
-      staffMemberId: STAFF_ID,
+  it('refuses a pending invite until it is accepted', async () => {
+    const { guard, staff } = build();
+    staff.next = membership({ acceptedAt: null });
+    await expect(guard.canActivate(makeContext(req()))).rejects.toMatchObject({
+      code: 'STAFF_INVITE_PENDING',
+      statusCode: 403,
     });
   });
 
-  it('accepts an uppercase UUID in the header (regex is /iu)', async () => {
-    const { guard, staff } = buildGuard();
-    staff.next = makeMembership();
-    const upper = DISPENSARY_ID.toUpperCase();
-    const req: FakeRequest = {
-      headers: { 'x-dispensary-id': upper },
-      user: makeAuthenticatedUser(),
-    };
-
-    await expect(guard.canActivate(makeContext(req))).resolves.toBe(true);
-    expect(staff.calls[0]?.dispensaryId).toBe(upper);
+  it.each(['paused', 'terminated'] as const)('refuses a %s dispensary', async (status) => {
+    const { guard, disp } = build();
+    disp.next = { status, deletedAt: null };
+    await expect(guard.canActivate(makeContext(req()))).rejects.toMatchObject({
+      code: 'DISPENSARY_UNAVAILABLE',
+    });
   });
 
-  it('admits invited-but-unaccepted staff (acceptedAt null) — invitation UX, not auth', async () => {
-    const { guard, staff } = buildGuard();
-    staff.next = makeMembership({ acceptedAt: null });
-    const req: FakeRequest = {
-      headers: { 'x-dispensary-id': DISPENSARY_ID },
-      user: makeAuthenticatedUser(),
-    };
-
-    await expect(guard.canActivate(makeContext(req))).resolves.toBe(true);
+  it('refuses a deleted or missing dispensary and allows onboarding', async () => {
+    const { guard, disp } = build();
+    disp.next = { status: 'active', deletedAt: new Date() };
+    await expect(guard.canActivate(makeContext(req()))).rejects.toBeInstanceOf(VendorAccessError);
+    disp.next = null;
+    await expect(guard.canActivate(makeContext(req()))).rejects.toBeInstanceOf(VendorAccessError);
+    disp.next = { status: 'onboarding', deletedAt: null };
+    await expect(guard.canActivate(makeContext(req()))).resolves.toBe(true);
   });
-});
 
-describe('VENDOR_CONTEXT_REQUEST_KEY', () => {
-  it('is namespaced so it cannot collide with first-party Fastify keys', () => {
-    expect(VENDOR_CONTEXT_REQUEST_KEY.startsWith('dankdash:')).toBe(true);
+  it('authorizes on the per-dispensary staff role, not the global role (M-1)', async () => {
+    const { guard, staff } = build();
+    // Global owner who is only a budtender here cannot reach a manager+ route.
+    staff.next = membership({ role: 'budtender' });
+    await expect(
+      guard.canActivate(
+        makeContext(req(user({ role: 'owner' })), ['manager', 'owner', 'admin', 'superadmin']),
+      ),
+    ).rejects.toMatchObject({ code: 'STAFF_ROLE_FORBIDDEN' });
+    // Global budtender who is a manager here can.
+    staff.next = membership({ role: 'manager' });
+    await expect(
+      guard.canActivate(makeContext(req(user({ role: 'budtender' })), ['manager', 'owner'])),
+    ).resolves.toBe(true);
+  });
+
+  it('keeps listed platform-admin privileges inside a vendor context', async () => {
+    const { guard, staff } = build();
+    staff.next = membership({ role: 'budtender' });
+    await expect(
+      guard.canActivate(makeContext(req(user({ role: 'admin' })), ['manager', 'admin'])),
+    ).resolves.toBe(true);
+  });
+
+  it('requires otp for manager / owner staff roles even with a lower global role', async () => {
+    const { guard, staff } = build();
+    staff.next = membership({ role: 'owner' });
+    await expect(
+      guard.canActivate(makeContext(req(user({ role: 'budtender', amr: ['pwd'] })))),
+    ).rejects.toBeInstanceOf(MfaEnrollmentRequiredError);
+    staff.next = membership({ role: 'budtender' });
+    await expect(
+      guard.canActivate(makeContext(req(user({ role: 'budtender', amr: ['pwd'] })))),
+    ).resolves.toBe(true);
+  });
+
+  it('attaches the VendorContext on success (uppercase UUID header accepted)', async () => {
+    const { guard } = build();
+    const r: FakeRequest = {
+      headers: { 'x-dispensary-id': DISPENSARY_ID.toUpperCase() },
+      user: user(),
+    };
+    await expect(guard.canActivate(makeContext(r, ['manager']))).resolves.toBe(true);
+    expect(r[VENDOR_CONTEXT_REQUEST_KEY]).toEqual({
+      dispensaryId: DISPENSARY_ID,
+      userId: USER_ID,
+      staffRole: 'manager',
+      staffMemberId: STAFF_ID,
+    });
   });
 });

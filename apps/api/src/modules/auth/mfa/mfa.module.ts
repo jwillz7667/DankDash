@@ -9,6 +9,7 @@ import { Module, type FactoryProvider } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { DRIZZLE_DB } from '../../../infrastructure/drizzle.module.js';
 import { ENCRYPTION_SERVICE } from '../../../infrastructure/encryption.module.js';
+import { AuthAttemptLimiter } from '../auth-attempt-limiter.js';
 import { MfaService, type MfaServiceConfig } from './mfa.service.js';
 
 const usersRepoProvider: FactoryProvider<UsersRepository> = {
@@ -19,10 +20,11 @@ const usersRepoProvider: FactoryProvider<UsersRepository> = {
 
 const mfaServiceProvider: FactoryProvider<MfaService> = {
   provide: MfaService,
-  inject: [UsersRepository, ENCRYPTION_SERVICE, ConfigService],
+  inject: [UsersRepository, ENCRYPTION_SERVICE, AuthAttemptLimiter, ConfigService],
   useFactory: (
     users: UsersRepository,
     encryption: EncryptionService,
+    limiter: AuthAttemptLimiter,
     config: ConfigService,
   ): MfaService => {
     const cfg: MfaServiceConfig = {};
@@ -30,12 +32,12 @@ const mfaServiceProvider: FactoryProvider<MfaService> = {
     if (issuer !== undefined && issuer.length > 0) {
       Object.assign(cfg, { issuer });
     }
-    return new MfaService(users, encryption, cfg);
+    return new MfaService(users, encryption, limiter, cfg);
   },
 };
 
 @Module({
-  providers: [usersRepoProvider, mfaServiceProvider],
-  exports: [MfaService, UsersRepository],
+  providers: [usersRepoProvider, AuthAttemptLimiter, mfaServiceProvider],
+  exports: [MfaService, UsersRepository, AuthAttemptLimiter],
 })
 export class MfaModule {}

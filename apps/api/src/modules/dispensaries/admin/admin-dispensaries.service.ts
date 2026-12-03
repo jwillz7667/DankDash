@@ -2,7 +2,13 @@
  * Admin write-side service for dispensaries.
  *
  *   create()    — POST /v1/admin/dispensaries. Always starts the row at
- *                 status='onboarding'; status transitions go through
+ *                 status='onboarding'. An optional `ownerEmail` attaches that
+ *                 existing user as an accepted owner in the same call (C-6),
+ *                 so a new dispensary has someone who can invite staff and
+ *                 can be activated. The insert, the owner row and the owner's
+ *                 global-role promotion commit in ONE transaction: a failed
+ *                 owner grant leaves no ownerless dispensary behind (and so
+ *                 no license-number conflict on the retry). Status transitions go through
  *                 activate/suspend so the audit trail records the operator.
  *                 Licence number uniqueness is enforced by the DB unique
  *                 index; the service translates the duplicate-key error into
@@ -23,6 +29,11 @@
  *                 we leave them to schema-level enforcement and check the
  *                 conditions that the schema cannot.
  *
+ *   attachOwner() — POST /v1/admin/dispensaries/:id/owner { email }. Attaches
+ *                 (or revives / promotes) that user as an ACCEPTED owner and
+ *                 raises their global role to `owner` when it is a lower
+ *                 vendor tier. Unknown email → 404 (admin-only surface).
+ *
  *   suspend()   — POST /v1/admin/dispensaries/:id/suspend. Sets status to
  *                 'paused'. Terminated dispensaries cannot be re-paused
  *                 (terminated is terminal); the call rejects with a
@@ -37,8 +48,10 @@ import { MN_DEFAULT_TIMEZONE, MN_SALES_HOURS } from '@dankdash/compliance';
 import {
   DispensariesRepository,
   DispensaryStaffRepository,
+  UsersRepository,
   type CreateDispensaryInput,
   type Dispensary,
+  type User,
 } from '@dankdash/db';
 import {
   isOpenAt,
@@ -48,8 +61,25 @@ import {
 import { ConflictError, NotFoundError, RepositoryError, ValidationError } from '@dankdash/types';
 import { Injectable } from '@nestjs/common';
 import { CatalogCacheService } from '../../catalog-cache/catalog-cache.service.js';
+import { promotableFrom } from '../../staff/staff-roles.js';
 import type { DispensaryResponse } from '../dto/index.js';
-import type { CreateDispensaryRequest, PatchDispensaryRequest } from './dto/index.js';
+import type {
+  AttachOwnerResponse,
+  CreateDispensaryRequest,
+  PatchDispensaryRequest,
+} from './dto/index.js';
+
+/** Repos bound to one transaction for the provisioning writes (C-6). */
+export interface AdminDispensaryTxRepos {
+  readonly dispensaries: Pick<DispensariesRepository, 'create'>;
+  readonly staff: Pick<DispensaryStaffRepository, 'upsertAcceptedOwner'>;
+  readonly users: Pick<UsersRepository, 'promoteRole'>;
+}
+
+/** Runs `fn` in one database transaction (production: `db.transaction`). */
+export type AdminDispensaryTransaction = <T>(
+  fn: (repos: AdminDispensaryTxRepos) => Promise<T>,
+) => Promise<T>;
 
 @Injectable()
 export class AdminDispensariesService {
@@ -57,9 +87,17 @@ export class AdminDispensariesService {
     private readonly dispensaries: DispensariesRepository,
     private readonly staff: DispensaryStaffRepository,
     private readonly cache: CatalogCacheService,
+    private readonly users: Pick<UsersRepository, 'findByEmail'>,
+    private readonly transaction: AdminDispensaryTransaction,
   ) {}
 
-  async create(body: CreateDispensaryRequest, now: Date = new Date()): Promise<DispensaryResponse> {
+  async create(
+    body: CreateDispensaryRequest,
+    now: Date = new Date(),
+    actorUserId: string | null = null,
+  ): Promise<DispensaryResponse> {
+    // Resolve the owner first so an unknown email fails before a row exists.
+    const owner = body.ownerEmail === undefined ? null : await this.requireUser(body.ownerEmail);
     const existing = await this.dispensaries.findByLicenseNumber(body.licenseNumber);
     if (existing !== null) {
       throw new ConflictError(
@@ -91,8 +129,45 @@ export class AdminDispensariesService {
       heroImageKey: body.heroImageKey ?? null,
       brandColorHex: body.brandColorHex ?? null,
     };
-    const row = await this.dispensaries.create(input);
+    const row = await this.transaction(async (tx) => {
+      const created = await tx.dispensaries.create(input);
+      if (owner !== null) await grantOwner(tx, created.id, owner, actorUserId, now);
+      return created;
+    });
     return projectDispensary(row, now);
+  }
+
+  async attachOwner(
+    id: string,
+    email: string,
+    actorUserId: string | null,
+    now: Date = new Date(),
+  ): Promise<AttachOwnerResponse> {
+    const existing = await this.dispensaries.findById(id);
+    if (existing?.deletedAt !== null) {
+      throw new NotFoundError('Dispensary', id);
+    }
+    if (existing.status === 'terminated') {
+      throw new ValidationError('Terminated dispensaries cannot gain owners', {
+        dispensaryId: id,
+      });
+    }
+    const user = await this.requireUser(email);
+    const member = await this.transaction((tx) => grantOwner(tx, id, user, actorUserId, now));
+    return {
+      dispensaryId: id,
+      userId: user.id,
+      staffRole: 'owner',
+      acceptedAt: (member.acceptedAt ?? now).toISOString(),
+    };
+  }
+
+  private async requireUser(email: string): Promise<User> {
+    const user = await this.users.findByEmail(email);
+    if (user?.deletedAt !== null || user.status === 'banned' || user.status === 'suspended') {
+      throw new NotFoundError('User', 'ownerEmail');
+    }
+    return user;
   }
 
   async patch(
@@ -225,6 +300,29 @@ export class AdminDispensariesService {
     await this.cache.invalidateDispensary(id);
     return projectDispensary(updated, now);
   }
+}
+
+/**
+ * Attaches `user` as an accepted owner and raises their global role to
+ * `owner` when it is a lower vendor tier. Both writes go through the same
+ * transaction-bound repos, so an accepted owner never exists without the
+ * matching global role (C-6).
+ */
+async function grantOwner(
+  tx: AdminDispensaryTxRepos,
+  dispensaryId: string,
+  user: User,
+  actorUserId: string | null,
+  now: Date,
+): Promise<{ readonly acceptedAt: Date | null }> {
+  const member = await tx.staff.upsertAcceptedOwner({
+    dispensaryId,
+    userId: user.id,
+    invitedBy: actorUserId,
+    at: now,
+  });
+  await tx.users.promoteRole(user.id, 'owner', promotableFrom('owner'));
+  return member;
 }
 
 function projectDispensary(row: Dispensary, now: Date): DispensaryResponse {

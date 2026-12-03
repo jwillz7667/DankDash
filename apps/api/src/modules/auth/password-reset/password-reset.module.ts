@@ -21,6 +21,8 @@ import { Module, type FactoryProvider } from '@nestjs/common';
 import { DRIZZLE_DB } from '../../../infrastructure/drizzle.module.js';
 import { NotificationDispatcher } from '../../notifications/notification-dispatcher.service.js';
 import { NotificationsModule } from '../../notifications/notifications.module.js';
+import { AuthJwtModule } from '../jwt/jwt.module.js';
+import { SessionRevocationService } from '../jwt/session-revocation.service.js';
 import { PasswordModule } from '../password/password.module.js';
 import { PasswordService } from '../password/password.service.js';
 import { PasswordResetController } from './password-reset.controller.js';
@@ -55,6 +57,7 @@ const passwordResetServiceProvider: FactoryProvider<PasswordResetService> = {
     SessionsRepository,
     PasswordService,
     NotificationDispatcher,
+    SessionRevocationService,
   ],
   useFactory: (
     users: UsersRepository,
@@ -62,6 +65,7 @@ const passwordResetServiceProvider: FactoryProvider<PasswordResetService> = {
     sessions: SessionsRepository,
     password: PasswordService,
     dispatcher: NotificationDispatcher,
+    revocation: SessionRevocationService,
   ): PasswordResetService =>
     new PasswordResetService({
       users,
@@ -69,12 +73,13 @@ const passwordResetServiceProvider: FactoryProvider<PasswordResetService> = {
       sessions,
       password,
       dispatcher,
+      revocation,
       config: { tokenTtlMinutes: TOKEN_TTL_MINUTES },
     }),
 };
 
 @Module({
-  imports: [NotificationsModule, PasswordModule],
+  imports: [NotificationsModule, PasswordModule, AuthJwtModule],
   controllers: [PasswordResetController],
   providers: [
     usersRepoProvider,

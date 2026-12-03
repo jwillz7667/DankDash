@@ -20,6 +20,7 @@
  */
 import { createZodDto } from 'nestjs-zod';
 import { z } from 'zod';
+import { NormalizedEmailSchema } from '../../../../common/email.js';
 
 export const StaffRoleSchema = z.enum(['budtender', 'manager', 'owner']);
 export type VendorStaffRole = z.infer<typeof StaffRoleSchema>;
@@ -53,10 +54,11 @@ export type VendorStaffListResponse = z.infer<typeof VendorStaffListResponseSche
 export class VendorStaffListResponseDto extends createZodDto(VendorStaffListResponseSchema) {}
 
 /**
- * Invite an existing DankDash user by email. The user must already have a
- * `users` row — the portal's staff invite flow does not create new
- * accounts. A 404 `USER_NOT_FOUND` is returned otherwise so the inviter
- * knows to ask the invitee to sign up first.
+ * Invite an existing DankDash user by email. Every well-formed request gets
+ * the same 202 {@link InviteStaffResponse}, whether or not an account exists
+ * for the email (L-6: the endpoint is not an existence oracle). The portal
+ * should tell the inviter "if this person has a DankDash account, they will
+ * see the invitation" and point them at sign-up otherwise.
  *
  * `role` is the staff role they get at the active dispensary. The service
  * enforces an additional invariant: an `owner` invite can only be sent by
@@ -64,7 +66,7 @@ export class VendorStaffListResponseDto extends createZodDto(VendorStaffListResp
  */
 export const InviteStaffRequestSchema = z
   .object({
-    email: z.string().email().max(254),
+    email: NormalizedEmailSchema,
     role: StaffRoleSchema,
   })
   .strict();
@@ -82,3 +84,13 @@ export class PatchStaffRequestDto extends createZodDto(PatchStaffRequestSchema) 
 export const VendorStaffResponseSchema = VendorStaffMemberSchema;
 export type VendorStaffResponse = z.infer<typeof VendorStaffResponseSchema>;
 export class VendorStaffResponseDto extends createZodDto(VendorStaffResponseSchema) {}
+
+/** `POST /v1/vendor/staff` → 202, identical for every outcome (L-6). */
+export const InviteStaffResponseSchema = z
+  .object({
+    status: z.literal('invited'),
+    email: z.string().email(),
+    role: StaffRoleSchema,
+  })
+  .strict();
+export type InviteStaffResponse = z.infer<typeof InviteStaffResponseSchema>;

@@ -1,242 +1,85 @@
 /**
  * Unit tests for AuthService.
  *
- * AuthService is the orchestration layer; its leaf services (PasswordService,
- * JwtService, RefreshTokenService, MfaService) are tested separately. Here we
- * stub them via lightweight in-memory fakes so each scenario exercises the
- * branching logic (MFA on/off, unique-collision handling, token-rotation
- * shape) without spinning up a database or running real argon2/RSA work.
- *
- * Token expiry timestamps are checked against a fixed clock so the test
- * doesn't have to tolerate floating-point drift between `new Date()` calls.
+ * Real PasswordService (minimum argon2 cost), real JwtService (RSA), real
+ * RefreshTokenService and MfaService over in-memory repositories, and the
+ * real AuthAttemptLimiter over the in-memory rate-limit store. Covers the
+ * audit fixes: H-15 (amr + mfaEnrollmentRequired), H-16 (per-account
+ * lockout), L-5 (re-auth on MFA changes, confirm mints a new MFA session),
+ * L-6 (uniform argon2 work; lost refresh race = reuse) and M-6 (revocation
+ * reported for every revoked session).
  */
-import assert from 'node:assert/strict';
 import { generateKeyPairSync, randomBytes } from 'node:crypto';
 import {
   createEncryptionService,
-  type EncryptionService,
-  type NewSession,
-  type NewUser,
-  type Session,
   type SessionsRepository,
-  type User,
   type UsersRepository,
+  type User,
 } from '@dankdash/db';
-import { AuthError, type ConflictError } from '@dankdash/types';
+import { AuthError, RateLimitError, type ConflictError } from '@dankdash/types';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import speakeasy from 'speakeasy';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { MemoryRateLimitStore } from '../../common/rate-limit/rate-limit-store.js';
+import { AuthAttemptLimiter, MAX_FAILURES } from './auth-attempt-limiter.js';
+import { CurrentPasswordInvalidError } from './auth.errors.js';
 import { AuthService } from './auth.service.js';
-import { USER_REGISTERED_EVENT, type UserRegisteredEvent } from './user-registered.events.js';
-import { JwtService } from './jwt/jwt.service.js';
+import { JwtService, SOCKET_TICKET_AUDIENCE } from './jwt/jwt.service.js';
 import { RefreshTokenService } from './jwt/refresh-token.service.js';
 import { MfaService } from './mfa/mfa.service.js';
 import { PasswordService } from './password/password.service.js';
+import { InMemorySessions } from './testing/in-memory-sessions.js';
+import { InMemoryUsers, makeTestUser } from './testing/in-memory-users.js';
+import { USER_REGISTERED_EVENT, type UserRegisteredEvent } from './user-registered.events.js';
 
 const FIXED_NOW = new Date('2026-05-18T12:00:00.000Z');
-const FIXED_TIME_SECONDS = Math.floor(FIXED_NOW.getTime() / 1000);
 const ACCESS_TTL_SECONDS = 900;
 const REFRESH_TTL_SECONDS = 2_592_000;
+const SECRET = 'JBSWY3DPEHPK3PXP';
+const PASSWORD = 'correct horse battery 1';
 
-function makeUser(overrides: Partial<User> = {}): User {
-  const now = new Date('2026-01-01T00:00:00.000Z');
-  return {
-    id: 'user_test_id',
-    email: 'jane@example.com',
-    phone: null,
-    passwordHash: '$argon2id$placeholder',
-    role: 'customer',
-    status: 'pending_kyc',
-    firstName: 'Jane',
-    lastName: 'Doe',
-    dateOfBirth: '1990-01-01',
-    kycVerifiedAt: null,
-    kycProvider: null,
-    kycProviderRef: null,
-    mfaEnabled: false,
-    mfaSecretEnc: null,
-    lastLoginAt: null,
-    createdAt: now,
-    updatedAt: now,
-    deletedAt: null,
-    ...overrides,
-  };
-}
-
-class FakeUsers implements Pick<
-  UsersRepository,
-  'findById' | 'findByEmail' | 'create' | 'update' | 'recordLogin'
-> {
-  public readonly rows = new Map<string, User>();
-  public readonly byEmail = new Map<string, string>();
-  public uniqueViolation: 'email' | 'phone' | null = null;
-  public lastLoginAt: Date | null = null;
-
-  findById(id: string): Promise<User | null> {
-    return Promise.resolve(this.rows.get(id) ?? null);
-  }
-
-  findByEmail(email: string): Promise<User | null> {
-    const id = this.byEmail.get(email.toLowerCase());
-    return Promise.resolve(id === undefined ? null : (this.rows.get(id) ?? null));
-  }
-
-  create(input: Omit<NewUser, 'id'> & { readonly id?: string }): Promise<User> {
-    if (this.uniqueViolation !== null) {
-      // Mimic node-postgres' DatabaseError shape so AuthService's
-      // isUniqueViolation guard catches it.
-      const err = Object.assign(new Error('duplicate key value violates unique constraint'), {
-        code: '23505' as const,
-        constraint: this.uniqueViolation === 'email' ? 'users_email_unique' : 'users_phone_unique',
-      });
-      return Promise.reject(err);
-    }
-    const id = input.id ?? `user_${String(this.rows.size + 1)}`;
-    const now = new Date('2026-05-18T12:00:00.000Z');
-    const row: User = {
-      ...makeUser({ id }),
-      ...(input as Partial<User>),
-      id,
-      createdAt: now,
-      updatedAt: now,
-    };
-    this.rows.set(id, row);
-    this.byEmail.set(row.email.toLowerCase(), id);
-    return Promise.resolve(row);
-  }
-
-  update(id: string, patch: Partial<Omit<NewUser, 'id' | 'createdAt'>>): Promise<User | null> {
-    const existing = this.rows.get(id);
-    if (existing === undefined) return Promise.resolve(null);
-    const next: User = { ...existing, ...(patch as Partial<User>), updatedAt: new Date() };
-    this.rows.set(id, next);
-    return Promise.resolve(next);
-  }
-
-  recordLogin(id: string, at: Date): Promise<void> {
-    this.lastLoginAt = at;
-    const existing = this.rows.get(id);
-    if (existing !== undefined) {
-      this.rows.set(id, { ...existing, lastLoginAt: at });
-    }
-    return Promise.resolve();
-  }
-}
-
-class FakeSessions implements Pick<
-  SessionsRepository,
-  'create' | 'findByRefreshTokenHash' | 'rotate' | 'revoke' | 'revokeFamily' | 'revokeAllForUser'
-> {
-  public readonly rows = new Map<string, Session>();
-  public readonly byHash = new Map<string, string>();
-
-  create(input: Omit<NewSession, 'id'> & { readonly id?: string }): Promise<Session> {
-    const id = input.id ?? `session_${String(this.rows.size + 1)}`;
-    const row: Session = {
-      id,
-      userId: input.userId,
-      familyId: input.familyId,
-      refreshTokenHash: input.refreshTokenHash,
-      deviceId: input.deviceId ?? null,
-      deviceFingerprint: input.deviceFingerprint ?? null,
-      ipAddress: input.ipAddress ?? null,
-      userAgent: input.userAgent ?? null,
-      expiresAt: input.expiresAt,
-      rotatedAt: null,
-      rotatedTo: null,
-      revokedAt: null,
-      createdAt: new Date(),
-      lastUsedAt: new Date(),
-    };
-    this.rows.set(id, row);
-    this.byHash.set(Buffer.from(input.refreshTokenHash).toString('hex'), id);
-    return Promise.resolve(row);
-  }
-
-  findByRefreshTokenHash(hash: Uint8Array): Promise<Session | null> {
-    const id = this.byHash.get(Buffer.from(hash).toString('hex'));
-    return Promise.resolve(id === undefined ? null : (this.rows.get(id) ?? null));
-  }
-
-  rotate(input: {
-    predecessorId: string;
-    successor: Omit<NewSession, 'id'> & { id?: string };
-  }): Promise<Session> {
-    return this.create(input.successor).then((successor) => {
-      const pred = this.rows.get(input.predecessorId);
-      if (pred !== undefined) {
-        this.rows.set(input.predecessorId, {
-          ...pred,
-          rotatedAt: new Date(),
-          rotatedTo: successor.id,
-        });
-      }
-      return successor;
-    });
-  }
-
-  revoke(id: string): Promise<void> {
-    const row = this.rows.get(id);
-    if (row !== undefined) {
-      this.rows.set(id, { ...row, revokedAt: new Date() });
-    }
-    return Promise.resolve();
-  }
-
-  revokeFamily(familyId: string): Promise<number> {
-    let count = 0;
-    for (const [id, row] of this.rows.entries()) {
-      if (row.familyId === familyId && row.revokedAt === null) {
-        this.rows.set(id, { ...row, revokedAt: new Date() });
-        count++;
-      }
-    }
-    return Promise.resolve(count);
-  }
-
-  revokeAllForUser(userId: string): Promise<void> {
-    for (const [id, row] of this.rows.entries()) {
-      if (row.userId === userId && row.revokedAt === null) {
-        this.rows.set(id, { ...row, revokedAt: new Date() });
-      }
-    }
-    return Promise.resolve();
-  }
-}
-
-interface TestRig {
+interface Rig {
   readonly service: AuthService;
-  readonly users: FakeUsers;
-  readonly sessions: FakeSessions;
+  readonly users: InMemoryUsers;
+  readonly sessions: InMemorySessions;
   readonly password: PasswordService;
   readonly jwt: JwtService;
-  readonly mfa: MfaService;
-  readonly encryption: EncryptionService;
   readonly events: EventEmitter2;
+  readonly revoked: string[];
+  readonly clock: { now: Date };
 }
 
-function makeRig(): TestRig {
-  const users = new FakeUsers();
-  const sessions = new FakeSessions();
+const KEYS = generateKeyPairSync('rsa', { modulusLength: 2048 });
+
+function makeRig(): Rig {
+  const users = new InMemoryUsers();
+  const sessions = new InMemorySessions();
+  const clock = { now: FIXED_NOW };
   const encryption = createEncryptionService({ masterKey: new Uint8Array(randomBytes(32)) });
   const password = new PasswordService({
     pepper: 'a'.repeat(32),
-    // Use the minimum argon2 memory cost so the unit tests stay snappy.
-    // Production wiring uses DEFAULT_HASH_OPTIONS.
     hashOptions: { memoryCost: 8, timeCost: 1, parallelism: 1, hashLength: 32 },
   });
-  const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
   const jwt = new JwtService({
-    privateKeyPem: privateKey.export({ type: 'pkcs1', format: 'pem' }).toString(),
-    publicKeyPem: publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+    privateKeyPem: KEYS.privateKey.export({ type: 'pkcs1', format: 'pem' }).toString(),
+    publicKeyPem: KEYS.publicKey.export({ type: 'spki', format: 'pem' }).toString(),
     accessTtlSeconds: ACCESS_TTL_SECONDS,
   });
-  const refresh = new RefreshTokenService(sessions as unknown as SessionsRepository, {
-    refreshTtlSeconds: REFRESH_TTL_SECONDS,
-    clock: (): Date => FIXED_NOW,
-  });
-  const mfa = new MfaService(users as unknown as UsersRepository, encryption, {
-    clock: (): Date => FIXED_NOW,
+  const revoked: string[] = [];
+  const refresh = new RefreshTokenService(
+    sessions as unknown as SessionsRepository,
+    { refreshTtlSeconds: REFRESH_TTL_SECONDS, clock: () => clock.now },
+    {
+      markRevoked: (ids) => {
+        revoked.push(...ids);
+        return Promise.resolve();
+      },
+    },
+  );
+  const limiter = new AuthAttemptLimiter(new MemoryRateLimitStore(() => clock.now.getTime()));
+  const mfa = new MfaService(users as unknown as UsersRepository, encryption, limiter, {
+    clock: () => clock.now,
+    secretFactory: () => ({ base32: SECRET }),
   });
   const events = new EventEmitter2();
   const service = new AuthService(
@@ -246,389 +89,444 @@ function makeRig(): TestRig {
     refresh,
     mfa,
     events,
-    { accessTtlSeconds: ACCESS_TTL_SECONDS, clock: (): Date => FIXED_NOW },
+    limiter,
+    { accessTtlSeconds: ACCESS_TTL_SECONDS, clock: () => clock.now },
   );
-  return { service, users, sessions, password, jwt, mfa, encryption, events };
+  return { service, users, sessions, password, jwt, events, revoked, clock };
 }
 
-function totpAt(secretBase32: string, time = FIXED_TIME_SECONDS): string {
-  return speakeasy.totp({ secret: secretBase32, encoding: 'base32', time });
+async function seedUser(rig: Rig, overrides: Partial<User> = {}): Promise<User> {
+  const hash = await rig.password.hash(PASSWORD);
+  return rig.users.put(
+    makeTestUser({ id: 'u1', email: 'jane@example.com', passwordHash: hash, ...overrides }),
+  );
+}
+
+function codeAt(time: Date): string {
+  return speakeasy.totp({
+    secret: SECRET,
+    encoding: 'base32',
+    time: Math.floor(time.getTime() / 1000),
+  });
+}
+
+async function enrollMfa(rig: Rig): Promise<void> {
+  await rig.service.startMfaEnrollment('u1', PASSWORD);
+  await rig.service.confirmMfaEnrollment(
+    { userId: 'u1', sessionId: 'none' },
+    codeAt(rig.clock.now),
+  );
+  rig.clock.now = new Date(rig.clock.now.getTime() + 30_000);
 }
 
 describe('AuthService.register', () => {
-  it('creates a pending_kyc user, hashes the password, and mints tokens', async () => {
-    const { service, users, sessions } = makeRig();
-
-    const result = await service.register({
-      email: 'NEW@example.com',
+  it('creates a pending_kyc customer and mints a password-only session', async () => {
+    const rig = makeRig();
+    const result = await rig.service.register({
+      email: 'new@example.com',
       password: 'sufficient-length-1',
       dateOfBirth: '1990-05-01',
       firstName: 'New',
       lastName: 'User',
     });
-
-    expect(result.user.email).toBe('NEW@example.com'); // service does not lower-case (DTO already does)
     expect(result.user.status).toBe('pending_kyc');
-    expect(result.user.kycVerified).toBe(false);
-    expect(result.user.mfaEnabled).toBe(false);
-    expect(result.tokens.tokenType).toBe('Bearer');
-    expect(result.tokens.accessToken.length).toBeGreaterThan(0);
-    expect(result.tokens.refreshToken.length).toBeGreaterThan(0);
     expect(result.tokens.accessTokenExpiresAt).toBe(
       new Date(FIXED_NOW.getTime() + ACCESS_TTL_SECONDS * 1000).toISOString(),
     );
-    expect(result.tokens.refreshTokenExpiresAt).toBe(
-      new Date(FIXED_NOW.getTime() + REFRESH_TTL_SECONDS * 1000).toISOString(),
-    );
-
-    const row = users.rows.get(result.user.id);
+    expect(rig.jwt.verifyAccessToken(result.tokens.accessToken).amr).toEqual(['pwd']);
+    const row = rig.users.rows.get(result.user.id);
     expect(row?.passwordHash.startsWith('$argon2id$')).toBe(true);
-    expect(row?.passwordHash).not.toContain('sufficient-length-1');
-    expect(users.lastLoginAt).toEqual(FIXED_NOW);
-
-    // Session row was persisted with the user.
-    const session = Array.from(sessions.rows.values())[0];
-    expect(session?.userId).toBe(result.user.id);
-    expect(session?.familyId).toBe(session?.id); // root of family
+    expect(rig.users.lastLoginAt).toEqual(FIXED_NOW);
   });
 
-  it('emits USER_REGISTERED_EVENT with the new user id and first name', async () => {
-    const { service, events } = makeRig();
+  it('emits USER_REGISTERED_EVENT', async () => {
+    const rig = makeRig();
     const emitted: UserRegisteredEvent[] = [];
-    events.on(USER_REGISTERED_EVENT, (e: UserRegisteredEvent) => emitted.push(e));
-
-    const result = await service.register({
-      email: 'welcome@example.com',
+    rig.events.on(USER_REGISTERED_EVENT, (e: UserRegisteredEvent) => emitted.push(e));
+    const result = await rig.service.register({
+      email: 'w@example.com',
       password: 'sufficient-length-1',
       dateOfBirth: '1990-05-01',
       firstName: 'Wanda',
-      lastName: 'Welcome',
+      lastName: 'W',
     });
-
-    expect(emitted).toHaveLength(1);
     expect(emitted[0]).toMatchObject({ userId: result.user.id, firstName: 'Wanda' });
   });
 
-  it('translates a unique-constraint violation into an enumeration-safe ConflictError', async () => {
-    const { service, users } = makeRig();
-    users.uniqueViolation = 'email';
-
-    await expect(
-      service.register({
+  it('translates a unique violation into an enumeration-safe ConflictError', async () => {
+    const rig = makeRig();
+    rig.users.uniqueViolation = true;
+    const err = await rig.service
+      .register({
         email: 'taken@example.com',
         password: 'sufficient-length-1',
         dateOfBirth: '1990-05-01',
         firstName: 'A',
         lastName: 'B',
-      }),
-    ).rejects.toMatchObject({ code: 'ACCOUNT_ALREADY_REGISTERED' });
-
-    // Critically: the response must be identical regardless of which constraint
-    // collided — both an email collision and a phone collision yield the same
-    // disjunctive "email or phone" message, so an attacker cannot tell which
-    // field is registered.
-    users.uniqueViolation = 'phone';
-    let phoneMessage = '';
-    try {
-      await service.register({
-        email: 'fresh@example.com',
-        password: 'sufficient-length-1',
-        dateOfBirth: '1990-05-01',
-        firstName: 'A',
-        lastName: 'B',
-      });
-    } catch (err) {
-      phoneMessage = (err as ConflictError).message;
-    }
-
-    users.uniqueViolation = 'email';
-    let emailMessage = '';
-    try {
-      await service.register({
-        email: 'taken@example.com',
-        password: 'sufficient-length-1',
-        dateOfBirth: '1990-05-01',
-        firstName: 'A',
-        lastName: 'B',
-      });
-    } catch (err) {
-      emailMessage = (err as ConflictError).message;
-    }
-
-    expect(phoneMessage).toBe(emailMessage);
-    expect(emailMessage).toMatch(/email or phone/i);
+      })
+      .catch((e: unknown) => e);
+    expect((err as ConflictError).code).toBe('ACCOUNT_ALREADY_REGISTERED');
+    expect((err as ConflictError).message).toMatch(/email or phone/iu);
   });
 });
 
 describe('AuthService.login', () => {
-  let rig: TestRig;
+  it('customer without MFA: authenticated, amr [pwd], no enrollment required', async () => {
+    const rig = makeRig();
+    await seedUser(rig);
+    const res = await rig.service.login({ email: 'jane@example.com', password: PASSWORD });
+    expect(res.status).toBe('authenticated');
+    if (res.status !== 'authenticated') return;
+    expect(res.mfaEnrollmentRequired).toBe(false);
+    expect(rig.jwt.verifyAccessToken(res.tokens.accessToken).amr).toEqual(['pwd']);
+  });
 
-  beforeEach(async () => {
-    rig = makeRig();
-    await rig.service.register({
+  it.each(['manager', 'owner', 'admin', 'superadmin'] as const)(
+    'privileged %s without MFA: tokens carry amr [pwd] and mfaEnrollmentRequired',
+    async (role) => {
+      const rig = makeRig();
+      await seedUser(rig, { role, status: 'active' });
+      const res = await rig.service.login({ email: 'jane@example.com', password: PASSWORD });
+      if (res.status !== 'authenticated') throw new TypeError('expected authenticated');
+      expect(res.mfaEnrollmentRequired).toBe(true);
+      expect(rig.jwt.verifyAccessToken(res.tokens.accessToken).amr).toEqual(['pwd']);
+    },
+  );
+
+  it('budtender is not a privileged role', async () => {
+    const rig = makeRig();
+    await seedUser(rig, { role: 'budtender', status: 'active' });
+    const res = await rig.service.login({ email: 'jane@example.com', password: PASSWORD });
+    if (res.status !== 'authenticated') throw new TypeError('expected authenticated');
+    expect(res.mfaEnrollmentRequired).toBe(false);
+  });
+
+  it('MFA enrolled: challenge without a code, amr [pwd,otp] with one, replay refused', async () => {
+    const rig = makeRig();
+    await seedUser(rig, { role: 'owner', status: 'active' });
+    await enrollMfa(rig);
+    const challenge = await rig.service.login({ email: 'jane@example.com', password: PASSWORD });
+    expect(challenge.status).toBe('mfa_required');
+    const code = codeAt(rig.clock.now);
+    const ok = await rig.service.login({
       email: 'jane@example.com',
-      password: 'correct-horse-battery-staple',
-      dateOfBirth: '1990-01-01',
-      firstName: 'Jane',
-      lastName: 'Doe',
+      password: PASSWORD,
+      mfaCode: code,
     });
-  });
-
-  it('returns authenticated + token pair on correct credentials (MFA off)', async () => {
-    const result = await rig.service.login({
-      email: 'jane@example.com',
-      password: 'correct-horse-battery-staple',
-    });
-
-    expect(result.status).toBe('authenticated');
-    if (result.status === 'authenticated') {
-      expect(result.user.email).toBe('jane@example.com');
-      expect(result.tokens.tokenType).toBe('Bearer');
-    }
-  });
-
-  it('rejects wrong password with INVALID_CREDENTIALS', async () => {
+    if (ok.status !== 'authenticated') throw new TypeError('expected authenticated');
+    expect(ok.mfaEnrollmentRequired).toBe(false);
+    expect(rig.jwt.verifyAccessToken(ok.tokens.accessToken).amr).toEqual(['pwd', 'otp']);
     await expect(
-      rig.service.login({ email: 'jane@example.com', password: 'wrong-password-123' }),
-    ).rejects.toMatchObject({ code: 'INVALID_CREDENTIALS' });
-  });
-
-  it('rejects unknown email with INVALID_CREDENTIALS (not a 404)', async () => {
-    await expect(
-      rig.service.login({ email: 'missing@example.com', password: 'any-password-abc' }),
-    ).rejects.toMatchObject({ code: 'INVALID_CREDENTIALS' });
-  });
-
-  it('rejects a banned account with INVALID_CREDENTIALS to avoid status leakage', async () => {
-    const user = Array.from(rig.users.rows.values())[0];
-    assert(user !== undefined, 'seed user missing');
-    rig.users.rows.set(user.id, { ...user, status: 'banned' });
-
-    await expect(
-      rig.service.login({ email: 'jane@example.com', password: 'correct-horse-battery-staple' }),
-    ).rejects.toMatchObject({ code: 'INVALID_CREDENTIALS' });
-  });
-
-  it('returns mfa_required (no tokens) when MFA is on and no code is supplied', async () => {
-    const user = Array.from(rig.users.rows.values())[0];
-    assert(user !== undefined, 'seed user missing');
-    const enrollment = await rig.mfa.beginEnrollment({ userId: user.id, accountLabel: user.email });
-    await rig.mfa.confirmEnrollment({
-      userId: user.id,
-      secretBase32: enrollment.secretBase32,
-      currentCode: totpAt(enrollment.secretBase32),
-    });
-
-    const result = await rig.service.login({
-      email: 'jane@example.com',
-      password: 'correct-horse-battery-staple',
-    });
-
-    expect(result.status).toBe('mfa_required');
-    if (result.status === 'mfa_required') {
-      expect(result.challengeId).toMatch(/^[0-9a-f-]{36}$/);
-      expect(new Date(result.challengeExpiresAt).getTime()).toBeGreaterThan(FIXED_NOW.getTime());
-    }
-  });
-
-  it('rejects an invalid MFA code with MFA_CODE_INVALID', async () => {
-    const user = Array.from(rig.users.rows.values())[0];
-    assert(user !== undefined, 'seed user missing');
-    const enrollment = await rig.mfa.beginEnrollment({ userId: user.id, accountLabel: user.email });
-    await rig.mfa.confirmEnrollment({
-      userId: user.id,
-      secretBase32: enrollment.secretBase32,
-      currentCode: totpAt(enrollment.secretBase32),
-    });
-
-    await expect(
-      rig.service.login({
-        email: 'jane@example.com',
-        password: 'correct-horse-battery-staple',
-        mfaCode: '000000',
-      }),
+      rig.service.login({ email: 'jane@example.com', password: PASSWORD, mfaCode: code }),
     ).rejects.toMatchObject({ code: 'MFA_CODE_INVALID' });
   });
 
-  it('returns authenticated when MFA is on and a valid code is supplied', async () => {
-    const user = Array.from(rig.users.rows.values())[0];
-    assert(user !== undefined, 'seed user missing');
-    const enrollment = await rig.mfa.beginEnrollment({ userId: user.id, accountLabel: user.email });
-    await rig.mfa.confirmEnrollment({
-      userId: user.id,
-      secretBase32: enrollment.secretBase32,
-      currentCode: totpAt(enrollment.secretBase32),
-    });
+  it('rejects wrong password, unknown, banned, suspended and deleted accounts identically', async () => {
+    const rig = makeRig();
+    await seedUser(rig);
+    rig.users.put(
+      makeTestUser({
+        id: 'b',
+        email: 'b@example.com',
+        passwordHash: await rig.password.hash(PASSWORD),
+        status: 'banned',
+      }),
+    );
+    rig.users.put(
+      makeTestUser({
+        id: 's',
+        email: 's@example.com',
+        passwordHash: await rig.password.hash(PASSWORD),
+        status: 'suspended',
+      }),
+    );
+    rig.users.put(
+      makeTestUser({
+        id: 'd',
+        email: 'd@example.com',
+        passwordHash: 'account-deleted:no-login',
+        deletedAt: new Date(),
+      }),
+    );
+    const attempts = [
+      { email: 'jane@example.com', password: 'wrong password 1' },
+      { email: 'nobody@example.com', password: PASSWORD },
+      { email: 'b@example.com', password: PASSWORD },
+      { email: 's@example.com', password: PASSWORD },
+      { email: 'd@example.com', password: PASSWORD },
+    ];
+    for (const a of attempts) {
+      const err = await rig.service.login(a).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(AuthError);
+      expect((err as AuthError).code).toBe('INVALID_CREDENTIALS');
+    }
+  });
 
-    const result = await rig.service.login({
-      email: 'jane@example.com',
-      password: 'correct-horse-battery-staple',
-      mfaCode: totpAt(enrollment.secretBase32),
-    });
+  it('runs exactly one argon2 operation on every rejection path (L-6 timing)', async () => {
+    const rig = makeRig();
+    await seedUser(rig, { status: 'banned' });
+    rig.users.put(
+      makeTestUser({
+        id: 'd',
+        email: 'd@example.com',
+        passwordHash: 'account-deleted:no-login',
+        deletedAt: new Date(),
+      }),
+    );
+    const verify = vi.spyOn(rig.password, 'verify');
+    const hash = vi.spyOn(rig.password, 'hash');
+    for (const email of ['jane@example.com', 'd@example.com', 'ghost@example.com']) {
+      verify.mockClear();
+      hash.mockClear();
+      await rig.service.login({ email, password: PASSWORD }).catch(() => undefined);
+      expect(verify.mock.calls.length + hash.mock.calls.length).toBe(1);
+    }
+    // The banned account's real hash IS verified (same cost as a live account).
+    verify.mockClear();
+    await rig.service
+      .login({ email: 'jane@example.com', password: PASSWORD })
+      .catch(() => undefined);
+    expect(verify).toHaveBeenCalledTimes(1);
+  });
 
-    expect(result.status).toBe('authenticated');
+  it(`locks the account after ${String(MAX_FAILURES)} failures, also for unknown emails (H-16)`, async () => {
+    const rig = makeRig();
+    await seedUser(rig);
+    for (let i = 0; i < MAX_FAILURES; i++) {
+      await rig.service
+        .login({ email: 'jane@example.com', password: 'nope nope 1' })
+        .catch(() => undefined);
+      await rig.service
+        .login({ email: 'ghost@example.com', password: 'nope nope 1' })
+        .catch(() => undefined);
+    }
+    await expect(
+      rig.service.login({ email: 'jane@example.com', password: PASSWORD }),
+    ).rejects.toBeInstanceOf(RateLimitError);
+    // Normalized key: whitespace / case variants share the lock.
+    await expect(
+      rig.service.login({ email: ' JANE@example.com ', password: PASSWORD }),
+    ).rejects.toBeInstanceOf(RateLimitError);
+    await expect(
+      rig.service.login({ email: 'ghost@example.com', password: PASSWORD }),
+    ).rejects.toBeInstanceOf(RateLimitError);
+    rig.clock.now = new Date(FIXED_NOW.getTime() + 16 * 60_000);
+    await expect(
+      rig.service.login({ email: 'jane@example.com', password: PASSWORD }),
+    ).resolves.toMatchObject({ status: 'authenticated' });
+  });
+
+  it('a successful login resets the failure counter', async () => {
+    const rig = makeRig();
+    await seedUser(rig);
+    for (let i = 0; i < MAX_FAILURES - 1; i++) {
+      await rig.service
+        .login({ email: 'jane@example.com', password: 'nope nope 1' })
+        .catch(() => undefined);
+    }
+    await rig.service.login({ email: 'jane@example.com', password: PASSWORD });
+    for (let i = 0; i < MAX_FAILURES - 1; i++) {
+      await rig.service
+        .login({ email: 'jane@example.com', password: 'nope nope 1' })
+        .catch(() => undefined);
+    }
+    await expect(
+      rig.service.login({ email: 'jane@example.com', password: PASSWORD }),
+    ).resolves.toMatchObject({ status: 'authenticated' });
   });
 });
 
 describe('AuthService.refreshTokens', () => {
-  let rig: TestRig;
-  let initialRefresh: string;
+  it('preserves the session amr across refresh', async () => {
+    const rig = makeRig();
+    await seedUser(rig, { role: 'owner', status: 'active' });
+    const login = await rig.service.login({ email: 'jane@example.com', password: PASSWORD });
+    if (login.status !== 'authenticated') throw new TypeError('expected authenticated');
+    const refreshed = await rig.service.refreshTokens(login.tokens.refreshToken);
+    expect(rig.jwt.verifyAccessToken(refreshed.tokens.accessToken).amr).toEqual(['pwd']);
 
-  beforeEach(async () => {
-    rig = makeRig();
-    const reg = await rig.service.register({
+    await enrollMfa(rig);
+    const mfaLogin = await rig.service.login({
       email: 'jane@example.com',
-      password: 'correct-horse-battery-staple',
-      dateOfBirth: '1990-01-01',
-      firstName: 'Jane',
-      lastName: 'Doe',
+      password: PASSWORD,
+      mfaCode: codeAt(rig.clock.now),
     });
-    initialRefresh = reg.tokens.refreshToken;
+    if (mfaLogin.status !== 'authenticated') throw new TypeError('expected authenticated');
+    const again = await rig.service.refreshTokens(mfaLogin.tokens.refreshToken);
+    expect(rig.jwt.verifyAccessToken(again.tokens.accessToken).amr).toEqual(['pwd', 'otp']);
   });
 
-  it('rotates the refresh token and mints a fresh access token', async () => {
-    const result = await rig.service.refreshTokens(initialRefresh);
-
-    expect(result.tokens.refreshToken).not.toBe(initialRefresh);
-    expect(result.tokens.accessToken.length).toBeGreaterThan(0);
-    expect(result.tokens.tokenType).toBe('Bearer');
-  });
-
-  it('cascade-revokes the family when the same refresh token is reused', async () => {
-    await rig.service.refreshTokens(initialRefresh);
-    // Second use of the same (now rotated) token must trigger family revoke.
-    await expect(rig.service.refreshTokens(initialRefresh)).rejects.toMatchObject({
+  it('reuse burns the family and reports every session as revoked', async () => {
+    const rig = makeRig();
+    await seedUser(rig);
+    const login = await rig.service.login({ email: 'jane@example.com', password: PASSWORD });
+    if (login.status !== 'authenticated') throw new TypeError('expected authenticated');
+    await rig.service.refreshTokens(login.tokens.refreshToken);
+    await expect(rig.service.refreshTokens(login.tokens.refreshToken)).rejects.toMatchObject({
       code: 'TOKEN_REVOKED',
     });
-
-    // Every session in that family should be revoked.
-    for (const row of rig.sessions.rows.values()) {
-      expect(row.revokedAt).not.toBeNull();
-    }
+    expect(rig.revoked).toHaveLength(2);
   });
 
-  it('throws TOKEN_REVOKED when the user has been soft-deleted', async () => {
-    const user = Array.from(rig.users.rows.values())[0];
-    assert(user !== undefined, 'seed user missing');
-    rig.users.rows.set(user.id, { ...user, deletedAt: new Date() });
-
-    await expect(rig.service.refreshTokens(initialRefresh)).rejects.toMatchObject({
-      code: 'TOKEN_REVOKED',
-    });
-  });
-
-  it('throws TOKEN_REVOKED when the user account is suspended', async () => {
-    const user = Array.from(rig.users.rows.values())[0];
-    assert(user !== undefined, 'seed user missing');
-    rig.users.rows.set(user.id, { ...user, status: 'suspended' });
-
-    await expect(rig.service.refreshTokens(initialRefresh)).rejects.toMatchObject({
+  it('refuses deleted or suspended users', async () => {
+    const rig = makeRig();
+    await seedUser(rig);
+    const login = await rig.service.login({ email: 'jane@example.com', password: PASSWORD });
+    if (login.status !== 'authenticated') throw new TypeError('expected authenticated');
+    rig.users.put({ ...rig.users.rows.get('u1')!, status: 'suspended' });
+    await expect(rig.service.refreshTokens(login.tokens.refreshToken)).rejects.toMatchObject({
       code: 'TOKEN_REVOKED',
     });
   });
 });
 
 describe('AuthService.logout', () => {
-  it('revokes the presented refresh token and is idempotent on unknown tokens', async () => {
+  it('revokes the family and reports the session ids', async () => {
     const rig = makeRig();
-    const reg = await rig.service.register({
-      email: 'jane@example.com',
-      password: 'correct-horse-battery-staple',
-      dateOfBirth: '1990-01-01',
-      firstName: 'Jane',
-      lastName: 'Doe',
-    });
-
-    await rig.service.logout(reg.tokens.refreshToken);
-
-    for (const row of rig.sessions.rows.values()) {
-      expect(row.revokedAt).not.toBeNull();
-    }
-
-    // Idempotent — logging out an unknown token must not throw.
-    await expect(rig.service.logout('a'.repeat(43))).resolves.toBeUndefined();
+    await seedUser(rig);
+    const login = await rig.service.login({ email: 'jane@example.com', password: PASSWORD });
+    if (login.status !== 'authenticated') throw new TypeError('expected authenticated');
+    const sid = rig.jwt.verifyAccessToken(login.tokens.accessToken).sid;
+    await rig.service.logout(login.tokens.refreshToken);
+    expect(rig.revoked).toEqual([sid]);
+    await expect(rig.service.logout('unknown')).resolves.toBeUndefined();
   });
 });
 
-describe('AuthService MFA pass-through', () => {
-  it('startMfaEnrollment resolves the user email for the otpauth label', async () => {
+describe('AuthService MFA management (L-5)', () => {
+  it('setup requires the current password and counts failures', async () => {
     const rig = makeRig();
-    const reg = await rig.service.register({
-      email: 'jane@example.com',
-      password: 'correct-horse-battery-staple',
-      dateOfBirth: '1990-01-01',
-      firstName: 'Jane',
-      lastName: 'Doe',
-    });
-
-    const setup = await rig.service.startMfaEnrollment(reg.user.id);
-
-    expect(setup.otpauthUrl).toContain('DankDash:jane@example.com');
-    expect(setup.secretBase32).toMatch(/^[A-Z2-7]+=*$/);
-  });
-
-  it('throws when the user vanishes between auth and MFA setup', async () => {
-    const rig = makeRig();
-    await expect(rig.service.startMfaEnrollment('ghost')).rejects.toThrow();
-  });
-
-  it('verifyMfaCode rejects an invalid code with AuthError', async () => {
-    const rig = makeRig();
-    const reg = await rig.service.register({
-      email: 'jane@example.com',
-      password: 'correct-horse-battery-staple',
-      dateOfBirth: '1990-01-01',
-      firstName: 'Jane',
-      lastName: 'Doe',
-    });
-    const enrollment = await rig.mfa.beginEnrollment({
-      userId: reg.user.id,
-      accountLabel: reg.user.email,
-    });
-    await rig.mfa.confirmEnrollment({
-      userId: reg.user.id,
-      secretBase32: enrollment.secretBase32,
-      currentCode: totpAt(enrollment.secretBase32),
-    });
-
-    await expect(rig.service.verifyMfaCode(reg.user.id, '000000')).rejects.toBeInstanceOf(
-      AuthError,
+    await seedUser(rig);
+    await expect(rig.service.startMfaEnrollment('u1', 'wrong password 1')).rejects.toBeInstanceOf(
+      CurrentPasswordInvalidError,
     );
+    for (let i = 1; i < MAX_FAILURES; i++) {
+      await rig.service.startMfaEnrollment('u1', 'wrong password 1').catch(() => undefined);
+    }
+    await expect(rig.service.startMfaEnrollment('u1', PASSWORD)).rejects.toBeInstanceOf(
+      RateLimitError,
+    );
+  });
+
+  it('setup returns the server secret with its expiry', async () => {
+    const rig = makeRig();
+    await seedUser(rig);
+    const res = await rig.service.startMfaEnrollment('u1', PASSWORD);
+    expect(res.secretBase32).toBe(SECRET);
+    expect(res.otpauthUrl).toContain('jane@example.com');
+    expect(res.expiresAt).toBe(new Date(FIXED_NOW.getTime() + 10 * 60_000).toISOString());
+  });
+
+  it('confirm mints a fresh [pwd,otp] session and revokes the calling one', async () => {
+    const rig = makeRig();
+    await seedUser(rig, { role: 'manager', status: 'active' });
+    const login = await rig.service.login({ email: 'jane@example.com', password: PASSWORD });
+    if (login.status !== 'authenticated') throw new TypeError('expected authenticated');
+    const oldSid = rig.jwt.verifyAccessToken(login.tokens.accessToken).sid;
+    await rig.service.startMfaEnrollment('u1', PASSWORD);
+    const confirmed = await rig.service.confirmMfaEnrollment(
+      { userId: 'u1', sessionId: oldSid },
+      codeAt(rig.clock.now),
+    );
+    expect(confirmed.user.mfaEnabled).toBe(true);
+    const claims = rig.jwt.verifyAccessToken(confirmed.tokens.accessToken);
+    expect(claims.amr).toEqual(['pwd', 'otp']);
+    expect(claims.sid).not.toBe(oldSid);
+    expect(rig.revoked).toContain(oldSid);
+    await expect(rig.service.refreshTokens(login.tokens.refreshToken)).rejects.toMatchObject({
+      code: 'TOKEN_REVOKED',
+    });
+  });
+
+  it('disable requires both the code and the password, then revokes every session', async () => {
+    const rig = makeRig();
+    await seedUser(rig);
+    await enrollMfa(rig);
+    await rig.service.login({
+      email: 'jane@example.com',
+      password: PASSWORD,
+      mfaCode: codeAt(rig.clock.now),
+    });
+    rig.clock.now = new Date(rig.clock.now.getTime() + 30_000);
+    await expect(
+      rig.service.disableMfa('u1', codeAt(rig.clock.now), 'wrong password 1'),
+    ).rejects.toBeInstanceOf(CurrentPasswordInvalidError);
+    await expect(rig.service.disableMfa('u1', '000000', PASSWORD)).rejects.toMatchObject({
+      code: 'MFA_CODE_INVALID',
+    });
+    await rig.service.disableMfa('u1', codeAt(rig.clock.now), PASSWORD);
+    expect(rig.users.rows.get('u1')?.mfaEnabled).toBe(false);
+    expect(rig.revoked.length).toBeGreaterThan(0);
+    expect([...rig.sessions.rows.values()].every((s) => s.revokedAt !== null)).toBe(true);
+  });
+
+  it('verifyMfaCode passes through to MfaService', async () => {
+    const rig = makeRig();
+    await seedUser(rig);
+    await expect(rig.service.verifyMfaCode('u1', '123456')).rejects.toMatchObject({
+      code: 'MFA_NOT_ENROLLED',
+    });
+  });
+
+  it('404s when the user vanished', async () => {
+    const rig = makeRig();
+    await expect(rig.service.startMfaEnrollment('ghost', PASSWORD)).rejects.toMatchObject({
+      code: 'NOT_FOUND',
+    });
+  });
+});
+
+describe('AuthService.issueSocketTicket', () => {
+  it('signs a 60s socket-audience ticket carrying sid/role/amr and the access exp', () => {
+    const rig = makeRig();
+    const res = rig.service.issueSocketTicket({
+      userId: 'u1',
+      sessionId: '01936f3e-1111-7000-8000-000000000001',
+      role: 'manager',
+      amr: ['pwd', 'otp'],
+      tokenExpiresAt: 1_900_000_000,
+    });
+    expect(res.expiresAt).toBe(new Date(FIXED_NOW.getTime() + 60_000).toISOString());
+    // Not usable as an HTTP access token (wrong audience).
+    expect(() => rig.jwt.verifyAccessToken(res.ticket)).toThrow(AuthError);
+    const payload = JSON.parse(
+      Buffer.from(res.ticket.split('.')[1] ?? '', 'base64url').toString('utf8'),
+    ) as Record<string, unknown>;
+    expect(payload).toMatchObject({
+      aud: SOCKET_TICKET_AUDIENCE,
+      sub: 'u1',
+      role: 'manager',
+      amr: ['pwd', 'otp'],
+      aexp: 1_900_000_000,
+    });
   });
 });
 
 describe('AuthService.issueCheckoutSession', () => {
-  it('mints a verifiable access token for a live user (no refresh half)', async () => {
+  it('mints a verifiable password-only access token for a live user', async () => {
     const rig = makeRig();
-    rig.users.rows.set('user_co', makeUser({ id: 'user_co', role: 'customer', status: 'active' }));
-
+    rig.users.put(makeTestUser({ id: 'user_co', role: 'customer', status: 'active' }));
     const session = await rig.service.issueCheckoutSession('user_co');
-
-    // A bare session — access token + lifetime + role, no refresh half.
     expect(Object.keys(session).sort()).toEqual(['accessToken', 'expiresInSeconds', 'role']);
-    expect(session.role).toBe('customer');
-    expect(session.expiresInSeconds).toBe(ACCESS_TTL_SECONDS);
-    // The token verifies through the same JwtService the guard uses, carries
-    // the user's id + role, and a fresh (unbacked) session id.
     const claims = rig.jwt.verifyAccessToken(session.accessToken);
     expect(claims.sub).toBe('user_co');
-    expect(claims.role).toBe('customer');
-    expect(claims.sid).toMatch(/^[0-9a-f-]{36}$/u);
+    expect(claims.amr).toEqual(['pwd']);
   });
 
-  it('rejects a hand-off that references a missing user', async () => {
+  it('carries the issuing session amr so an MFA admin passes the gate (H-15)', async () => {
     const rig = makeRig();
-    await expect(rig.service.issueCheckoutSession('nope')).rejects.toBeInstanceOf(AuthError);
+    rig.users.put(makeTestUser({ id: 'admin_co', role: 'admin', status: 'active' }));
+    const session = await rig.service.issueCheckoutSession('admin_co', ['pwd', 'otp']);
+    expect(rig.jwt.verifyAccessToken(session.accessToken).amr).toEqual(['pwd', 'otp']);
   });
 
-  it('rejects a banned, suspended, or soft-deleted account', async () => {
+  it('rejects missing, banned, suspended or deleted users', async () => {
     const rig = makeRig();
-    rig.users.rows.set('u_ban', makeUser({ id: 'u_ban', status: 'banned' }));
-    rig.users.rows.set('u_susp', makeUser({ id: 'u_susp', status: 'suspended' }));
-    rig.users.rows.set('u_del', makeUser({ id: 'u_del', deletedAt: new Date() }));
-
-    await expect(rig.service.issueCheckoutSession('u_ban')).rejects.toBeInstanceOf(AuthError);
-    await expect(rig.service.issueCheckoutSession('u_susp')).rejects.toBeInstanceOf(AuthError);
-    await expect(rig.service.issueCheckoutSession('u_del')).rejects.toBeInstanceOf(AuthError);
+    rig.users.put(makeTestUser({ id: 'b', status: 'banned' }));
+    rig.users.put(makeTestUser({ id: 's', status: 'suspended' }));
+    rig.users.put(makeTestUser({ id: 'd', deletedAt: new Date() }));
+    for (const id of ['nope', 'b', 's', 'd']) {
+      await expect(rig.service.issueCheckoutSession(id)).rejects.toBeInstanceOf(AuthError);
+    }
   });
 });

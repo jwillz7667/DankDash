@@ -10,6 +10,7 @@ import { LogoutRequestSchema } from './logout.dto.js';
 import {
   MfaConfirmRequestSchema,
   MfaDisableRequestSchema,
+  MfaSetupRequestSchema,
   MfaSetupResponseSchema,
   MfaVerifyRequestSchema,
 } from './mfa.dto.js';
@@ -132,8 +133,19 @@ describe('LoginResponseSchema', () => {
       status: 'authenticated',
       user: SAMPLE_USER,
       tokens: SAMPLE_TOKENS,
+      mfaEnrollmentRequired: true,
     });
     expect(parsed.status).toBe('authenticated');
+  });
+
+  it('requires mfaEnrollmentRequired on an authenticated response', () => {
+    expect(() =>
+      LoginResponseSchema.parse({
+        status: 'authenticated',
+        user: SAMPLE_USER,
+        tokens: SAMPLE_TOKENS,
+      }),
+    ).toThrow();
   });
 
   it('rejects unknown status discriminants', () => {
@@ -178,6 +190,7 @@ describe('MFA DTOs', () => {
       MfaSetupResponseSchema.parse({
         secretBase32: 'JBSWY3DPEHPK3PXP',
         otpauthUrl: 'otpauth://totp/DankDash:jane@example.com?secret=JBSWY3DPEHPK3PXP',
+        expiresAt: '2026-05-18T12:10:00.000Z',
       }),
     ).not.toThrow();
   });
@@ -191,18 +204,27 @@ describe('MFA DTOs', () => {
     ).toThrow();
   });
 
-  it('MfaConfirmRequestSchema accepts secret + 6-digit code', () => {
-    const parsed = MfaConfirmRequestSchema.parse({
-      secretBase32: 'JBSWY3DPEHPK3PXP',
-      code: '123456',
-    });
-    expect(parsed.code).toBe('123456');
+  it('MfaConfirmRequestSchema accepts a 6-digit code', () => {
+    expect(MfaConfirmRequestSchema.parse({ code: '123456' }).code).toBe('123456');
+  });
+
+  it('MfaConfirmRequestSchema refuses a client-supplied secret (L-5)', () => {
+    expect(() =>
+      MfaConfirmRequestSchema.parse({ secretBase32: 'JBSWY3DPEHPK3PXP', code: '123456' }),
+    ).toThrow();
   });
 
   it('MfaConfirmRequestSchema rejects a 5-digit code', () => {
+    expect(() => MfaConfirmRequestSchema.parse({ code: '12345' })).toThrow(/6 digits/u);
+  });
+
+  it('MfaSetupRequestSchema and MfaDisableRequestSchema require the current password', () => {
+    expect(() => MfaSetupRequestSchema.parse({})).toThrow();
+    expect(MfaSetupRequestSchema.parse({ currentPassword: 'pw' }).currentPassword).toBe('pw');
+    expect(() => MfaDisableRequestSchema.parse({ code: '123456' })).toThrow();
     expect(() =>
-      MfaConfirmRequestSchema.parse({ secretBase32: 'JBSWY3DPEHPK3PXP', code: '12345' }),
-    ).toThrow(/6 digits/u);
+      MfaDisableRequestSchema.parse({ code: '123456', currentPassword: 'pw' }),
+    ).not.toThrow();
   });
 
   it('MfaVerifyRequestSchema rejects an alpha code', () => {
@@ -210,7 +232,9 @@ describe('MFA DTOs', () => {
   });
 
   it('MfaDisableRequestSchema rejects extra fields', () => {
-    expect(() => MfaDisableRequestSchema.parse({ code: '123456', confirm: true })).toThrow();
+    expect(() =>
+      MfaDisableRequestSchema.parse({ code: '123456', currentPassword: 'pw', confirm: true }),
+    ).toThrow();
   });
 });
 

@@ -2,7 +2,10 @@ export { loadEnv, type Env, EnvSchema, EnvValidationError, partialKeepingDefault
 export { createLogger, type Logger, type LoggerOptions } from './logger.js';
 export {
   type EnvIssue,
+  PRODUCTION_OVERRIDE_KEYS,
+  assertBootEnv,
   checkFeatureFlagCoherence,
+  checkProductionBootSafety,
   checkJwtKeyPair,
   checkProductionStrict,
   checkTwilioSenderCoherence,

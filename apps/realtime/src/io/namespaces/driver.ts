@@ -30,7 +30,12 @@ import { publishRealtimeEvent } from '@dankdash/realtime-events';
 import { ForbiddenError, ValidationError } from '@dankdash/types';
 import { uuidv7 } from 'uuidv7';
 import { z } from 'zod';
-import { createAuthMiddleware, getSocketData } from '../auth-middleware.js';
+import {
+  createAuthMiddleware,
+  getSocketData,
+  revalidateAfterJoin,
+  type SessionRevocationLookup,
+} from '../auth-middleware.js';
 import { TokenBucket } from '../rate-limit.js';
 import { driverRoom } from '../rooms.js';
 import type { RealtimeJwtVerifier } from '../../auth/jwt.js';
@@ -53,6 +58,7 @@ const DEFAULT_ACTIVE_DELIVERY_TTL_MS = 5_000;
 export interface DriverNamespaceOptions {
   readonly verifier: RealtimeJwtVerifier;
   readonly membership: MembershipRepository;
+  readonly sessions: SessionRevocationLookup;
   readonly redis: Redis;
   readonly logger: Logger;
   readonly rateLimit: {
@@ -99,6 +105,7 @@ export function registerDriverNamespace(nsp: Namespace, options: DriverNamespace
   nsp.use(
     createAuthMiddleware({
       verifier: options.verifier,
+      sessions: options.sessions,
       allowedRole: 'driver',
       logger: options.logger,
     }),
@@ -179,6 +186,9 @@ export function registerDriverNamespace(nsp: Namespace, options: DriverNamespace
         'realtime: driver disconnected',
       );
     });
+
+    // Close the connect-window eviction race (M-6).
+    revalidateAfterJoin(socket, { sessions: options.sessions, logger: options.logger });
   });
 }
 

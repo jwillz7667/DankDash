@@ -210,6 +210,26 @@ describe('RateLimitGuard', () => {
     await expect(guard.canActivate(upper.ctx)).rejects.toBeInstanceOf(RateLimitError);
   });
 
+  it("normalizes 'email-from-body' exactly like the DTO (trim + NFKC + lower-case)", async () => {
+    const rule: RateLimitRule = {
+      name: 'auth-login-email',
+      tracker: 'email-from-body',
+      limit: 2,
+      windowMs: MINUTE_MS,
+    };
+    const guard = new RateLimitGuard(new Reflector(), store);
+    const variants = [' jane@example.com', 'JANE@example.com\t', 'ｊａｎｅ@example.com'];
+    const ctxs = variants.map(
+      (email, i) =>
+        makeContext({ ip: `9.9.9.${String(i)}`, headers: {}, body: { email } }, [rule]).ctx,
+    );
+    await expect(guard.canActivate(ctxs[0]!)).resolves.toBe(true);
+    await expect(guard.canActivate(ctxs[1]!)).resolves.toBe(true);
+    // Third variant of the same address: same bucket, over the limit.
+    await expect(guard.canActivate(ctxs[2]!)).rejects.toBeInstanceOf(RateLimitError);
+    expect(store.size()).toBe(1);
+  });
+
   it("skips 'email-from-body' when the body lacks a string email", async () => {
     const rule: RateLimitRule = {
       name: 'auth-login-email',

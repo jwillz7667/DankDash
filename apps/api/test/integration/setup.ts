@@ -80,9 +80,13 @@ export { getPool };
 export interface TokenInput {
   readonly userId: string;
   readonly role: 'customer' | 'budtender' | 'manager' | 'owner' | 'driver' | 'admin' | 'superadmin';
-  /** Optional session id. Defaults to a random UUIDv4 — the guard does not
-   *  consult the DB so the value is opaque from the API's perspective. */
+  /** Optional session id. Defaults to a random UUIDv4. The revocation check
+   *  treats a sid with no `sessions` row as not revoked, so an unbacked id
+   *  works; tests of revocation pass a real session id. */
   readonly sessionId?: string;
+  /** Authentication methods. Defaults to ['pwd','otp'] so privileged test
+   *  principals pass the MFA gate; pass ['pwd'] to exercise the gate. */
+  readonly amr?: readonly ('pwd' | 'otp')[];
 }
 
 /**
@@ -95,6 +99,7 @@ export function signTokenFor(app: NestFastifyApplication, input: TokenInput): st
     userId: input.userId,
     sessionId: input.sessionId ?? randomUUID(),
     role: input.role,
+    amr: input.amr ?? ['pwd', 'otp'],
   });
 }
 

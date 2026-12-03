@@ -18,10 +18,22 @@
  * All errors are logged once at the boundary with the request id. The
  * inbound logger (LoggingInterceptor) does NOT log errors itself to avoid
  * double-counting.
+ *
+ * DomainError `details` are client-facing, but some throw sites put internal
+ * identifiers in them for the log (session family ids, revocation counts,
+ * user ids, actor roles, the caller's role set). Those keys are stripped
+ * from the response by {@link INTERNAL_DETAIL_KEYS}; the full error is still
+ * logged.
  */
 import { type Logger } from '@dankdash/config';
 import { statusFamily, type ExceptionCounters, type SentryHandle } from '@dankdash/observability';
-import { DomainError, RateLimitError, toErrorEnvelope } from '@dankdash/types';
+import {
+  DomainError,
+  RateLimitError,
+  toErrorEnvelope,
+  type ErrorDetails,
+  type ErrorEnvelope,
+} from '@dankdash/types';
 import {
   Catch,
   HttpException,
@@ -33,6 +45,40 @@ import { type FastifyReply, type FastifyRequest } from 'fastify';
 
 interface RequestWithId extends FastifyRequest {
   readonly requestId?: string;
+}
+
+/**
+ * Detail keys that identify internal state and must never reach a client.
+ * Compared case-insensitively with `_` removed, so `family_id`, `familyId`
+ * and `FAMILY_ID` all match.
+ */
+export const INTERNAL_DETAIL_KEYS: ReadonlySet<string> = new Set(
+  [
+    'familyId',
+    'revokedCount',
+    'userId',
+    'actorRole',
+    'actorUserId',
+    'sessionId',
+    'callerStaffRole',
+  ].map(normalizeKey),
+);
+
+function normalizeKey(key: string): string {
+  return key.replace(/_/gu, '').toLowerCase();
+}
+
+export function scrubDetails(details: ErrorDetails): ErrorDetails {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(details)) {
+    if (!INTERNAL_DETAIL_KEYS.has(normalizeKey(key))) out[key] = value;
+  }
+  return out;
+}
+
+function clientEnvelope(exception: DomainError, requestId: string | undefined): ErrorEnvelope {
+  const envelope = toErrorEnvelope(exception, requestId);
+  return { error: { ...envelope.error, details: scrubDetails(envelope.error.details) } };
 }
 
 function classNameToCode(name: string): string {
@@ -80,7 +126,7 @@ export class GlobalExceptionFilter implements ExceptionFilter {
           void res.header('Retry-After', String(Math.max(1, Math.ceil(retryAfterMs / 1000))));
         }
       }
-      void res.status(exception.statusCode).send(toErrorEnvelope(exception, requestId));
+      void res.status(exception.statusCode).send(clientEnvelope(exception, requestId));
       return;
     }
 

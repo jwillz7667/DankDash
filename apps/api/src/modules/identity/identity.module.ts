@@ -33,6 +33,7 @@ import {
 import { Module, type FactoryProvider } from '@nestjs/common';
 import { DRIZZLE_DB } from '../../infrastructure/drizzle.module.js';
 import { AuthModule } from '../auth/auth.module.js';
+import { SessionRevocationService } from '../auth/jwt/session-revocation.service.js';
 import {
   AccountDeletionService,
   type AccountDeletionScopedRepos,
@@ -40,7 +41,7 @@ import {
 import { AddressesController } from './addresses.controller.js';
 import { AddressesService, type AddressesScopedRepos } from './addresses.service.js';
 import { IdentityController } from './identity.controller.js';
-import { IdentityService } from './identity.service.js';
+import { IdentityService, type AcceptInviteTransaction } from './identity.service.js';
 import { KycWebhookController } from './kyc-webhook.controller.js';
 import { PersonaModule } from './persona/persona.module.js';
 import { PersonaService } from './persona/persona.service.js';
@@ -66,13 +67,25 @@ const webhookEventsRepositoryProvider: FactoryProvider<WebhookEventsProcessedRep
 
 const identityServiceProvider: FactoryProvider<IdentityService> = {
   provide: IdentityService,
-  inject: [UsersRepository, PersonaService, DispensaryStaffRepository, DispensariesRepository],
+  inject: [
+    UsersRepository,
+    PersonaService,
+    DispensaryStaffRepository,
+    DispensariesRepository,
+    DRIZZLE_DB,
+  ],
   useFactory: (
     users: UsersRepository,
     persona: PersonaService,
     dispensaryStaff: DispensaryStaffRepository,
     dispensaries: DispensariesRepository,
-  ): IdentityService => new IdentityService(users, persona, dispensaryStaff, dispensaries),
+    db: Database,
+  ): IdentityService =>
+    new IdentityService(users, persona, dispensaryStaff, dispensaries, ((fn) =>
+      // Invite acceptance + global-role promotion commit together (C-6).
+      db.transaction((tx) =>
+        fn({ staff: new DispensaryStaffRepository(tx), users: new UsersRepository(tx) }),
+      )) satisfies AcceptInviteTransaction),
 };
 
 const addressesServiceProvider: FactoryProvider<AddressesService> = {
@@ -89,8 +102,8 @@ const addressesServiceProvider: FactoryProvider<AddressesService> = {
 
 const accountDeletionServiceProvider: FactoryProvider<AccountDeletionService> = {
   provide: AccountDeletionService,
-  inject: [DRIZZLE_DB],
-  useFactory: (db: Database): AccountDeletionService =>
+  inject: [DRIZZLE_DB, SessionRevocationService],
+  useFactory: (db: Database, revocation: SessionRevocationService): AccountDeletionService =>
     new AccountDeletionService(
       db,
       (scopedDb): AccountDeletionScopedRepos => ({
@@ -102,6 +115,7 @@ const accountDeletionServiceProvider: FactoryProvider<AccountDeletionService> = 
         orders: new OrdersRepository(scopedDb),
         favorites: new FavoritesRepository(scopedDb),
       }),
+      revocation,
     ),
 };
 

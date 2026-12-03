@@ -1,5 +1,6 @@
 import { sql } from 'drizzle-orm';
 import {
+  bigint,
   boolean,
   check,
   date,
@@ -31,6 +32,12 @@ export const users = pgTable(
     kycProviderRef: text('kyc_provider_ref'),
     mfaEnabled: boolean('mfa_enabled').notNull().default(false),
     mfaSecretEnc: bytea('mfa_secret_enc'),
+    // Server-generated TOTP secret awaiting /v1/auth/mfa/confirm (AES-GCM
+    // envelope like mfa_secret_enc). Both NULL or both set (migration 0033).
+    mfaPendingSecretEnc: bytea('mfa_pending_secret_enc'),
+    mfaPendingExpiresAt: timestamp('mfa_pending_expires_at', { withTimezone: true, mode: 'date' }),
+    // Last accepted TOTP time step; a code for a step <= this is a replay.
+    mfaLastUsedStep: bigint('mfa_last_used_step', { mode: 'number' }),
     lastLoginAt: timestamp('last_login_at', { withTimezone: true, mode: 'date' }),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
@@ -44,6 +51,14 @@ export const users = pgTable(
     check(
       'users_dob_realistic',
       sql`${table.dateOfBirth} IS NULL OR ${table.dateOfBirth} > '1900-01-01'`,
+    ),
+    check(
+      'users_mfa_pending_consistent',
+      sql`(${table.mfaPendingSecretEnc} IS NULL) = (${table.mfaPendingExpiresAt} IS NULL)`,
+    ),
+    check(
+      'users_mfa_last_used_step_nonneg',
+      sql`${table.mfaLastUsedStep} IS NULL OR ${table.mfaLastUsedStep} >= 0`,
     ),
     index('users_role_status_idx')
       .on(table.role, table.status)
@@ -131,6 +146,13 @@ export const sessions = pgTable(
     rotatedAt: timestamp('rotated_at', { withTimezone: true, mode: 'date' }),
     rotatedTo: uuid('rotated_to'),
     revokedAt: timestamp('revoked_at', { withTimezone: true, mode: 'date' }),
+    // Authentication methods this session was opened with ('pwd', 'otp').
+    // Copied onto every rotated successor so refresh preserves it, and
+    // minted into the access token's `amr` claim (migration 0033).
+    amr: text('amr')
+      .array()
+      .notNull()
+      .default(sql`ARRAY['pwd']::text[]`),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
     lastUsedAt: timestamp('last_used_at', { withTimezone: true, mode: 'date' })
       .notNull()
@@ -149,6 +171,10 @@ export const sessions = pgTable(
     check(
       'sessions_rotation_consistent',
       sql`(${table.rotatedAt} IS NULL) = (${table.rotatedTo} IS NULL)`,
+    ),
+    check(
+      'sessions_amr_known',
+      sql`cardinality(${table.amr}) >= 1 AND ${table.amr} <@ ARRAY['pwd', 'otp']::text[]`,
     ),
   ],
 );

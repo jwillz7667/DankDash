@@ -7,14 +7,23 @@
  * without per-shop reconnection. Explicit join/leave handlers are NOT
  * exposed — membership is the only source of truth.
  *
+ * Only ACCEPTED memberships of operating dispensaries count (M-1), and a
+ * member removed from a dispensary is disconnected via the realtime control
+ * channel (M-6); on reconnect the lookup no longer includes that store.
+ *
  * The handshake auth (`socket.handshake.auth.dispensaryId`) is an
  * optional preferences hint, not authorization. If supplied, we only
  * join that single room (the vendor portal sends it to scope a
  * single-shop session). If absent, we join all memberships.
  */
 import { ForbiddenError } from '@dankdash/types';
-import { createAuthMiddleware, getSocketData } from '../auth-middleware.js';
-import { dispensaryRoom } from '../rooms.js';
+import {
+  createAuthMiddleware,
+  getSocketData,
+  revalidateAfterJoin,
+  type SessionRevocationLookup,
+} from '../auth-middleware.js';
+import { dispensaryRoom, vendorMemberRoom } from '../rooms.js';
 import type { RealtimeJwtVerifier } from '../../auth/jwt.js';
 import type { MembershipRepository } from '../../membership/repo.js';
 import type { Logger } from '@dankdash/config';
@@ -23,6 +32,7 @@ import type { Namespace, Socket } from 'socket.io';
 export interface VendorNamespaceOptions {
   readonly verifier: RealtimeJwtVerifier;
   readonly membership: MembershipRepository;
+  readonly sessions: SessionRevocationLookup;
   readonly logger: Logger;
 }
 
@@ -30,6 +40,7 @@ export function registerVendorNamespace(nsp: Namespace, options: VendorNamespace
   nsp.use(
     createAuthMiddleware({
       verifier: options.verifier,
+      sessions: options.sessions,
       allowedRole: 'vendor',
       logger: options.logger,
     }),
@@ -68,6 +79,9 @@ export function registerVendorNamespace(nsp: Namespace, options: VendorNamespace
     const dispensaryIds = data.dispensaryIds ?? [];
     for (const id of dispensaryIds) {
       void socket.join(dispensaryRoom(id));
+      // Eviction handle: a `staff_removed` control message for this
+      // (dispensary, user) disconnects exactly these sockets (M-6).
+      void socket.join(vendorMemberRoom(id, claims.sub));
     }
     options.logger.info(
       {
@@ -89,6 +103,21 @@ export function registerVendorNamespace(nsp: Namespace, options: VendorNamespace
         },
         'realtime: vendor disconnected',
       );
+    });
+
+    // Close the connect-window eviction race (M-6): now that the socket is
+    // in its session and member rooms, re-check the session and every
+    // joined membership. A staff removal that landed in between drops the
+    // socket; a reconnect re-resolves memberships without that store.
+    revalidateAfterJoin(socket, {
+      sessions: options.sessions,
+      logger: options.logger,
+      stillAuthorized: async () => {
+        const checks = await Promise.all(
+          dispensaryIds.map((id) => options.membership.isStaffOfDispensary(claims.sub, id)),
+        );
+        return checks.every(Boolean);
+      },
     });
   });
 }

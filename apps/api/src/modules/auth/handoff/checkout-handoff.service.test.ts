@@ -324,6 +324,26 @@ describe('CheckoutHandoffService', () => {
       expect(nx).toBe('NX');
     });
 
+    it('carries the issuing session amr; a token without it parses as pwd (H-15)', async () => {
+      const rig = buildRig(keys);
+      const mfa = await rig.service.issue(USER_ID, CART_ID, ADDRESS_ID, ['pwd', 'otp']);
+      expect((await rig.service.consume(mfa.handoffToken)).amr).toEqual(['pwd', 'otp']);
+
+      const legacy = jwt.sign(
+        { iat: Math.floor(Date.now() / 1000), cartId: CART_ID, addrId: ADDRESS_ID },
+        keys.privateKeyPem,
+        {
+          algorithm: 'RS256',
+          issuer: 'dankdash',
+          audience: 'dankdash.checkout',
+          subject: USER_ID,
+          jwtid: 'legacy-jti',
+          expiresIn: 300,
+        },
+      );
+      expect((await rig.service.consume(legacy)).amr).toEqual(['pwd']);
+    });
+
     it('rejects a second exchange of the same token with TOKEN_REVOKED', async () => {
       const rig = buildRig(keys);
       const { handoffToken } = await rig.service.issue(USER_ID, CART_ID, ADDRESS_ID);

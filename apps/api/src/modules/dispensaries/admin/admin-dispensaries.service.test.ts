@@ -31,6 +31,7 @@ import type {
   DispensariesRepository,
   DispensaryStaffMember,
   DispensaryStaffRepository,
+  User,
 } from '@dankdash/db';
 
 // 2026-05-18 (Mon) 14:00 America/Chicago = 19:00 UTC — store is open.
@@ -209,9 +210,37 @@ class FakeDispensariesRepo implements Pick<
   }
 }
 
-class FakeStaffRepo implements Pick<DispensaryStaffRepository, 'listActiveForDispensary'> {
+class FakeStaffRepo implements Pick<
+  DispensaryStaffRepository,
+  'listActiveForDispensary' | 'upsertAcceptedOwner'
+> {
   public byDispensary = new Map<string, readonly DispensaryStaffMember[]>();
   public listCalls: string[] = [];
+  public owners: Array<{ dispensaryId: string; userId: string; invitedBy: string | null }> = [];
+
+  upsertAcceptedOwner(input: {
+    dispensaryId: string;
+    userId: string;
+    invitedBy: string | null;
+    at: Date;
+  }): Promise<DispensaryStaffMember> {
+    this.owners.push({
+      dispensaryId: input.dispensaryId,
+      userId: input.userId,
+      invitedBy: input.invitedBy,
+    });
+    const member = makeStaff({
+      dispensaryId: input.dispensaryId,
+      userId: input.userId,
+      role: 'owner',
+      acceptedAt: input.at,
+    });
+    this.byDispensary.set(input.dispensaryId, [
+      ...(this.byDispensary.get(input.dispensaryId) ?? []),
+      member,
+    ]);
+    return Promise.resolve(member);
+  }
 
   seed(dispensaryId: string, members: readonly DispensaryStaffMember[]): void {
     this.byDispensary.set(dispensaryId, members);
@@ -238,22 +267,77 @@ function makeStaff(overrides: Partial<DispensaryStaffMember> = {}): DispensarySt
   };
 }
 
+class FakeUsersRepo {
+  public readonly byEmail = new Map<string, User>();
+  public promotions: Array<{ id: string; to: string }> = [];
+  /** Forces promoteRole to fail (simulated DB error mid-provisioning). */
+  public failPromote = false;
+
+  findByEmail(email: string): Promise<User | null> {
+    return Promise.resolve(this.byEmail.get(email) ?? null);
+  }
+
+  promoteRole(id: string, to: User['role'], from: readonly User['role'][]): Promise<User | null> {
+    if (this.failPromote) return Promise.reject(new TypeError('connection reset'));
+    const user = [...this.byEmail.values()].find((u) => u.id === id);
+    if (user === undefined || !from.includes(user.role)) return Promise.resolve(null);
+    this.promotions.push({ id, to });
+    return Promise.resolve({ ...user, role: to });
+  }
+}
+
+const OWNER_USER = {
+  id: '01935f3d-0000-7000-8000-0000000000aa',
+  email: 'owner@example.com',
+  role: 'customer',
+  status: 'active',
+  deletedAt: null,
+} as unknown as User;
+
 interface Rig {
   readonly service: AdminDispensariesService;
   readonly dispensaries: FakeDispensariesRepo;
   readonly staff: FakeStaffRepo;
+  readonly users: FakeUsersRepo;
+  readonly tx: { count: number };
 }
 
 function makeRig(): Rig {
   const dispensaries = new FakeDispensariesRepo();
   const staff = new FakeStaffRepo();
+  const users = new FakeUsersRepo();
+  users.byEmail.set(OWNER_USER.email, OWNER_USER);
   const cache = new CatalogCacheService(new MemoryCatalogCacheStore());
+  const tx = { count: 0 };
   const service = new AdminDispensariesService(
     dispensaries as unknown as DispensariesRepository,
     staff as unknown as DispensaryStaffRepository,
     cache,
+    users,
+    // Models a DB transaction over the fakes: on failure the writes made
+    // inside it are rolled back, exactly as Postgres would.
+    async (fn) => {
+      tx.count += 1;
+      const rows = new Map(dispensaries.rows);
+      const byLicense = new Map(dispensaries.byLicense);
+      const byDispensary = new Map(staff.byDispensary);
+      const owners = [...staff.owners];
+      try {
+        return await fn({
+          dispensaries: dispensaries as unknown as DispensariesRepository,
+          staff: staff as unknown as DispensaryStaffRepository,
+          users,
+        });
+      } catch (err) {
+        dispensaries.rows = rows;
+        dispensaries.byLicense = byLicense;
+        staff.byDispensary = byDispensary;
+        staff.owners = owners;
+        throw err;
+      }
+    },
   );
-  return { service, dispensaries, staff };
+  return { service, dispensaries, staff, users, tx };
 }
 
 describe('AdminDispensariesService.create', () => {
@@ -302,6 +386,67 @@ describe('AdminDispensariesService.create', () => {
       ConflictError,
     );
     expect(rig.dispensaries.createCalls).toEqual([]);
+  });
+});
+
+describe('AdminDispensariesService owner provisioning (C-6)', () => {
+  it('create with ownerEmail attaches an accepted owner and promotes the user', async () => {
+    const rig = makeRig();
+    const res = await rig.service.create(
+      { ...makeCreateBody(), ownerEmail: OWNER_USER.email },
+      new Date('2026-05-18T12:00:00.000Z'),
+      'admin-1',
+    );
+    expect(rig.staff.owners).toEqual([
+      { dispensaryId: res.id, userId: OWNER_USER.id, invitedBy: 'admin-1' },
+    ]);
+    expect(rig.users.promotions).toEqual([{ id: OWNER_USER.id, to: 'owner' }]);
+  });
+
+  it('create + owner grant + promotion are one transaction; a failed grant leaves no row (C-6)', async () => {
+    const rig = makeRig();
+    rig.users.failPromote = true;
+    const body = { ...makeCreateBody(), ownerEmail: OWNER_USER.email };
+    await expect(rig.service.create(body)).rejects.toBeInstanceOf(TypeError);
+    expect(rig.tx.count).toBe(1);
+    expect(rig.dispensaries.rows.size).toBe(0);
+    expect(rig.staff.owners).toEqual([]);
+
+    // The retry is not blocked by a license-number conflict.
+    rig.users.failPromote = false;
+    const res = await rig.service.create(body);
+    expect(rig.staff.owners).toEqual([
+      { dispensaryId: res.id, userId: OWNER_USER.id, invitedBy: null },
+    ]);
+    expect(rig.users.promotions).toEqual([{ id: OWNER_USER.id, to: 'owner' }]);
+  });
+
+  it('create with an unknown ownerEmail fails before inserting the dispensary', async () => {
+    const rig = makeRig();
+    await expect(
+      rig.service.create({ ...makeCreateBody(), ownerEmail: 'nobody@example.com' }),
+    ).rejects.toBeInstanceOf(NotFoundError);
+    expect(rig.dispensaries.createCalls).toHaveLength(0);
+  });
+
+  it('attachOwner makes a freshly created dispensary activatable', async () => {
+    const rig = makeRig();
+    const created = await rig.service.create(makeCreateBody());
+    await expect(rig.service.activate(created.id)).rejects.toBeInstanceOf(ValidationError);
+    const attached = await rig.service.attachOwner(created.id, OWNER_USER.email, 'admin-1');
+    expect(attached).toMatchObject({ dispensaryId: created.id, staffRole: 'owner' });
+    await expect(rig.service.activate(created.id)).resolves.toMatchObject({ status: 'active' });
+  });
+
+  it('attachOwner 404s an unknown dispensary or user', async () => {
+    const rig = makeRig();
+    await expect(
+      rig.service.attachOwner('01935f3d-0000-7000-8000-0000000000ff', OWNER_USER.email, null),
+    ).rejects.toBeInstanceOf(NotFoundError);
+    const created = await rig.service.create(makeCreateBody());
+    await expect(
+      rig.service.attachOwner(created.id, 'ghost@example.com', null),
+    ).rejects.toBeInstanceOf(NotFoundError);
   });
 });
 
