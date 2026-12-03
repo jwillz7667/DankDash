@@ -121,7 +121,70 @@ final class RealtimeConnectionTests: XCTestCase {
     XCTAssertNil(next, "shutdown finishes the surviving stream")
   }
 
+  /// M-23 via the auth path: a second auth rejection in one cycle used to
+  /// fail the streams but keep the rejected socket, and `ensureConnected`
+  /// only rebuilds when no socket exists, so every later subscribe was a
+  /// no-op until sign-out. Now the socket is dropped and rebuilt with a
+  /// fresh token after the backoff.
+  func test_customerConnection_repeatedAuthRejection_dropsSocketAndNextSubscribeRebuilds() async throws {
+    let tokenFetches = LockIsolated(0)
+    let connection = RealtimeSocketConnection(baseURL: baseURL) {
+      tokenFetches.withValue { $0 += 1 }
+      return "token-\(tokenFetches.value)"
+    }
+
+    // Held for the whole test: dropping a stream terminates it, and a
+    // scheduled rebuild only runs while someone is subscribed.
+    let first = await connection.subscribe(orderId: UUID())
+    try await waitUntil { tokenFetches.value == 1 }
+
+    await connection.simulateSocketError("TOKEN_EXPIRED")
+    try await waitUntil { tokenFetches.value == 2 }
+    let keptAfterFirstRejection = await connection.hasSocket
+    XCTAssertTrue(keptAfterFirstRejection, "the first rejection reconnects the same socket with a fresh token")
+
+    await connection.simulateSocketError("TOKEN_EXPIRED")
+    let keptAfterSecondRejection = await connection.hasSocket
+    XCTAssertFalse(keptAfterSecondRejection, "a socket the middleware keeps rejecting is dropped")
+
+    let second = await connection.subscribe(orderId: UUID())
+    try await waitUntil { tokenFetches.value == 3 }
+    let rebuilt = await connection.hasSocket
+    XCTAssertTrue(rebuilt, "the next subscribe builds a fresh socket after the backoff")
+    await connection.shutdown()
+    withExtendedLifetime((first, second)) {}
+  }
+
   // MARK: - Driver connection
+
+  func test_driverConnection_repeatedAuthRejection_rebuildsWhileSubscribed() async throws {
+    let tokenFetches = LockIsolated(0)
+    let connection = DriverRealtimeConnection(baseURL: baseURL) {
+      tokenFetches.withValue { $0 += 1 }
+      return "token-\(tokenFetches.value)"
+    }
+
+    let events = await connection.dispatchEvents()
+    try await waitUntil { tokenFetches.value == 1 }
+
+    await connection.simulateSocketError("TOKEN_INVALID")
+    try await waitUntil { tokenFetches.value == 2 }
+
+    await connection.simulateSocketError("TOKEN_INVALID")
+    let keptAfterSecondRejection = await connection.hasSocket
+    XCTAssertFalse(keptAfterSecondRejection, "a socket the middleware keeps rejecting is dropped")
+    let subscribers = await connection.subscriberCount
+    XCTAssertEqual(subscribers, 1, "the subscriber stays open across the rebuild")
+
+    // No new publish or subscribe needed: the retry is scheduled.
+    try await waitUntil { tokenFetches.value == 3 }
+    let rebuilt = await connection.hasSocket
+    XCTAssertTrue(rebuilt)
+
+    await connection.shutdown()
+    for await _ in events {}
+  }
+
 
   func test_driverConnection_bootstrapFailure_retriesWhileSubscribed() async throws {
     let attempts = LockIsolated(0)

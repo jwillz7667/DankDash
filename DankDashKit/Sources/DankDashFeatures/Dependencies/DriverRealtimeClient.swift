@@ -365,11 +365,15 @@ actor DriverRealtimeConnection {
     guard Self.isAuthRejection(detail) else { return }
 
     guard !hasRetriedAuthThisCycle else {
-      // The retried handshake bounced too — the refresh path itself is
-      // broken (expired refresh token). Finish the streams so the
-      // reducer's poll fallback takes over instead of waiting on a
-      // socket that can never authenticate.
-      finishAllEvents()
+      // The retried handshake bounced too. Keeping this socket would
+      // leave realtime (location publishing included) dead until sign-out:
+      // the middleware will never accept it, and `ensureConnected` only
+      // rebuilds when no socket exists. Handle it like a failed
+      // bootstrap: drop the socket, back off, and rebuild with a fresh
+      // token while anyone is listening. Subscriber streams stay open;
+      // the reducers' polling covers the gap.
+      hasRetriedAuthThisCycle = false
+      bootstrapFailed(generation: generation)
       return
     }
 
@@ -496,4 +500,13 @@ actor DriverRealtimeConnection {
   // MARK: - Test hooks
 
   var subscriberCount: Int { eventContinuations.count + dispatchContinuations.count }
+
+  /// Whether a socket is held (open or connecting).
+  var hasSocket: Bool { handle != nil }
+
+  /// Feeds `detail` through the `clientEvent: .error` path of the current
+  /// socket, as the library would.
+  func simulateSocketError(_ detail: String) {
+    handleSocketError(detail, generation: generation)
+  }
 }

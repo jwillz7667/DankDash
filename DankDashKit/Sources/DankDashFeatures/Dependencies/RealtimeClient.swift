@@ -296,7 +296,20 @@ actor RealtimeSocketConnection {
     // on it, and the other orders' streams must survive.
     if detail.contains("Tried emitting when not connected") { return }
 
-    guard Self.isAuthRejection(detail), !hasRetriedAuthThisCycle else {
+    guard Self.isAuthRejection(detail) else {
+      failAll(with: .connectionFailed(detail))
+      return
+    }
+
+    guard !hasRetriedAuthThisCycle else {
+      // The refreshed token bounced too. The namespace middleware will
+      // never accept this socket, and `ensureConnected` only rebuilds when
+      // no socket exists, so keeping it would leave realtime dead until
+      // sign-out. Treat it like a failed bootstrap: drop the socket, back
+      // off, and let the next subscribe build a fresh one with a new token.
+      tearDownSocket()
+      backoff.recordFailure(at: Date())
+      hasRetriedAuthThisCycle = false
       failAll(with: .connectionFailed(detail))
       return
     }
@@ -366,6 +379,15 @@ actor RealtimeSocketConnection {
   // MARK: - Test hooks
 
   var subscriberCount: Int { subscribers.count }
+
+  /// Whether a socket is held (open or connecting).
+  var hasSocket: Bool { handle != nil }
+
+  /// Feeds `detail` through the `clientEvent: .error` path of the current
+  /// socket, as the library would.
+  func simulateSocketError(_ detail: String) {
+    handleSocketError(detail, generation: generation)
+  }
 }
 
 // MARK: - Parser
