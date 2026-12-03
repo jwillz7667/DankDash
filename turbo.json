@@ -14,7 +14,9 @@
     "REDIS_URL",
     "LOG_LEVEL",
     "AUTH_SECRET",
-    "INTERNAL_API_BASE_URL"
+    "INTERNAL_API_BASE_URL",
+    "TEST_EXTERNAL_PG_ADMIN_URL",
+    "TEST_EXTERNAL_REDIS_URL"
   ],
   "tasks": {
     "build": {
