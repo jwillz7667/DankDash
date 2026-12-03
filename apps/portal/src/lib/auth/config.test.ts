@@ -6,7 +6,7 @@ import type {
   LoginSuccessResponse,
   UserRole,
 } from '../api/types.js';
-import { buildAuthConfig, MfaRequiredError } from './config.js';
+import { buildAuthConfig, MfaRequiredError, resolveSafeRedirect } from './config.js';
 
 interface CapturedFetchCall {
   readonly url: string;
@@ -277,21 +277,104 @@ describe('buildAuthConfig', () => {
     expect(result).toBeNull();
   });
 
-  it('authorize() rejects non-portal roles (customer, driver) outright', async () => {
-    const fetchImpl = vi.fn(
-      async () =>
-        new Response(JSON.stringify(buildSuccessResponse('customer', false)), { status: 200 }),
+  it('authorize() rejects a non-portal role with no staff memberships (C-6)', async () => {
+    const captured: CapturedFetchCall[] = [];
+    const fetchImpl = mockFetchByPath(
+      {
+        '/v1/auth/login': () =>
+          new Response(JSON.stringify(buildSuccessResponse('customer', false)), { status: 200 }),
+        '/v1/me/dispensaries': () =>
+          new Response(JSON.stringify(membershipsResponse()), { status: 200 }),
+      },
+      captured,
     );
     const config = buildAuthConfig({
       apiBaseUrl: 'https://api.test',
       authSecret: 'a'.repeat(32),
-      fetchImpl: fetchImpl as unknown as typeof fetch,
+      fetchImpl,
     });
     const result = await getAuthorize(config)(
       { mode: 'password', email: 'a@x.com', password: 'p' },
       new Request('https://portal.test/login'),
     );
     expect(result).toBeNull();
+  });
+
+  it('authorize() admits an invited customer and flags invite acceptance (C-6)', async () => {
+    const captured: CapturedFetchCall[] = [];
+    const fetchImpl = mockFetchByPath(
+      {
+        '/v1/auth/login': () =>
+          new Response(JSON.stringify(buildSuccessResponse('customer', false)), { status: 200 }),
+        '/v1/me/dispensaries': () =>
+          new Response(JSON.stringify(membershipsResponse(buildMembership({ acceptedAt: null }))), {
+            status: 200,
+          }),
+      },
+      captured,
+    );
+    const config = buildAuthConfig({
+      apiBaseUrl: 'https://api.test',
+      authSecret: 'a'.repeat(32),
+      fetchImpl,
+    });
+    const result = (await getAuthorize(config)(
+      { mode: 'password', email: 'a@x.com', password: 'p' },
+      new Request('https://portal.test/login'),
+    )) as Record<string, unknown> | null;
+    expect(result).toMatchObject({
+      role: 'customer',
+      mfaRequired: false,
+      inviteAcceptanceRequired: true,
+      pendingInviteCount: 1,
+      dispensaryId: null,
+      staffRole: null,
+    });
+  });
+
+  it('authorize() rejects a non-portal role when memberships cannot be loaded', async () => {
+    const captured: CapturedFetchCall[] = [];
+    const fetchImpl = mockFetchByPath(
+      {
+        '/v1/auth/login': () =>
+          new Response(JSON.stringify(buildSuccessResponse('customer', false)), { status: 200 }),
+        '/v1/me/dispensaries': () => new Response('{}', { status: 503 }),
+      },
+      captured,
+    );
+    const config = buildAuthConfig({
+      apiBaseUrl: 'https://api.test',
+      authSecret: 'a'.repeat(32),
+      fetchImpl,
+    });
+    const result = await getAuthorize(config)(
+      { mode: 'password', email: 'a@x.com', password: 'p' },
+      new Request('https://portal.test/login'),
+    );
+    expect(result).toBeNull();
+  });
+
+  it('authorize() trusts the API mfaEnrollmentRequired flag (C-5)', async () => {
+    const captured: CapturedFetchCall[] = [];
+    const login = { ...buildSuccessResponse('budtender', false), mfaEnrollmentRequired: true };
+    const fetchImpl = mockFetchByPath(
+      {
+        '/v1/auth/login': () => new Response(JSON.stringify(login), { status: 200 }),
+      },
+      captured,
+    );
+    const config = buildAuthConfig({
+      apiBaseUrl: 'https://api.test',
+      authSecret: 'a'.repeat(32),
+      fetchImpl,
+    });
+    const result = (await getAuthorize(config)(
+      { mode: 'password', email: 'a@x.com', password: 'p' },
+      new Request('https://portal.test/login'),
+    )) as Record<string, unknown> | null;
+    expect(result).toMatchObject({ mfaRequired: true, dispensaryId: null });
+    // Memberships are resolved after enrollment, not with an amr=pwd token.
+    expect(captured.map((c) => c.url)).toEqual(['https://api.test/v1/auth/login']);
   });
 
   it('authorize() returns null on malformed credential input', async () => {
@@ -668,5 +751,282 @@ describe('buildAuthConfig', () => {
     });
     expect(config.pages?.signIn).toBe('/login');
     expect(config.pages?.error).toBe('/login');
+  });
+});
+
+describe('resolveSafeRedirect (H-17)', () => {
+  const base = 'https://portal.dankdash.test';
+
+  it('keeps same-origin relative paths and absolute URLs', () => {
+    expect(resolveSafeRedirect('/orders', base)).toBe(`${base}/orders`);
+    expect(resolveSafeRedirect(`${base}/payouts?x=1`, base)).toBe(`${base}/payouts?x=1`);
+  });
+
+  it.each(['https://evil.example/', '//evil.example', '/\\evil.example', 'javascript:alert(1)'])(
+    'sends %j to the dashboard instead',
+    (url) => {
+      expect(resolveSafeRedirect(url, base)).toBe(`${base}/dashboard`);
+    },
+  );
+});
+
+async function callJwtUpdate(
+  config: ReturnType<typeof buildAuthConfig>,
+  token: Record<string, unknown>,
+  session: unknown,
+): Promise<Record<string, unknown>> {
+  const jwt = config.callbacks?.jwt;
+  if (jwt === undefined) throw new Error('jwt callback not configured');
+  const result = await (
+    jwt as unknown as (args: {
+      token: Record<string, unknown>;
+      trigger: 'update';
+      session: unknown;
+    }) => Promise<unknown>
+  )({ token, trigger: 'update', session });
+  return result as Record<string, unknown>;
+}
+
+function meResponse(overrides: Record<string, unknown> = {}): Response {
+  return new Response(
+    JSON.stringify({
+      id: 'u-1',
+      email: 'avery@dankdash.com',
+      firstName: 'Avery',
+      lastName: 'Stone',
+      role: 'manager',
+      kycVerified: true,
+      mfaEnabled: true,
+      ...overrides,
+    }),
+    { status: 200 },
+  );
+}
+
+const NEW_TOKENS = {
+  accessToken: 'access-otp',
+  refreshToken: 'refresh-otp',
+  accessTokenExpiresAt: '2099-01-01T00:15:00Z',
+  refreshTokenExpiresAt: '2099-01-15T00:00:00Z',
+};
+
+describe('session callback (H-18)', () => {
+  it('never copies API tokens into the browser-visible session', () => {
+    const config = buildAuthConfig({ apiBaseUrl: 'https://api.test', authSecret: 'a'.repeat(32) });
+    const sessionCb = config.callbacks?.session as unknown as (args: {
+      session: Record<string, unknown>;
+      token: Record<string, unknown>;
+    }) => Record<string, unknown>;
+    const out = sessionCb({ session: { expires: 'x' }, token: buildJwtToken() });
+    const json = JSON.stringify(out);
+    expect(out).not.toHaveProperty('accessToken');
+    expect(out).not.toHaveProperty('refreshToken');
+    expect(json).not.toContain('access-stale');
+    expect(json).not.toContain('refresh-1');
+    expect(out).toMatchObject({ mfaRequired: false, inviteAcceptanceRequired: false });
+  });
+});
+
+describe('events.signOut (L-8)', () => {
+  function signOutWith(fetchImpl: typeof fetch): (m: { token: unknown }) => Promise<void> {
+    const config = buildAuthConfig({
+      apiBaseUrl: 'https://api.test',
+      authSecret: 'a'.repeat(32),
+      fetchImpl,
+    });
+    return config.events?.signOut as unknown as (m: { token: unknown }) => Promise<void>;
+  }
+
+  it('revokes the API refresh token with the access token as bearer', async () => {
+    const captured: CapturedFetchCall[] = [];
+    const fetchImpl = mockFetchByPath(
+      { '/v1/auth/logout': () => new Response(null, { status: 204 }) },
+      captured,
+    );
+    await signOutWith(fetchImpl)({
+      token: buildJwtToken({
+        accessToken: 'access-live',
+        accessTokenExpiresAt: '2099-01-01T00:15:00Z',
+      }),
+    });
+    expect(captured).toHaveLength(1);
+    expect(captured[0]?.url).toBe('https://api.test/v1/auth/logout');
+    expect(captured[0]?.method).toBe('POST');
+    expect(captured[0]?.headers['Authorization']).toBe('Bearer access-live');
+    expect(captured[0]?.body).toEqual({ refreshToken: 'refresh-1' });
+  });
+
+  it('refreshes an expired access token first, then logs out with the new pair', async () => {
+    const captured: CapturedFetchCall[] = [];
+    const fetchImpl = mockFetchByPath(
+      {
+        '/v1/auth/refresh': () =>
+          new Response(
+            JSON.stringify({
+              tokens: {
+                accessToken: 'access-signout',
+                refreshToken: 'refresh-signout',
+                accessTokenExpiresAt: '2099-01-01T00:15:00Z',
+                refreshTokenExpiresAt: '2099-01-15T00:00:00Z',
+                tokenType: 'Bearer',
+              },
+            }),
+            { status: 200 },
+          ),
+        '/v1/auth/logout': () => new Response(null, { status: 204 }),
+      },
+      captured,
+    );
+    await signOutWith(fetchImpl)({ token: buildJwtToken({ refreshToken: 'refresh-expired-at' }) });
+    expect(captured.map((c) => c.url)).toEqual([
+      'https://api.test/v1/auth/refresh',
+      'https://api.test/v1/auth/logout',
+    ]);
+    expect(captured[0]?.body).toEqual({ refreshToken: 'refresh-expired-at' });
+    expect(captured[1]?.headers['Authorization']).toBe('Bearer access-signout');
+    expect(captured[1]?.body).toEqual({ refreshToken: 'refresh-signout' });
+  });
+
+  it('skips the logout call when the API already rejects the refresh token', async () => {
+    const captured: CapturedFetchCall[] = [];
+    const fetchImpl = mockFetchByPath(
+      {
+        '/v1/auth/refresh': () =>
+          new Response(JSON.stringify({ code: 'INVALID_REFRESH_TOKEN', message: 'revoked' }), {
+            status: 401,
+          }),
+      },
+      captured,
+    );
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await expect(
+      signOutWith(fetchImpl)({ token: buildJwtToken({ refreshToken: 'refresh-dead' }) }),
+    ).resolves.toBeUndefined();
+    expect(captured.map((c) => c.url)).toEqual(['https://api.test/v1/auth/refresh']);
+    infoSpy.mockRestore();
+    warnSpy.mockRestore();
+  });
+
+  it('logs (does not throw) when revocation fails', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const fetchImpl = vi.fn(async () => {
+      throw new TypeError('network down');
+    }) as unknown as typeof fetch;
+    const config = buildAuthConfig({
+      apiBaseUrl: 'https://api.test',
+      authSecret: 'a'.repeat(32),
+      fetchImpl,
+    });
+    const signOut = config.events?.signOut as unknown as (m: { token: unknown }) => Promise<void>;
+    await expect(signOut({ token: buildJwtToken() })).resolves.toBeUndefined();
+    expect(String(errorSpy.mock.calls[0]?.[0])).toContain('could not revoke');
+    errorSpy.mockRestore();
+  });
+});
+
+describe('jwt update trigger (C-5 / C-6)', () => {
+  it('ignores a browser-forged update that tries to clear mfaRequired', async () => {
+    const fetchImpl = vi.fn() as unknown as typeof fetch;
+    const config = buildAuthConfig({
+      apiBaseUrl: 'https://api.test',
+      authSecret: 'a'.repeat(32),
+      fetchImpl,
+    });
+    const token = buildJwtToken({ mfaRequired: true, mfaEnabled: false });
+    const out = await callJwtUpdate(config, token, {
+      mfaRequired: false,
+      user: { mfaEnabled: true },
+    });
+    expect(out.mfaRequired).toBe(true);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it('adopts enrollment tokens once /v1/me confirms the same user', async () => {
+    const captured: CapturedFetchCall[] = [];
+    const fetchImpl = mockFetchByPath(
+      {
+        '/v1/me': () => meResponse({ mfaEnabled: true }),
+        '/v1/me/dispensaries': () =>
+          new Response(JSON.stringify(membershipsResponse(buildMembership())), { status: 200 }),
+      },
+      captured,
+    );
+    const config = buildAuthConfig({
+      apiBaseUrl: 'https://api.test',
+      authSecret: 'a'.repeat(32),
+      fetchImpl,
+    });
+    const out = await callJwtUpdate(
+      config,
+      buildJwtToken({ mfaRequired: true, mfaEnabled: false }),
+      { portalUpdate: { kind: 'adopt', tokens: NEW_TOKENS } },
+    );
+    expect(out).toMatchObject({
+      accessToken: 'access-otp',
+      refreshToken: 'refresh-otp',
+      mfaRequired: false,
+      mfaEnabled: true,
+      dispensaryId: '01935f3d-0000-7000-8000-0000000000d1',
+      staffRole: 'manager',
+    });
+    expect(captured[0]?.headers['Authorization']).toBe('Bearer access-otp');
+  });
+
+  it('refuses tokens that belong to another user', async () => {
+    const captured: CapturedFetchCall[] = [];
+    const fetchImpl = mockFetchByPath({ '/v1/me': () => meResponse({ id: 'u-evil' }) }, captured);
+    const config = buildAuthConfig({
+      apiBaseUrl: 'https://api.test',
+      authSecret: 'a'.repeat(32),
+      fetchImpl,
+    });
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const out = await callJwtUpdate(config, buildJwtToken({ mfaRequired: true }), {
+      portalUpdate: { kind: 'adopt', tokens: NEW_TOKENS },
+    });
+    errorSpy.mockRestore();
+    expect(out.accessToken).toBe('access-stale');
+    expect(out.mfaRequired).toBe(true);
+  });
+
+  it('reload rotates the refresh token and picks up a promoted role', async () => {
+    const captured: CapturedFetchCall[] = [];
+    const fetchImpl = mockFetchByPath(
+      {
+        '/v1/auth/refresh': () =>
+          new Response(JSON.stringify({ tokens: { ...NEW_TOKENS, tokenType: 'Bearer' } }), {
+            status: 200,
+          }),
+        // Accepted a manager invite as a customer → promoted, not enrolled.
+        '/v1/me': () => meResponse({ role: 'manager', mfaEnabled: false }),
+      },
+      captured,
+    );
+    const config = buildAuthConfig({
+      apiBaseUrl: 'https://api.test',
+      authSecret: 'a'.repeat(32),
+      fetchImpl,
+    });
+    const out = await callJwtUpdate(
+      config,
+      buildJwtToken({
+        role: 'customer',
+        mfaEnabled: false,
+        inviteAcceptanceRequired: true,
+        refreshToken: 'refresh-reload',
+      }),
+      { portalUpdate: { kind: 'reload' } },
+    );
+    expect(out).toMatchObject({
+      role: 'manager',
+      mfaRequired: true,
+      inviteAcceptanceRequired: false,
+      accessToken: 'access-otp',
+    });
+    expect(captured.map((c) => c.url)).toEqual([
+      'https://api.test/v1/auth/refresh',
+      'https://api.test/v1/me',
+    ]);
   });
 });

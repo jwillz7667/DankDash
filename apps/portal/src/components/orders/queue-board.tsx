@@ -68,7 +68,6 @@ const ALL_DRAGGABLE_STATUSES: ReadonlySet<OrderStatus> = new Set<OrderStatus>([
 
 export interface QueueBoardRealtimeConfig {
   readonly url: string;
-  readonly token: string;
   readonly dispensaryId?: string;
 }
 
@@ -192,7 +191,6 @@ export function QueueBoard({
 
   const { status } = useRealtimeOrders({
     url: realtime?.url ?? '',
-    token: realtime?.token ?? '',
     ...(realtime?.dispensaryId !== undefined ? { dispensaryId: realtime.dispensaryId } : {}),
     enabled: realtime !== undefined,
     onCreated: handleCreated,

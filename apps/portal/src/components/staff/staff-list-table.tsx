@@ -12,11 +12,14 @@
  */
 import { Users } from 'lucide-react';
 import { useCallback, useMemo, useState, type ReactNode } from 'react';
+import { createLogger } from '../../lib/log.js';
 import { staffStatus } from '../../lib/staff/format.js';
 import { InviteStaffForm } from './invite-staff-form.js';
 import { StaffRow } from './staff-row.js';
 import type { VendorStaffMember, VendorStaffRole } from '../../lib/api/vendor-staff.js';
 import type { VendorStaffActions } from '../../lib/staff/staff-actions.js';
+
+const log = createLogger('staff-list-table');
 
 export interface StaffListTableProps {
   readonly initialStaff: readonly VendorStaffMember[];
@@ -38,9 +41,18 @@ export function StaffListTable({
   );
   const canAssignOwner = currentStaffRole === 'owner';
 
-  const handleInvited = useCallback((member: VendorStaffMember): void => {
-    setStaff((prev) => mergeOrInsert(prev, member));
-  }, []);
+  // The invite endpoint answers 202 with no row (no account-existence
+  // oracle), so the roster is re-listed to show the pending invitee.
+  const handleInvited = useCallback((): void => {
+    actions.list().then(
+      (next) => {
+        setStaff([...next].sort(compareStaff));
+      },
+      (error: unknown) => {
+        log.warn('could not refresh the staff roster after an invite', { error });
+      },
+    );
+  }, [actions]);
 
   const handlePatched = useCallback((member: VendorStaffMember): void => {
     setStaff((prev) => mergeOrInsert(prev, member));

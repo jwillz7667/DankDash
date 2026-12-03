@@ -41,6 +41,16 @@ export const metadata: Metadata = {
   },
 };
 
+/**
+ * Every page renders per request: the Content-Security-Policy carries a
+ * per-request script nonce (set by middleware, L-8), and Next can only
+ * stamp that nonce on its scripts when the page is rendered dynamically.
+ * A statically prerendered page would ship nonce-less scripts that the
+ * policy blocks. The portal is fully authenticated, so nothing here was
+ * cacheable anyway.
+ */
+export const dynamic = 'force-dynamic';
+
 export const viewport: Viewport = {
   themeColor: '#FFFFFF',
 };

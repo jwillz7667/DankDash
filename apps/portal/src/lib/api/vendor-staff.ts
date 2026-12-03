@@ -40,6 +40,17 @@ export interface InviteStaffInput {
   readonly role: VendorStaffRole;
 }
 
+/**
+ * `POST /v1/vendor/staff` → 202 for every well-formed invite, whether or
+ * not the email has an account (contracts doc "Staff provisioning": no
+ * existence oracle). The roster row appears on the next list call.
+ */
+export interface InviteStaffResult {
+  readonly status: 'invited';
+  readonly email: string;
+  readonly role: VendorStaffRole;
+}
+
 export interface PatchStaffInput {
   readonly role: VendorStaffRole;
 }
@@ -51,8 +62,8 @@ export async function listVendorStaff(client: ApiClient): Promise<VendorStaffLis
 export async function inviteVendorStaff(
   client: ApiClient,
   body: InviteStaffInput,
-): Promise<VendorStaffMember> {
-  return client.request<VendorStaffMember>('/v1/vendor/staff', {
+): Promise<InviteStaffResult> {
+  return client.request<InviteStaffResult>('/v1/vendor/staff', {
     method: 'POST',
     body,
   });

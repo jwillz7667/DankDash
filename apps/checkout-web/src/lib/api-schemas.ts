@@ -19,6 +19,12 @@ export const exchangeResponseSchema = z.object({
   expiresInSeconds: z.number().int().positive(),
   cartId: z.string().uuid(),
   deliveryAddressId: z.string().uuid(),
+  /**
+   * Tip the customer picked in the app (contracts doc "Checkout handoff
+   * tip", M-31); null when none was handed off. Defaulted so an API that
+   * predates the field still parses.
+   */
+  driverTipCents: z.number().int().nullable().default(null),
 });
 export type ExchangeResponse = z.infer<typeof exchangeResponseSchema>;
 
@@ -94,6 +100,16 @@ export const checkoutResponseSchema = z.object({
   }),
 });
 export type CheckoutResult = z.infer<typeof checkoutResponseSchema>;
+
+/** `GET /v1/orders/:id` — only the fields the confirmation page shows. */
+export const customerOrderSchema = z.object({
+  order: z.object({
+    id: z.string().uuid(),
+    shortCode: z.string(),
+    totalCents: z.number().int().nonnegative(),
+  }),
+});
+export type CustomerOrder = z.infer<typeof customerOrderSchema>;
 
 /** The DankDash error envelope (openapi-excerpt.yaml). */
 export const errorEnvelopeSchema = z.object({

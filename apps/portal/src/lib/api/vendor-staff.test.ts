@@ -95,14 +95,15 @@ describe('listVendorStaff', () => {
 
 describe('inviteVendorStaff', () => {
   it('POSTs /v1/vendor/staff with email + role', async () => {
-    const { client, captured } = newClient(201, SAMPLE_MEMBER);
+    const accepted = { status: 'invited', email: 'invitee@example.com', role: 'budtender' };
+    const { client, captured } = newClient(202, accepted);
 
     const result = await inviteVendorStaff(client, {
       email: 'invitee@example.com',
       role: 'budtender',
     });
 
-    expect(result).toEqual(SAMPLE_MEMBER);
+    expect(result).toEqual(accepted);
     expect(captured[0]?.method).toBe('POST');
     expect(captured[0]?.url).toBe('https://api.test/v1/vendor/staff');
     expect(JSON.parse(captured[0]!.body!)).toEqual({

@@ -1,5 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
-import { exchangeHandoff, getCart, placeCheckout, validateCart, type FetchLike } from './api.js';
+import {
+  exchangeHandoff,
+  getCart,
+  getOrder,
+  placeCheckout,
+  validateCart,
+  type FetchLike,
+} from './api.js';
 import { CheckoutError } from './errors.js';
 
 const BASE = 'http://api.test';
@@ -193,5 +200,41 @@ describe('placeCheckout', () => {
         { fetchImpl, baseUrl: BASE },
       ),
     ).rejects.toMatchObject({ code: 'CHECKOUT_FAILED', status: 422 });
+  });
+});
+
+describe('exchangeHandoff tip (M-31)', () => {
+  it('surfaces the handed-off driverTipCents, defaulting to null', async () => {
+    const withTip = recorder(json({ ...EXCHANGE_OK, driverTipCents: 700 }));
+    expect(
+      (await exchangeHandoff('h', { fetchImpl: withTip.fetchImpl, baseUrl: BASE })).driverTipCents,
+    ).toBe(700);
+    const without = recorder(json(EXCHANGE_OK));
+    expect(
+      (await exchangeHandoff('h', { fetchImpl: without.fetchImpl, baseUrl: BASE })).driverTipCents,
+    ).toBeNull();
+  });
+});
+
+describe('getOrder (L-9 confirmation)', () => {
+  it('GETs the order with the bearer token and parses code + total', async () => {
+    const orderId = '00000000-0000-0000-0000-0000000000f1';
+    const { fetchImpl, calls } = recorder(
+      json({
+        order: { id: orderId, shortCode: 'ABC-123', totalCents: 4321, status: 'placed' },
+        events: [],
+      }),
+    );
+    const result = await getOrder(orderId, 'tok', { fetchImpl, baseUrl: BASE });
+    expect(result.order).toEqual({ id: orderId, shortCode: 'ABC-123', totalCents: 4321 });
+    expect(calls[0]?.url).toBe(`${BASE}/v1/orders/${orderId}`);
+    expect((calls[0]?.init.headers as Record<string, string>)['authorization']).toBe('Bearer tok');
+  });
+
+  it('maps a failure to ORDER_UNAVAILABLE', async () => {
+    const { fetchImpl } = recorder(json({ error: { code: 'NOT_FOUND', message: 'x' } }, 404));
+    await expect(
+      getOrder('00000000-0000-0000-0000-0000000000f1', 'tok', { fetchImpl, baseUrl: BASE }),
+    ).rejects.toMatchObject({ code: 'ORDER_UNAVAILABLE', status: 404 });
   });
 });

@@ -11,14 +11,11 @@ export const metadata: Metadata = {
 };
 
 /**
- * Post-login MFA gate. Two cases reach this page:
- *
- *   1. The user is `manager`/`owner`/`admin` and hasn't enrolled yet.
- *      We surface enrollment instructions and a "I've enrolled, take me
- *      back" button.
- *
- *   2. The user already enrolled but the session was minted before
- *      this requirement existed. Same UI — enroll, refresh, proceed.
+ * Post-login MFA enrollment gate (C-5). Privileged roles (manager, owner,
+ * admin, superadmin) without MFA land here after sign-in; the API refuses
+ * every other route for their password-only session. `TwoFactorPanel`
+ * walks them through password re-entry, QR scan and code confirmation,
+ * and the confirm handler swaps the new session in server-side.
  *
  * Unauthenticated visitors bounce to /login. Authenticated visitors
  * who do NOT have `mfaRequired` are bounced to /dashboard.
@@ -47,9 +44,10 @@ export default async function TwoFactorPage(): Promise<ReactNode> {
             Add two-factor authentication
           </h1>
           <p className="text-sm text-muted">
-            Manager and owner accounts must complete enrollment before continuing. Your account
+            Manager, owner and admin accounts must turn on two-factor authentication before
+            continuing. Your account
             <span className="font-medium text-secondary"> ({session.user.email}) </span>
-            has not yet enrolled.
+            has not enrolled yet.
           </p>
         </header>
         <TwoFactorPanel email={session.user.email} />

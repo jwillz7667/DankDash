@@ -4,6 +4,19 @@ import { useEffect, useRef } from 'react';
 import { type ReactNode } from 'react';
 
 /**
+ * L-9: the hand-off JWT is removed from the address bar (and so from
+ * history, bookmarks and anything that later reads `location`) before the
+ * form submits. The token lives on only in the hidden field the action
+ * consumes.
+ */
+export function stripHandoffFromLocation(win: Pick<Window, 'location' | 'history'>): void {
+  const url = new URL(win.location.href);
+  if (!url.searchParams.has('handoff')) return;
+  url.searchParams.delete('handoff');
+  win.history.replaceState(win.history.state, '', `${url.pathname}${url.search}${url.hash}`);
+}
+
+/**
  * Auto-submits the hand-off exchange once on mount, with a visible button as
  * the progressive-enhancement fallback when JS is unavailable. The exchange
  * itself is the server action (`startCheckout`) — this only triggers it. The
@@ -23,6 +36,7 @@ export function StartForm({
   useEffect(() => {
     if (submitted.current) return;
     submitted.current = true;
+    stripHandoffFromLocation(window);
     formRef.current?.requestSubmit();
   }, []);
 

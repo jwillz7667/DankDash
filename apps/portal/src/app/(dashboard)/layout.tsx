@@ -25,6 +25,9 @@ export default async function DashboardLayout({
   if (session.mfaRequired) {
     redirect('/two-factor');
   }
+  if (session.inviteAcceptanceRequired) {
+    redirect('/invitations');
+  }
 
   return (
     <div className="flex h-screen overflow-hidden bg-surface">
@@ -34,6 +37,8 @@ export default async function DashboardLayout({
           email={session.user.email}
           displayName={session.user.name ?? null}
           role={session.user.role}
+          {...(session.dispensaryName !== null ? { dispensaryName: session.dispensaryName } : {})}
+          pendingInviteCount={session.pendingInviteCount}
         />
         <main className="scrollbar-slim flex-1 overflow-auto bg-surface-muted/40 px-8 py-8">
           {children}

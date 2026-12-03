@@ -1,92 +1,53 @@
 /**
- * Edge middleware — gates every authenticated route on a valid session
- * cookie. Auth.js v5 exposes `auth()` as a middleware factory that
- * decodes the encrypted JWT and surfaces it on `req.auth`.
+ * Edge middleware — gates every route on a valid session cookie, rotates
+ * the API tokens at most once per request (forwarding the rotated cookie
+ * to the downstream handler), and sets the per-request nonce CSP.
  *
- *   - `/login` and `/two-factor` are public (with one caveat: a
- *     fully-authenticated user landing on `/login` is bounced to
- *     `/dashboard` so the back button doesn't sit on the form).
+ *   - `/login` is public (a signed-in user landing there is bounced to
+ *     `/dashboard`, or to the step they still owe).
  *   - `/api/auth/*` is always passthrough — Auth.js owns those.
  *   - Everything else requires a session. Without one we redirect to
  *     `/login?callbackUrl=<requested-path>`.
  *   - A session whose `mfaRequired` is true can only see `/two-factor`
- *     and the sign-out routes. Trying to reach anything else
- *     redirects to `/two-factor`.
- *   - A `RefreshAccessTokenError` on the session (the refresh token died)
- *     clears the cookie and forces a clean re-login — INCLUDING on
- *     `/login` itself, where it renders the form in place rather than
- *     bouncing to `/dashboard`. See `routeRequest` for why that branch
- *     order matters.
+ *     and the enrollment route handlers (C-5).
+ *   - A session with only pending staff invites can only see
+ *     `/invitations` (C-6).
+ *   - A `RefreshAccessTokenError` clears the cookie and forces re-login.
  *
  * The routing graph is the pure `routeRequest` in
- * `lib/auth/middleware-routing` (unit-tested without NextAuth); this
- * file decodes the session and applies the decision to a NextResponse.
- * The matcher excludes static assets so we don't pay the JWT decode for
- * every favicon hit.
+ * `lib/auth/middleware-routing`; the request/response plumbing lives in
+ * `lib/auth/middleware-handler` (both unit-tested). This file only wires
+ * env into them.
  */
-import { NextResponse } from 'next/server';
-import NextAuth from 'next-auth';
+import { type NextRequest, type NextResponse } from 'next/server';
 import { resolveAuthConfig } from './lib/auth/config.js';
-import { routeRequest, SESSION_COOKIE_NAMES } from './lib/auth/middleware-routing.js';
+import { createPortalMiddleware } from './lib/auth/middleware-handler.js';
+import { loadPublicEnv } from './lib/env.js';
 
-const { auth } = NextAuth(resolveAuthConfig());
+const publicEnv = loadPublicEnv();
 
-export default auth((req) => {
-  const { nextUrl } = req;
-  const path = nextUrl.pathname;
-
-  // Auth.js owns its own routes — never gate them.
-  if (path.startsWith('/api/auth/')) {
-    return NextResponse.next();
-  }
-
-  const decision = routeRequest({ path, session: req.auth });
-
-  let response: NextResponse;
-  if (decision.kind === 'next') {
-    response = NextResponse.next();
-  } else {
-    const target = new URL(decision.to, nextUrl);
-    if (decision.callbackUrl !== undefined) {
-      target.searchParams.set('callbackUrl', decision.callbackUrl);
-    }
-    response = NextResponse.redirect(target);
-  }
-
-  if (decision.clearSession === true) {
-    clearSessionCookies(response);
-  }
-
-  return response;
+const handler = createPortalMiddleware({
+  authConfig: resolveAuthConfig(),
+  csp: {
+    realtimeUrl: publicEnv.NEXT_PUBLIC_REALTIME_URL,
+    ...(publicEnv.NEXT_PUBLIC_R2_PUBLIC_BASE_URL !== undefined
+      ? { imageBaseUrl: publicEnv.NEXT_PUBLIC_R2_PUBLIC_BASE_URL }
+      : {}),
+    isDevelopment: process.env.NODE_ENV === 'development',
+  },
 });
 
-/**
- * Expire every session-cookie variant. The deletion Set-Cookie must
- * carry `Secure` for the `__Secure-`-prefixed names — browsers reject a
- * Set-Cookie for a `__Secure-` cookie that lacks the attribute, so a
- * bare `cookies.delete(name)` silently fails to clear it (the original
- * cause of the un-clearable dead-session redirect loop). We set an
- * expired value with matching attributes instead.
- */
-function clearSessionCookies(response: NextResponse): void {
-  for (const name of SESSION_COOKIE_NAMES) {
-    response.cookies.set(name, '', {
-      path: '/',
-      maxAge: 0,
-      httpOnly: true,
-      sameSite: 'lax',
-      secure: name.startsWith('__Secure-'),
-    });
-  }
+export default function middleware(req: NextRequest): Promise<NextResponse> {
+  return handler(req);
 }
 
 /**
- * Skip middleware on static assets and the Next.js internals; otherwise
- * apply it everywhere. The matcher exclusion is the recommended
- * Next.js pattern (see https://nextjs.org/docs/app/building-your-application/routing/middleware#matcher).
+ * Skip middleware only for real static files: Next's build output and
+ * image optimizer, and the files that actually exist under `public/`
+ * (`favicon.ico`, `robots.txt`, `brand/*`). The previous matcher skipped
+ * ANY path ending in an image extension (e.g. `/orders/x.png`), which let
+ * such paths reach route handlers without the session gate (L-8).
  */
 export const config = {
-  matcher: [
-    '/((?!_next/static|_next/image|favicon.ico|robots.txt|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)',
-  ],
+  matcher: ['/((?!_next/static/|_next/image|favicon\\.ico$|robots\\.txt$|brand/).*)'],
 };

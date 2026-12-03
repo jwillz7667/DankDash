@@ -56,6 +56,22 @@ describe('LoginForm', () => {
     expect(refresh).toHaveBeenCalledTimes(1);
   });
 
+  it.each(['javascript:alert(document.cookie)', '//evil.example/phish', '/\\evil.example'])(
+    'never navigates to an unsafe callbackUrl %j (H-17)',
+    async (callbackUrl) => {
+      signIn.mockResolvedValue({ ok: true, error: undefined });
+      const user = userEvent.setup();
+      render(<LoginForm callbackUrl={callbackUrl} initialError={null} />);
+
+      await user.type(screen.getByLabelText('Email'), 'avery@dankdash.com');
+      await user.type(screen.getByLabelText('Password'), 'super-secret');
+      await user.click(screen.getByRole('button', { name: 'Continue' }));
+
+      expect(replace).toHaveBeenCalledWith('/dashboard');
+      expect(replace).not.toHaveBeenCalledWith(callbackUrl);
+    },
+  );
+
   it('moves to the MFA step only when the API signals mfa_required', async () => {
     signIn.mockResolvedValueOnce({ error: 'CredentialsSignin', code: 'mfa_required', ok: false });
     const user = userEvent.setup();

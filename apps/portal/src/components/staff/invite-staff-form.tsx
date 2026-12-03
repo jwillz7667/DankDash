@@ -22,15 +22,15 @@ import { Input } from '../ui/input.js';
 import { Label } from '../ui/label.js';
 import type {
   InviteStaffInput,
-  VendorStaffMember,
+  InviteStaffResult,
   VendorStaffRole,
 } from '../../lib/api/vendor-staff.js';
 
 export interface InviteStaffFormProps {
   /** Server-action proxy that POSTs /v1/vendor/staff. */
-  readonly onInvite: (input: InviteStaffInput) => Promise<VendorStaffMember>;
-  /** Parent merges the new (or resurrected) row into its snapshot. */
-  readonly onInvited: (member: VendorStaffMember) => void;
+  readonly onInvite: (input: InviteStaffInput) => Promise<InviteStaffResult>;
+  /** Parent re-lists the roster (the 202 carries no row). */
+  readonly onInvited: () => void;
   /** When false, the `owner` choice is hidden from the role select. */
   readonly canAssignOwner: boolean;
 }
@@ -62,8 +62,8 @@ export function InviteStaffForm({
       }
       setBusy(true);
       try {
-        const member = await onInvite({ email: trimmed, role });
-        onInvited(member);
+        await onInvite({ email: trimmed, role });
+        onInvited();
         setEmail('');
         setRole('budtender');
         setSuccess(`Invite sent to ${trimmed}.`);

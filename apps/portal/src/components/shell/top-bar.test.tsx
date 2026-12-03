@@ -45,6 +45,18 @@ describe('TopBar', () => {
     expect(screen.getByText('North Loop')).toBeInTheDocument();
   });
 
+  it('links to pending invitations when there are any (C-6)', () => {
+    const { rerender } = render(
+      <TopBar email="a@x.com" displayName="Avery" role="manager" pendingInviteCount={2} />,
+    );
+    expect(screen.getByRole('link', { name: /2 pending invitations/u })).toHaveAttribute(
+      'href',
+      '/invitations',
+    );
+    rerender(<TopBar email="a@x.com" displayName="Avery" role="manager" pendingInviteCount={0} />);
+    expect(screen.queryByRole('link', { name: /pending invitation/u })).not.toBeInTheDocument();
+  });
+
   it('falls back to email when no display name is provided', () => {
     render(<TopBar email="avery@dankdash.com" displayName={null} role="owner" />);
     expect(screen.getByText('avery@dankdash.com')).toBeInTheDocument();

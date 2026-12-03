@@ -61,6 +61,14 @@ export interface LoginSuccessResponse {
   readonly status: 'authenticated';
   readonly user: UserSummary;
   readonly tokens: TokenPair;
+  /**
+   * Contracts doc "Auth and MFA": true when a privileged role has not
+   * enrolled in MFA. The tokens then carry `amr: ['pwd']` and only the
+   * enrollment allowlist works until `/v1/auth/mfa/confirm` succeeds.
+   * Optional so an API that predates the flag still parses; the portal
+   * falls back to `requiresMfa(role) && !mfaEnabled`.
+   */
+  readonly mfaEnrollmentRequired?: boolean;
 }
 
 export interface LoginMfaRequiredResponse {
@@ -73,6 +81,43 @@ export type LoginResponse = LoginSuccessResponse | LoginMfaRequiredResponse;
 
 export interface RefreshResponse {
   readonly tokens: TokenPair;
+}
+
+/** `GET /v1/me` (subset the portal reads). */
+export interface MeResponse {
+  readonly id: string;
+  readonly email: string;
+  readonly firstName: string | null;
+  readonly lastName: string | null;
+  readonly role: UserRole;
+  readonly kycVerified: boolean;
+  readonly mfaEnabled: boolean;
+}
+
+/** `POST /v1/auth/mfa/setup` → 200 (contracts doc). */
+export interface MfaSetupResponse {
+  readonly otpauthUrl: string;
+  readonly secretBase32: string;
+  readonly expiresAt: string;
+}
+
+/** `POST /v1/auth/mfa/confirm` → 200. The calling session is revoked. */
+export interface MfaConfirmResponse {
+  readonly user: UserSummary;
+  readonly tokens: TokenPair;
+}
+
+/** `POST /v1/auth/socket-ticket` → 200. 60s JWT, `aud: 'dankdash.socket'`. */
+export interface SocketTicketResponse {
+  readonly ticket: string;
+  readonly expiresAt: string;
+}
+
+/** `POST /v1/me/dispensaries/:dispensaryId/accept-invite` → 200. */
+export interface AcceptInviteResponse {
+  readonly dispensaryId: string;
+  readonly staffRole: StaffRole;
+  readonly acceptedAt: string;
 }
 
 /**
@@ -88,6 +133,10 @@ export interface RefreshResponse {
  *     so the first accepted row is also the primary store.
  */
 export interface DispensaryMembership {
+  /** Contracts-doc name for `id` (same value); sent by newer APIs. */
+  readonly dispensaryId?: string;
+  /** Contracts-doc name for `displayName` (same value). */
+  readonly dispensaryName?: string;
   readonly id: string;
   readonly displayName: string;
   readonly staffRole: StaffRole;

@@ -24,7 +24,8 @@
  * NOTE: Next.js 15 server-action files restrict top-level exports to
  * async functions. Helpers and error types live in `actions-errors.ts`.
  */
-import { buildServerApiClient } from '../api/server-client.js';
+import { parseActionInput, vendorActionClient } from '../actions/guard.js';
+import { IdSchema, ReasonSchema } from '../actions/schemas.js';
 import {
   acceptVendorOrder,
   getVendorOrder,
@@ -41,15 +42,13 @@ import { NoDispensaryContextError } from './actions-errors.js';
 import type { ApiClient } from '../api/client.js';
 
 async function authedClient(): Promise<ApiClient> {
-  const ctx = await buildServerApiClient();
-  if (ctx?.dispensary == null) {
-    throw new NoDispensaryContextError();
-  }
-  return ctx.client;
+  return vendorActionClient({
+    noContextError: () => new NoDispensaryContextError(),
+  });
 }
 
 export async function fetchVendorOrderAction(orderId: string): Promise<VendorOrderDetail> {
-  return getVendorOrder(await authedClient(), orderId);
+  return getVendorOrder(await authedClient(), parseActionInput(IdSchema, orderId, 'orderId'));
 }
 
 /**
@@ -64,24 +63,34 @@ export async function listActiveVendorQueueAction(): Promise<ListVendorQueueResu
 }
 
 export async function acceptVendorOrderAction(orderId: string): Promise<TransitionResponse> {
-  return acceptVendorOrder(await authedClient(), orderId);
+  return acceptVendorOrder(await authedClient(), parseActionInput(IdSchema, orderId, 'orderId'));
 }
 
 export async function rejectVendorOrderAction(
   orderId: string,
   reason: string,
 ): Promise<TransitionResponse> {
-  return rejectVendorOrder(await authedClient(), orderId, reason);
+  return rejectVendorOrder(
+    await authedClient(),
+    parseActionInput(IdSchema, orderId, 'orderId'),
+    parseActionInput(ReasonSchema, reason, 'reason'),
+  );
 }
 
 export async function markVendorOrderPreppedAction(orderId: string): Promise<TransitionResponse> {
-  return markVendorOrderPrepped(await authedClient(), orderId);
+  return markVendorOrderPrepped(
+    await authedClient(),
+    parseActionInput(IdSchema, orderId, 'orderId'),
+  );
 }
 
 export async function markVendorOrderReadyAction(orderId: string): Promise<TransitionResponse> {
-  return markVendorOrderReady(await authedClient(), orderId);
+  return markVendorOrderReady(await authedClient(), parseActionInput(IdSchema, orderId, 'orderId'));
 }
 
 export async function markVendorOrderHandoffAction(orderId: string): Promise<TransitionResponse> {
-  return markVendorOrderHandoff(await authedClient(), orderId);
+  return markVendorOrderHandoff(
+    await authedClient(),
+    parseActionInput(IdSchema, orderId, 'orderId'),
+  );
 }

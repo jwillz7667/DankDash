@@ -16,7 +16,13 @@
  * NOTE: Next.js 15 server-action files restrict top-level exports to
  * async functions. Helpers and error types live in `actions-errors.ts`.
  */
-import { buildServerApiClient } from '../api/server-client.js';
+import { parseActionInput, vendorActionClient } from '../actions/guard.js';
+import {
+  CreateMenuItemInputSchema,
+  IdSchema,
+  ImageContentTypeSchema,
+  PatchVendorListingInputSchema,
+} from '../actions/schemas.js';
 import {
   createMenuItem,
   deleteVendorListing,
@@ -36,11 +42,9 @@ import { NoDispensaryContextError } from './actions-errors.js';
 import type { ApiClient } from '../api/client.js';
 
 async function authedClient(): Promise<ApiClient> {
-  const ctx = await buildServerApiClient();
-  if (ctx?.dispensary == null) {
-    throw new NoDispensaryContextError();
-  }
-  return ctx.client;
+  return vendorActionClient({
+    noContextError: () => new NoDispensaryContextError(),
+  });
 }
 
 export async function listVendorListingsAction(): Promise<readonly VendorListingWithProduct[]> {
@@ -52,11 +56,18 @@ export async function patchVendorListingAction(
   listingId: string,
   patch: PatchVendorListingInput,
 ): Promise<VendorListing> {
-  return patchVendorListing(await authedClient(), listingId, patch);
+  return patchVendorListing(
+    await authedClient(),
+    parseActionInput(IdSchema, listingId, 'listingId'),
+    parseActionInput(PatchVendorListingInputSchema, patch, 'patch'),
+  );
 }
 
 export async function deleteVendorListingAction(listingId: string): Promise<void> {
-  return deleteVendorListing(await authedClient(), listingId);
+  return deleteVendorListing(
+    await authedClient(),
+    parseActionInput(IdSchema, listingId, 'listingId'),
+  );
 }
 
 export async function triggerVendorListingsSyncAction(): Promise<SyncVendorListingsResult> {
@@ -66,11 +77,17 @@ export async function triggerVendorListingsSyncAction(): Promise<SyncVendorListi
 export async function requestListingImageUploadAction(
   contentType: UploadableListingImageType,
 ): Promise<ListingImageUploadTicket> {
-  return requestListingImageUpload(await authedClient(), contentType);
+  return requestListingImageUpload(
+    await authedClient(),
+    parseActionInput(ImageContentTypeSchema, contentType, 'contentType'),
+  );
 }
 
 export async function createMenuItemAction(
   input: CreateMenuItemInput,
 ): Promise<VendorListingWithProduct> {
-  return createMenuItem(await authedClient(), input);
+  return createMenuItem(
+    await authedClient(),
+    parseActionInput(CreateMenuItemInputSchema, input, 'input'),
+  );
 }

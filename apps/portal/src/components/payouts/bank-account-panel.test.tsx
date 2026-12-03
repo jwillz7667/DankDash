@@ -45,9 +45,9 @@ describe('BankAccountPanel', () => {
     expect(screen.getByRole('button', { name: /relink bank account/i })).toBeInTheDocument();
   });
 
-  it('starts a link session with the current origin and redirects to the hosted URL', async () => {
-    const startLink = vi.fn((returnUrl: string): Promise<StartDispensaryBankLinkResult> => {
-      expect(returnUrl).toBe(`${window.location.origin}/payouts`);
+  it('starts a link session without sending a return URL and redirects to the hosted URL', async () => {
+    const startLink = vi.fn((...args: unknown[]): Promise<StartDispensaryBankLinkResult> => {
+      expect(args).toEqual([]);
       return Promise.resolve(SESSION);
     });
     render(<BankAccountPanel linked={false} actions={makeActions({ startLink })} />);

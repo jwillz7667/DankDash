@@ -10,6 +10,7 @@
  * to America/Chicago; we project that back onto the window's calendar
  * days so the x-axis stays in date order, not day-of-week order.
  */
+import { DateTime } from 'luxon';
 import { useMemo, type ReactNode } from 'react';
 import {
   Area,
@@ -21,6 +22,7 @@ import {
   YAxis,
 } from 'recharts';
 import { formatCompactMoney, formatMoney } from '../../lib/analytics/format.js';
+import { ANALYTICS_TIMEZONE } from '../../lib/analytics/window.js';
 import { type HourlyBucket } from '../../lib/api/vendor-analytics.js';
 
 interface TooltipPayloadEntry {
@@ -71,7 +73,7 @@ interface DailyPoint {
  * tolerate the smoothing and emit a chart where the trend direction
  * stays correct even if individual days are averaged.
  */
-function bucketByDay(
+export function bucketByDay(
   from: string,
   to: string,
   hourly: readonly HourlyBucket[],
@@ -94,27 +96,38 @@ function bucketByDay(
   }
   // Count how many calendar days of each DOW fall inside the window so
   // we average rather than overweighting the totals at every occurrence.
-  const dayMs = 24 * 60 * 60 * 1000;
+  // Days are walked in America/Chicago (L-15) — the API's dayOfWeek
+  // buckets are store-local, and a fixed 24h stride would drift by an
+  // hour across a DST transition.
+  const days: DateTime[] = [];
+  const end = DateTime.fromMillis(toMs, { zone: ANALYTICS_TIMEZONE });
+  for (
+    let day = DateTime.fromMillis(fromMs, { zone: ANALYTICS_TIMEZONE }).startOf('day');
+    day < end;
+    day = day.plus({ days: 1 })
+  ) {
+    days.push(day);
+  }
   const dayCountByDow = new Map<number, number>();
-  for (let ts = fromMs; ts < toMs; ts += dayMs) {
-    const dow = new Date(ts).getUTCDay();
+  for (const day of days) {
+    const dow = day.weekday % 7; // luxon: Mon=1..Sun=7 → JS: Sun=0..Sat=6
     dayCountByDow.set(dow, (dayCountByDow.get(dow) ?? 0) + 1);
   }
   const points: DailyPoint[] = [];
   const formatter = new Intl.DateTimeFormat('en-US', {
     month: 'short',
     day: 'numeric',
-    timeZone: 'UTC',
+    timeZone: ANALYTICS_TIMEZONE,
   });
-  for (let ts = fromMs; ts < toMs; ts += dayMs) {
-    const date = new Date(ts);
-    const dow = date.getUTCDay();
+  for (const day of days) {
+    const date = day.toJSDate();
+    const dow = day.weekday % 7;
     const totals = totalsByDow.get(dow);
     const occurrences = dayCountByDow.get(dow) ?? 1;
     const revenueCents = totals ? Math.floor(totals.revenueCents / occurrences) : 0;
     const orderCount = totals ? Math.floor(totals.orderCount / occurrences) : 0;
     points.push({
-      date: date.toISOString().slice(0, 10),
+      date: day.toISODate() ?? date.toISOString().slice(0, 10),
       label: formatter.format(date),
       revenueCents,
       orderCount,

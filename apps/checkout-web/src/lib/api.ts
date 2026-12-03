@@ -11,15 +11,20 @@ import {
   cartSchema,
   checkoutResponseSchema,
   complianceSchema,
+  customerOrderSchema,
   errorEnvelopeSchema,
   exchangeResponseSchema,
   type Cart,
   type CheckoutResult,
   type Compliance,
+  type CustomerOrder,
   type ExchangeResponse,
 } from './api-schemas.js';
 import { apiBaseUrl } from './env.js';
 import { CheckoutError, type CheckoutErrorCode } from './errors.js';
+import { createLogger } from './log.js';
+
+const log = createLogger('api');
 
 export type FetchLike = typeof fetch;
 
@@ -46,7 +51,8 @@ async function readEnvelope(res: Response): Promise<{ code: string; message: str
   try {
     const parsed = errorEnvelopeSchema.safeParse(await res.json());
     return parsed.success ? parsed.data.error : null;
-  } catch {
+  } catch (error) {
+    log.warn('API error response was not JSON', { status: res.status, error });
     return null;
   }
 }
@@ -125,6 +131,20 @@ export async function exchangeHandoff(
     },
   );
   return parseOr(exchangeResponseSchema, json);
+}
+
+/** Read a placed order (confirmation page; L-9). */
+export async function getOrder(
+  orderId: string,
+  token: string,
+  options: ApiClientOptions = {},
+): Promise<CustomerOrder> {
+  const json = await request(
+    options,
+    { method: 'GET', path: `/v1/orders/${encodeURIComponent(orderId)}`, token },
+    { code: 'ORDER_UNAVAILABLE', userMessage: 'We couldn’t load your order details.' },
+  );
+  return parseOr(customerOrderSchema, json);
 }
 
 /** Read the cart for display. */

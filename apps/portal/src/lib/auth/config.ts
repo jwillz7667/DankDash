@@ -28,29 +28,56 @@
  *   that session. A *transient* failure (network, 5xx, 429) leaves the
  *   token untouched so a later request can retry.
  *
- * - **Portal role gate.** A user logging in with a `customer` or
- *   `driver` role is rejected here (not just in middleware) — the
- *   credentials provider returns null which Auth.js translates into a
- *   `CredentialsSignin` error.
+ * - **Portal entry gate (C-6).** Portal roles sign in normally. Any
+ *   other role (an invited `customer`) is admitted only when it holds at
+ *   least one staff membership, accepted or pending; a user with only
+ *   pending invites gets `inviteAcceptanceRequired` and middleware keeps
+ *   them on `/invitations` until they accept one.
  *
  * - **2FA enforcement** for `manager` / `owner` / `admin` is delegated
  *   to middleware (since the cookie is already minted by the time we
  *   get here). The session carries `mfaRequired: boolean` so middleware
- *   can force a redirect to `/two-factor` until the second factor lands.
+ *   can force a redirect to `/two-factor` until enrollment completes
+ *   (C-5). The API is authoritative: it flags `mfaEnrollmentRequired`
+ *   and refuses everything but the enrollment allowlist until then.
+ *
+ * - **Server-side session updates.** After MFA enrollment or an invite
+ *   acceptance the session must change (new tokens, new role). Route
+ *   handlers call `unstable_update` with a `portalUpdate` request; the
+ *   `jwt` callback applies it only after the API confirms it (`GET
+ *   /v1/me` with the adopted access token must name the same user, or a
+ *   forced refresh succeeds). A forged `update()` from the browser can
+ *   therefore never upgrade a session: it either carries tokens the
+ *   attacker already holds for the same user, or does nothing.
+ *
+ * - **Tokens never reach the browser (H-18).** The `session` callback
+ *   omits access and refresh tokens; server code reads them from the
+ *   encrypted cookie via `lib/auth/session-token.ts`.
+ *
+ * - **Sign-out revokes the API session (L-8).** `events.signOut` posts the
+ *   refresh token to `/v1/auth/logout` with the access token as bearer
+ *   (refreshing first if it has expired); failures are logged.
  */
 import { CredentialsSignin } from '@auth/core/errors';
+import { type JWT } from '@auth/core/jwt';
 import { type NextAuthConfig } from 'next-auth';
 import Credentials from 'next-auth/providers/credentials';
+import { z } from 'zod';
 import { ApiClient, ApiError } from '../api/client.js';
 import {
   isPortalRole,
   requiresMfa,
   type DispensaryMembership,
   type LoginResponse,
+  type MeResponse,
   type StaffRole,
   type UserRole,
 } from '../api/types.js';
 import { loadPublicEnv, loadServerEnv, resolveApiBaseUrl } from '../env.js';
+import { createLogger } from '../log.js';
+import { DEFAULT_CALLBACK_PATH, isSafeCallbackPath } from './callback-url.js';
+
+const log = createLogger('auth');
 
 /**
  * Thrown from `authorize()` when the API responds `mfa_required`. Auth.js
@@ -83,6 +110,8 @@ interface AuthorizedPortalUser {
   readonly accessTokenExpiresAt: string;
   readonly refreshTokenExpiresAt: string;
   readonly mfaRequired: boolean;
+  readonly inviteAcceptanceRequired: boolean;
+  readonly pendingInviteCount: number;
   readonly dispensaryId: string | null;
   readonly dispensaryName: string | null;
   readonly staffRole: StaffRole | null;
@@ -122,6 +151,9 @@ export function buildAuthConfig(options: BuildAuthConfigOptions): NextAuthConfig
 
   return {
     secret: authSecret,
+    // Explicit so the middleware's direct `Auth()` session call resolves
+    // the same action URL next-auth would (see lib/auth/middleware-handler).
+    basePath: '/api/auth',
     session: { strategy: 'jwt', maxAge: SESSION_MAX_AGE_SECONDS },
     pages: {
       signIn: '/login',
@@ -172,21 +204,25 @@ export function buildAuthConfig(options: BuildAuthConfigOptions): NextAuthConfig
           }
 
           const { user, tokens } = response;
-          if (!isPortalRole(user.role)) {
+          const portalRole = isPortalRole(user.role);
+          // The API flag is authoritative; the role check covers an API
+          // that predates it.
+          const mfaRequired =
+            response.mfaEnrollmentRequired === true || (requiresMfa(user.role) && !user.mfaEnabled);
+
+          // Memberships decide both the dispensary context and, for a
+          // non-portal role, whether the user may enter at all (C-6). An
+          // unenrolled privileged user resolves them after enrollment.
+          const memberships =
+            mfaRequired && portalRole
+              ? null
+              : await fetchMemberships(apiBaseUrl, tokens.accessToken, fetchImpl);
+          if (!portalRole && (memberships === null || memberships.length === 0)) {
             return null;
           }
+          const context = deriveMembershipContext(user.role, memberships);
 
           const fullName = composeName(user.firstName, user.lastName);
-          const mfaRequired = requiresMfa(user.role) && !user.mfaEnabled;
-          // Only resolve dispensary context once the user is past MFA
-          // gating — fetching memberships before the second factor would
-          // burn an access token that the middleware is about to gate
-          // behind /two-factor anyway. The fetch is fail-open: a network
-          // failure leaves dispensaryId null and the dashboard renders a
-          // "context unavailable" affordance rather than blocking sign-in.
-          const membership = mfaRequired
-            ? null
-            : await resolveActiveDispensary(apiBaseUrl, tokens.accessToken, fetchImpl);
           const authorized: AuthorizedPortalUser = {
             id: user.id,
             email: user.email,
@@ -199,9 +235,7 @@ export function buildAuthConfig(options: BuildAuthConfigOptions): NextAuthConfig
             accessTokenExpiresAt: tokens.accessTokenExpiresAt,
             refreshTokenExpiresAt: tokens.refreshTokenExpiresAt,
             mfaRequired,
-            dispensaryId: membership?.id ?? null,
-            dispensaryName: membership?.displayName ?? null,
-            staffRole: membership?.staffRole ?? null,
+            ...context,
           };
           // Cast to the framework's `User` — our extras ride along
           // into the jwt callback's `user` parameter, where we narrow
@@ -211,7 +245,15 @@ export function buildAuthConfig(options: BuildAuthConfigOptions): NextAuthConfig
       }),
     ],
     callbacks: {
-      async jwt({ token, user, trigger }) {
+      /**
+       * Every Auth.js-driven redirect (signIn/signOut with `redirectTo`)
+       * stays on the portal origin (H-17). Relative paths must pass the
+       * same single-leading-slash rule as the login form's callbackUrl.
+       */
+      redirect({ url, baseUrl }) {
+        return resolveSafeRedirect(url, baseUrl);
+      },
+      async jwt({ token, user, trigger, session }) {
         if (trigger === 'signIn' || trigger === 'signUp') {
           // First-leg sign-in: `user` is the object authorize() returned.
           // Auth.js v5 types `user` as always-defined here, but the
@@ -229,6 +271,8 @@ export function buildAuthConfig(options: BuildAuthConfigOptions): NextAuthConfig
           token.accessTokenExpiresAt = portalUser.accessTokenExpiresAt;
           token.refreshTokenExpiresAt = portalUser.refreshTokenExpiresAt;
           token.mfaRequired = portalUser.mfaRequired;
+          token.inviteAcceptanceRequired = portalUser.inviteAcceptanceRequired;
+          token.pendingInviteCount = portalUser.pendingInviteCount;
           token.dispensaryId = portalUser.dispensaryId;
           token.dispensaryName = portalUser.dispensaryName;
           token.staffRole = portalUser.staffRole;
@@ -237,11 +281,13 @@ export function buildAuthConfig(options: BuildAuthConfigOptions): NextAuthConfig
         }
 
         if (trigger === 'update') {
-          // A server action signaled the session changed (e.g. user
-          // just enrolled in 2FA). Let next render through; the
-          // consumer that called update() already wrote the new
-          // fields onto the token.
-          return token;
+          // Only a well-formed `portalUpdate` is acted on, and only after
+          // the API vouches for it (see applyPortalSessionUpdate). Any
+          // other payload (e.g. a browser POST to /api/auth/session trying
+          // to flip `mfaRequired`) leaves the token untouched.
+          const request = parsePortalSessionUpdate(session);
+          if (request === null) return token;
+          return applyPortalSessionUpdate(token, request, apiBaseUrl, fetchImpl);
         }
 
         if (token.error === 'RefreshAccessTokenError') {
@@ -293,11 +339,12 @@ export function buildAuthConfig(options: BuildAuthConfigOptions): NextAuthConfig
           // it to null to satisfy the intersection.
           emailVerified: null,
         };
-        session.accessToken = token.accessToken;
-        session.refreshToken = token.refreshToken;
-        session.accessTokenExpiresAt = token.accessTokenExpiresAt;
-        session.refreshTokenExpiresAt = token.refreshTokenExpiresAt;
+        // H-18: no accessToken / refreshToken here. This object is what
+        // GET /api/auth/session returns to browser JavaScript.
         session.mfaRequired = token.mfaRequired;
+        // Cookies minted before C-6 lack these fields.
+        session.inviteAcceptanceRequired = token.inviteAcceptanceRequired === true;
+        session.pendingInviteCount = token.pendingInviteCount ?? 0;
         session.dispensaryId = token.dispensaryId;
         session.dispensaryName = token.dispensaryName;
         session.staffRole = token.staffRole;
@@ -307,7 +354,228 @@ export function buildAuthConfig(options: BuildAuthConfigOptions): NextAuthConfig
         return session;
       },
     },
+    events: {
+      async signOut(message) {
+        const token = 'token' in message ? message.token : null;
+        if (token === null || typeof token.refreshToken !== 'string') return;
+        await revokeApiSession(token, apiBaseUrl, fetchImpl);
+      },
+    },
   };
+}
+
+/**
+ * L-8: signing out of the portal must end the API session too, or the
+ * refresh token in the discarded cookie stays usable for 14 days.
+ *
+ * `/v1/auth/logout` sits behind the API's JWT guard, so the call carries
+ * the session's access token. When that token is expired (or about to
+ * be), the refresh token is rotated first and the logout goes out with
+ * the new pair; logging out with the new refresh token revokes the same
+ * session. A refresh the API rejects means the session is already dead,
+ * so there is nothing left to revoke. Failures are logged (the cookie is
+ * cleared regardless).
+ */
+async function revokeApiSession(
+  token: JWT,
+  apiBaseUrl: string,
+  fetchImpl?: typeof fetch,
+): Promise<void> {
+  let accessToken = token.accessToken;
+  let refreshToken = token.refreshToken;
+  if (typeof accessToken !== 'string' || isAccessTokenExpiringSoon(token.accessTokenExpiresAt)) {
+    const outcome = await refreshAccessTokenOnce(refreshToken, apiBaseUrl, fetchImpl);
+    if (outcome.status === 'rejected') {
+      log.info('sign-out skipped API revocation: the refresh token is already invalid', {
+        userId: token.userId,
+      });
+      return;
+    }
+    if (outcome.status === 'transient') {
+      log.error('sign-out could not revoke the API session: refresh before logout failed', {
+        userId: token.userId,
+      });
+      return;
+    }
+    accessToken = outcome.tokens.accessToken;
+    refreshToken = outcome.tokens.refreshToken;
+  }
+  const client = new ApiClient({
+    baseUrl: apiBaseUrl,
+    accessToken,
+    ...(fetchImpl !== undefined ? { fetchImpl } : {}),
+  });
+  try {
+    await client.logout(refreshToken);
+  } catch (error) {
+    log.error('sign-out could not revoke the API session', { error });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Membership context (C-6)
+// ---------------------------------------------------------------------------
+
+interface MembershipContext {
+  readonly inviteAcceptanceRequired: boolean;
+  readonly pendingInviteCount: number;
+  readonly dispensaryId: string | null;
+  readonly dispensaryName: string | null;
+  readonly staffRole: StaffRole | null;
+}
+
+const PLATFORM_ADMIN_ROLES: ReadonlySet<UserRole> = new Set<UserRole>(['admin', 'superadmin']);
+
+/**
+ * The first accepted membership is the active dispensary (the API orders
+ * by `joinedAt`). Pending invites never become the active context; a
+ * non-admin user whose memberships are all pending must accept one first.
+ * `memberships === null` means "not fetched" (MFA pending) or "fetch
+ * failed": no context, no forced invite screen.
+ */
+export function deriveMembershipContext(
+  role: UserRole,
+  memberships: readonly DispensaryMembership[] | null,
+): MembershipContext {
+  if (memberships === null) {
+    return {
+      inviteAcceptanceRequired: false,
+      pendingInviteCount: 0,
+      dispensaryId: null,
+      dispensaryName: null,
+      staffRole: null,
+    };
+  }
+  const active = memberships.find((m) => m.acceptedAt !== null) ?? null;
+  const pendingInviteCount = memberships.filter((m) => m.acceptedAt === null).length;
+  return {
+    inviteAcceptanceRequired:
+      active === null && pendingInviteCount > 0 && !PLATFORM_ADMIN_ROLES.has(role),
+    pendingInviteCount,
+    dispensaryId: active === null ? null : (active.dispensaryId ?? active.id),
+    dispensaryName: active === null ? null : (active.dispensaryName ?? active.displayName),
+    staffRole: active?.staffRole ?? null,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Server-side session updates (C-5 enrollment, C-6 invite acceptance)
+// ---------------------------------------------------------------------------
+
+const AdoptTokensSchema = z
+  .object({
+    accessToken: z.string().min(1),
+    refreshToken: z.string().min(1),
+    accessTokenExpiresAt: z.string().min(1),
+    refreshTokenExpiresAt: z.string().min(1),
+  })
+  .strip();
+
+const PortalSessionUpdateSchema = z.discriminatedUnion('kind', [
+  /** Swap in the token pair returned by /v1/auth/mfa/confirm. */
+  z.object({ kind: z.literal('adopt'), tokens: AdoptTokensSchema }),
+  /** Rotate the current refresh token and re-read role + memberships. */
+  z.object({ kind: z.literal('reload') }),
+]);
+
+export type PortalSessionUpdate = z.infer<typeof PortalSessionUpdateSchema>;
+
+function parsePortalSessionUpdate(payload: unknown): PortalSessionUpdate | null {
+  if (typeof payload !== 'object' || payload === null) return null;
+  const parsed = PortalSessionUpdateSchema.safeParse(
+    (payload as Record<string, unknown>)['portalUpdate'],
+  );
+  return parsed.success ? parsed.data : null;
+}
+
+/**
+ * Apply a `portalUpdate`. Fails closed: whenever the API cannot vouch for
+ * the change, the token is returned unchanged (and the event logged).
+ */
+async function applyPortalSessionUpdate(
+  token: JWT,
+  request: PortalSessionUpdate,
+  apiBaseUrl: string,
+  fetchImpl?: typeof fetch,
+): Promise<JWT> {
+  let tokens: {
+    accessToken: string;
+    refreshToken: string;
+    accessTokenExpiresAt: string;
+    refreshTokenExpiresAt: string;
+  };
+  if (request.kind === 'adopt') {
+    tokens = request.tokens;
+  } else {
+    const outcome = await refreshAccessTokenOnce(token.refreshToken, apiBaseUrl, fetchImpl);
+    if (outcome.status === 'rejected') {
+      token.error = 'RefreshAccessTokenError';
+      return token;
+    }
+    if (outcome.status === 'transient') {
+      log.warn('session reload deferred: refresh failed transiently', { userId: token.userId });
+      return token;
+    }
+    tokens = outcome.tokens;
+  }
+
+  let me: MeResponse;
+  try {
+    me = await new ApiClient({
+      baseUrl: apiBaseUrl,
+      accessToken: tokens.accessToken,
+      ...(fetchImpl !== undefined ? { fetchImpl } : {}),
+    }).me();
+  } catch (error) {
+    log.warn('session update rejected: /v1/me failed for the new tokens', {
+      kind: request.kind,
+      userId: token.userId,
+      error,
+    });
+    return token;
+  }
+  if (me.id !== token.userId) {
+    log.error('session update rejected: tokens belong to a different user', {
+      kind: request.kind,
+      userId: token.userId,
+    });
+    return token;
+  }
+
+  const mfaRequired = requiresMfa(me.role) && !me.mfaEnabled;
+  const memberships = mfaRequired
+    ? null
+    : await fetchMemberships(apiBaseUrl, tokens.accessToken, fetchImpl);
+  const context = deriveMembershipContext(me.role, memberships);
+
+  token.accessToken = tokens.accessToken;
+  token.refreshToken = tokens.refreshToken;
+  token.accessTokenExpiresAt = tokens.accessTokenExpiresAt;
+  token.refreshTokenExpiresAt = tokens.refreshTokenExpiresAt;
+  token.role = me.role;
+  token.mfaEnabled = me.mfaEnabled;
+  token.kycVerified = me.kycVerified;
+  token.name = composeName(me.firstName, me.lastName);
+  token.mfaRequired = mfaRequired;
+  token.inviteAcceptanceRequired = context.inviteAcceptanceRequired;
+  token.pendingInviteCount = context.pendingInviteCount;
+  token.dispensaryId = context.dispensaryId;
+  token.dispensaryName = context.dispensaryName;
+  token.staffRole = context.staffRole;
+  delete token.error;
+  return token;
+}
+
+/** Exported for tests: the Auth.js `redirect` callback body. */
+export function resolveSafeRedirect(url: string, baseUrl: string): string {
+  if (isSafeCallbackPath(url)) return `${baseUrl}${url}`;
+  if (URL.canParse(url) && URL.canParse(baseUrl)) {
+    const target = new URL(url);
+    if (target.origin === new URL(baseUrl).origin && isSafeCallbackPath(target.pathname)) {
+      return target.toString();
+    }
+  }
+  return `${baseUrl}${DEFAULT_CALLBACK_PATH}`;
 }
 
 function parseCredentials(raw: unknown): CredentialsInput | null {
@@ -387,34 +655,34 @@ function refreshAccessTokenOnce(
 }
 
 /**
- * Pick the active dispensary context for a freshly signed-in user.
+ * `GET /v1/me/dispensaries` with the given bearer token. The endpoint is
+ * user-scoped (no `X-Dispensary-Id`) and lists pending invites too.
  *
- * Calls `GET /v1/me/dispensaries` with the bearer token from the login
- * response. The portal does not request `X-Dispensary-Id` for this call
- * (the endpoint is user-scoped, not vendor-scoped). The first accepted
- * membership wins — the API already orders by `joinedAt` ascending so
- * the most-tenured store floats first; pending invites (acceptedAt =
- * null) are skipped so the dashboard never silently lands on an
- * unaccepted store.
- *
- * Fail-open: any error (network, 5xx, parse) returns null. The dashboard
- * surfaces a "no dispensary context" state and vendor endpoints 403
- * until the user retries or accepts an invite.
+ * Fail-open for sign-in: any error (network, 5xx, parse) is logged and
+ * returns null, so the dashboard renders its "no dispensary context"
+ * state instead of blocking sign-in. A non-portal role with a null result
+ * is still refused entry by `authorize`.
  */
-async function resolveActiveDispensary(
+async function fetchMemberships(
   apiBaseUrl: string,
   accessToken: string,
   fetchImpl?: typeof fetch,
-): Promise<DispensaryMembership | null> {
+): Promise<readonly DispensaryMembership[] | null> {
   const client = new ApiClient({
     baseUrl: apiBaseUrl,
     accessToken,
     ...(fetchImpl !== undefined ? { fetchImpl } : {}),
   });
   try {
-    const { memberships } = await client.listMyDispensaries();
-    return memberships.find((m) => m.acceptedAt !== null) ?? null;
-  } catch {
+    const response = await client.listMyDispensaries();
+    const list: unknown = response.memberships;
+    if (!Array.isArray(list)) {
+      log.error('dispensary memberships response is malformed');
+      return null;
+    }
+    return response.memberships;
+  } catch (error) {
+    log.warn('could not load dispensary memberships', { error });
     return null;
   }
 }
@@ -444,8 +712,13 @@ async function refreshAccessToken(
     // 429 is the refresh endpoint's own rate limit — the token may be
     // perfectly valid, so it must not be treated as a rejection.
     if (err instanceof ApiError && err.status >= 400 && err.status < 500 && err.status !== 429) {
+      log.warn('refresh token rejected by the API; session must re-login', {
+        status: err.status,
+        code: err.code,
+      });
       return { status: 'rejected' };
     }
+    log.warn('refresh failed transiently; keeping the session', { error: err });
     return { status: 'transient' };
   }
 }

@@ -22,6 +22,12 @@
 import type { StaffRole, UserRole } from '../api/types.js';
 
 declare module 'next-auth' {
+  /**
+   * What `auth()` and `GET /api/auth/session` return. **No API tokens**
+   * (H-18): Auth.js serves this object as JSON to any same-origin script,
+   * so the access and refresh tokens stay on the encrypted JWT cookie and
+   * server code reads them through `lib/auth/session-token.ts`.
+   */
   interface Session {
     user: {
       id: string;
@@ -31,11 +37,14 @@ declare module 'next-auth' {
       mfaEnabled: boolean;
       kycVerified: boolean;
     };
-    accessToken: string;
-    refreshToken: string;
-    accessTokenExpiresAt: string;
-    refreshTokenExpiresAt: string;
     mfaRequired: boolean;
+    /**
+     * True when the user holds staff invites but no accepted membership
+     * (C-6). Middleware confines such sessions to `/invitations`.
+     */
+    inviteAcceptanceRequired: boolean;
+    /** Pending (not yet accepted) staff invites at sign-in / last reload. */
+    pendingInviteCount: number;
     /**
      * Active dispensary context resolved at sign-in. Null when the user
      * holds no accepted memberships (e.g. a global admin without store
@@ -51,6 +60,7 @@ declare module 'next-auth' {
 }
 
 declare module '@auth/core/jwt' {
+  /** Server-only: lives in the encrypted session cookie, never sent to JS. */
   interface JWT {
     userId: string;
     role: UserRole;
@@ -61,6 +71,10 @@ declare module '@auth/core/jwt' {
     accessTokenExpiresAt: string;
     refreshTokenExpiresAt: string;
     mfaRequired: boolean;
+    /** Optional: cookies minted before C-6 do not carry it. */
+    inviteAcceptanceRequired?: boolean;
+    /** Optional: cookies minted before C-6 do not carry it. */
+    pendingInviteCount?: number;
     dispensaryId: string | null;
     dispensaryName: string | null;
     staffRole: StaffRole | null;

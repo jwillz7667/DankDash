@@ -2,9 +2,18 @@
  * Socket.io client wrapper for the vendor portal.
  *
  *   - Connects to the realtime service's `/vendor` namespace.
- *   - Auth via the JWT in the handshake (`auth.token`) — same shape the
- *     iOS and driver clients use, so the realtime service has one
- *     verification path.
+ *   - Auth via a short-lived socket ticket in the handshake
+ *     (`auth.token`, H-18). The browser never holds an API access token:
+ *     `getToken` fetches a fresh 60-second ticket from the portal's
+ *     `/api/portal/realtime/ticket` route on **every** connect and
+ *     reconnect (Socket.io calls the `auth` function per attempt), so a
+ *     reconnect after the access token's lifetime still authenticates.
+ *   - The realtime service disconnects a socket when its token or session
+ *     expires and rejects stale handshakes. Socket.io does not
+ *     auto-reconnect after a server-initiated disconnect or a middleware
+ *     rejection, so this client reconnects itself with backoff, unless
+ *     the ticket route said the session is gone (401/403), in which case
+ *     it stays in `error` and the polling fallback takes over.
  *   - Auto-reconnect with exponential backoff is provided by the
  *     underlying `socket.io-client`; we tune the cap to 30s so a long
  *     server outage doesn't make the portal cold-start a slow connect.
@@ -21,6 +30,10 @@
  */
 import { DomainError, type ErrorDetails } from '@dankdash/types';
 import { io, type Socket } from 'socket.io-client';
+import { createLogger } from '../log.js';
+import { isFatalTicketError } from './ticket.js';
+
+const log = createLogger('realtime');
 
 /**
  * Programmer-error guard. Raised when callers invoke `on()` before
@@ -118,7 +131,11 @@ export type StatusListener = (status: RealtimeStatus) => void;
 
 export interface RealtimeClientOptions {
   readonly url: string;
-  readonly token: string;
+  /**
+   * Returns a fresh handshake credential. Called on every connection
+   * attempt, so it must not cache. Production passes `fetchSocketTicket`.
+   */
+  readonly getToken: () => Promise<string>;
   readonly dispensaryId?: string;
   /**
    * Test seam — production injects nothing; tests inject a stub that
@@ -134,9 +151,18 @@ export interface RealtimeClientOptions {
   readonly reconnectionDelayMax?: number;
 }
 
+interface HandshakeAuth {
+  token: string;
+  dispensaryId?: string;
+}
+
 export class RealtimeClient {
   private socket: Socket | null = null;
   private status: RealtimeStatus = 'idle';
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private manualReconnectAttempts = 0;
+  /** Set when the ticket route says the session is gone; stops reconnects. */
+  private authFatal = false;
   private readonly statusListeners = new Set<StatusListener>();
   private readonly options: Readonly<Omit<RealtimeClientOptions, 'socketFactory'>>;
   private readonly factory: typeof io;
@@ -163,30 +189,85 @@ export class RealtimeClient {
       reconnectionDelay: 500,
       reconnectionDelayMax: this.options.reconnectionDelayMax ?? 30_000,
       timeout: 10_000,
-      auth: {
-        token: this.options.token,
-        ...(this.options.dispensaryId !== undefined
-          ? { dispensaryId: this.options.dispensaryId }
-          : {}),
+      // A function, not an object: Socket.io calls it on every connection
+      // attempt, so each (re)connect carries a freshly minted ticket.
+      auth: (cb: (data: HandshakeAuth) => void): void => {
+        this.resolveHandshakeAuth().then(cb, (error: unknown) => {
+          log.error('realtime handshake auth failed unexpectedly', { error });
+          cb(this.handshakeAuth(''));
+        });
       },
     });
 
     socket.on('connect', () => {
+      this.manualReconnectAttempts = 0;
       this.setStatus('connected');
     });
-    socket.on('disconnect', () => {
+    socket.on('disconnect', (reason: unknown) => {
       this.setStatus('disconnected');
+      // Server-side disconnects (token/session expiry, staff removal) are
+      // not retried by Socket.io itself.
+      if (reason === 'io server disconnect') {
+        this.scheduleManualReconnect();
+      }
     });
     socket.on('connect_error', () => {
       this.setStatus('error');
+      // `active` is false when the server middleware rejected the
+      // handshake; Socket.io will not retry that on its own.
+      if (!socket.active) {
+        this.scheduleManualReconnect();
+      }
     });
 
     this.socket = socket;
   }
 
+  private handshakeAuth(token: string): HandshakeAuth {
+    return {
+      token,
+      ...(this.options.dispensaryId !== undefined
+        ? { dispensaryId: this.options.dispensaryId }
+        : {}),
+    };
+  }
+
+  private async resolveHandshakeAuth(): Promise<HandshakeAuth> {
+    try {
+      const token = await this.options.getToken();
+      this.authFatal = false;
+      return this.handshakeAuth(token);
+    } catch (error) {
+      this.authFatal = isFatalTicketError(error);
+      log.warn('realtime ticket unavailable', { error, fatal: this.authFatal });
+      // An empty token makes the server reject the handshake, which
+      // surfaces as connect_error and drives the reconnect policy.
+      return this.handshakeAuth('');
+    }
+  }
+
+  private scheduleManualReconnect(): void {
+    const socket = this.socket;
+    if (socket === null || this.reconnectTimer !== null || this.authFatal) return;
+    const cap = this.options.reconnectionDelayMax ?? 30_000;
+    const delay = Math.min(cap, 500 * 2 ** this.manualReconnectAttempts);
+    this.manualReconnectAttempts += 1;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.socket === socket) {
+        this.setStatus('connecting');
+        socket.connect();
+      }
+    }, delay);
+  }
+
   disconnect(): void {
     const socket = this.socket;
     if (socket === null) return;
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     socket.removeAllListeners();
     socket.disconnect();
     this.socket = null;

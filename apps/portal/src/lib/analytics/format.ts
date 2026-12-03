@@ -4,6 +4,8 @@
  * trend lines under each KPI, and a heatmap-cell tone scale that maps
  * a normalized 0..1 value to a Tailwind moss tint.
  */
+import { DateTime } from 'luxon';
+import { ANALYTICS_TIMEZONE } from './window.js';
 
 const COMPACT_MONEY = new Intl.NumberFormat('en-US', {
   style: 'currency',
@@ -117,28 +119,30 @@ export function hourLabel(hour: number): string {
 
 /**
  * ISO timestamp → "May 13" / "May 13 2025" when the year differs from
- * the current one. Used in the "window" subline under the KPIs.
+ * the current one. Used in the "window" subline under the KPIs. Dates
+ * are rendered in America/Chicago (L-15) so a window of Chicago
+ * midnights reads as the vendor's own business days.
  */
 export function formatWindowLabel(from: string, to: string, now: Date = new Date()): string {
-  const fromDate = new Date(from);
-  const toDate = new Date(to);
+  const fromDate = DateTime.fromISO(from, { zone: ANALYTICS_TIMEZONE });
   // `to` is exclusive; render the inclusive end (subtract 1ms).
-  const inclusiveTo = new Date(toDate.getTime() - 1);
-  const sameYear = fromDate.getUTCFullYear() === inclusiveTo.getUTCFullYear();
-  const sameAsCurrentYear = inclusiveTo.getUTCFullYear() === now.getUTCFullYear();
+  const inclusiveTo = DateTime.fromISO(to, { zone: ANALYTICS_TIMEZONE }).minus({ milliseconds: 1 });
+  const current = DateTime.fromJSDate(now, { zone: ANALYTICS_TIMEZONE });
+  const sameYear = fromDate.year === inclusiveTo.year;
+  const sameAsCurrentYear = inclusiveTo.year === current.year;
   const fromFmt = new Intl.DateTimeFormat('en-US', {
     month: 'short',
     day: 'numeric',
     ...(sameYear ? {} : { year: 'numeric' }),
-    timeZone: 'UTC',
+    timeZone: ANALYTICS_TIMEZONE,
   });
   const toFmt = new Intl.DateTimeFormat('en-US', {
     month: 'short',
     day: 'numeric',
     ...(sameAsCurrentYear ? {} : { year: 'numeric' }),
-    timeZone: 'UTC',
+    timeZone: ANALYTICS_TIMEZONE,
   });
-  return `${fromFmt.format(fromDate)} – ${toFmt.format(inclusiveTo)}`;
+  return `${fromFmt.format(fromDate.toJSDate())} – ${toFmt.format(inclusiveTo.toJSDate())}`;
 }
 
 /**

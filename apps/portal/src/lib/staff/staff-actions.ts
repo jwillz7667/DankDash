@@ -8,13 +8,18 @@
  *
  * Mirrors the `VendorListingActions` pattern from Phase 15.1.
  */
-import type { InviteStaffInput, PatchStaffInput, VendorStaffMember } from '../api/vendor-staff.js';
+import type {
+  InviteStaffInput,
+  InviteStaffResult,
+  PatchStaffInput,
+  VendorStaffMember,
+} from '../api/vendor-staff.js';
 
 export interface VendorStaffActions {
   /** Replace the table snapshot. Called after every mutation. */
   readonly list: () => Promise<readonly VendorStaffMember[]>;
-  /** Invite a new staff member by email. Returns the new (or resurrected) row. */
-  readonly invite: (input: InviteStaffInput) => Promise<VendorStaffMember>;
+  /** Invite by email. The API answers 202 without the row; re-list afterwards. */
+  readonly invite: (input: InviteStaffInput) => Promise<InviteStaffResult>;
   /** Change a staff member's role. Returns the patched row. */
   readonly patchRole: (staffId: string, input: PatchStaffInput) => Promise<VendorStaffMember>;
   /** Soft-remove (revokes access). Idempotent on already-removed rows. */

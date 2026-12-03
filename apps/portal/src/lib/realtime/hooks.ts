@@ -11,7 +11,9 @@
  * The hook owns:
  *
  *   1. **Socket lifecycle.** Opens on mount, closes on unmount; one
- *      socket per `(url, token, dispensaryId)` tuple.
+ *      socket per `(url, dispensaryId)` pair. The handshake credential is
+ *      a socket ticket fetched fresh on every (re)connect (H-18); the
+ *      browser never holds an API access token.
  *   2. **Status reporting.** Exposes `idle/connecting/connected/...`
  *      so the UI can paint a "Live" / "Polling" badge per Phase 14.4.
  *   3. **Event handlers.** Callers pass `onCreated` / `onStatusChanged`
@@ -27,23 +29,38 @@ import {
   type OrderSummary,
   type RealtimeStatus,
 } from './client.js';
+import { fetchSocketTicket } from './ticket.js';
+
+/** Factory seam shared by both hooks (tests inject a fake client). */
+export type RealtimeClientFactory = (opts: {
+  readonly url: string;
+  readonly getToken: () => Promise<string>;
+  readonly dispensaryId?: string;
+}) => RealtimeClient;
+
+function createClient(
+  factory: RealtimeClientFactory | undefined,
+  url: string,
+  getToken: () => Promise<string>,
+  dispensaryId: string | undefined,
+): RealtimeClient {
+  const opts = { url, getToken, ...(dispensaryId !== undefined ? { dispensaryId } : {}) };
+  return factory ? factory(opts) : new RealtimeClient(opts);
+}
 
 export interface UseRealtimeOrdersOptions {
   readonly url: string;
-  readonly token: string;
+  /** Handshake credential source; defaults to the portal ticket route. */
+  readonly getToken?: () => Promise<string>;
   readonly dispensaryId?: string;
   readonly onCreated?: (payload: OrderSummary) => void;
   readonly onStatusChanged?: (payload: OrderStatusChange) => void;
   /**
-   * Disable connection entirely. Useful for SSR (no token) and tests
-   * where you want to mount the hook but never reach the network.
+   * Disable connection entirely. Useful for SSR and tests where you
+   * want to mount the hook but never reach the network.
    */
   readonly enabled?: boolean;
-  readonly clientFactory?: (opts: {
-    readonly url: string;
-    readonly token: string;
-    readonly dispensaryId?: string;
-  }) => RealtimeClient;
+  readonly clientFactory?: RealtimeClientFactory;
 }
 
 export interface UseRealtimeOrdersResult {
@@ -51,7 +68,14 @@ export interface UseRealtimeOrdersResult {
 }
 
 export function useRealtimeOrders(options: UseRealtimeOrdersOptions): UseRealtimeOrdersResult {
-  const { url, token, dispensaryId, onCreated, onStatusChanged, enabled = true } = options;
+  const {
+    url,
+    getToken = fetchSocketTicket,
+    dispensaryId,
+    onCreated,
+    onStatusChanged,
+    enabled = true,
+  } = options;
   const [status, setStatus] = useState<RealtimeStatus>('idle');
   const createdRef = useRef(onCreated);
   const statusChangedRef = useRef(onStatusChanged);
@@ -64,22 +88,12 @@ export function useRealtimeOrders(options: UseRealtimeOrdersOptions): UseRealtim
   }, [onStatusChanged]);
 
   useEffect(() => {
-    if (!enabled || token.length === 0) {
+    if (!enabled) {
       setStatus('idle');
       return;
     }
 
-    const client = options.clientFactory
-      ? options.clientFactory({
-          url,
-          token,
-          ...(dispensaryId !== undefined ? { dispensaryId } : {}),
-        })
-      : new RealtimeClient({
-          url,
-          token,
-          ...(dispensaryId !== undefined ? { dispensaryId } : {}),
-        });
+    const client = createClient(options.clientFactory, url, getToken, dispensaryId);
 
     const unsubStatus = client.onStatusChange((next) => {
       setStatus(next);
@@ -104,14 +118,14 @@ export function useRealtimeOrders(options: UseRealtimeOrdersOptions): UseRealtim
     // identity-stable inputs only avoids tearing down + recreating
     // on every render. The refs above bridge the latest handlers
     // through without re-subscribing.
-  }, [url, token, dispensaryId, enabled, options.clientFactory]);
+  }, [url, getToken, dispensaryId, enabled, options.clientFactory]);
 
   return { status };
 }
 
 export interface UseDriverLocationOptions {
   readonly url: string;
-  readonly token: string;
+  readonly getToken?: () => Promise<string>;
   readonly dispensaryId?: string;
   /**
    * Only `driver:location` events whose `orderId` matches are surfaced —
@@ -120,11 +134,7 @@ export interface UseDriverLocationOptions {
    */
   readonly orderId: string;
   readonly enabled?: boolean;
-  readonly clientFactory?: (opts: {
-    readonly url: string;
-    readonly token: string;
-    readonly dispensaryId?: string;
-  }) => RealtimeClient;
+  readonly clientFactory?: RealtimeClientFactory;
 }
 
 export interface UseDriverLocationResult {
@@ -142,7 +152,7 @@ export interface UseDriverLocationResult {
  * snapshot meanwhile).
  */
 export function useDriverLocation(options: UseDriverLocationOptions): UseDriverLocationResult {
-  const { url, token, dispensaryId, orderId, enabled = true } = options;
+  const { url, getToken = fetchSocketTicket, dispensaryId, orderId, enabled = true } = options;
   const [status, setStatus] = useState<RealtimeStatus>('idle');
   const [location, setLocation] = useState<DriverLocation | null>(null);
   const orderIdRef = useRef(orderId);
@@ -152,22 +162,12 @@ export function useDriverLocation(options: UseDriverLocationOptions): UseDriverL
   }, [orderId]);
 
   useEffect(() => {
-    if (!enabled || token.length === 0) {
+    if (!enabled) {
       setStatus('idle');
       return;
     }
 
-    const client = options.clientFactory
-      ? options.clientFactory({
-          url,
-          token,
-          ...(dispensaryId !== undefined ? { dispensaryId } : {}),
-        })
-      : new RealtimeClient({
-          url,
-          token,
-          ...(dispensaryId !== undefined ? { dispensaryId } : {}),
-        });
+    const client = createClient(options.clientFactory, url, getToken, dispensaryId);
 
     const unsubStatus = client.onStatusChange((next) => {
       setStatus(next);
@@ -185,7 +185,7 @@ export function useDriverLocation(options: UseDriverLocationOptions): UseDriverL
       unsubLocation();
       client.disconnect();
     };
-  }, [url, token, dispensaryId, enabled, options.clientFactory]);
+  }, [url, getToken, dispensaryId, enabled, options.clientFactory]);
 
   return { status, location };
 }

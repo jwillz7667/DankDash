@@ -57,7 +57,7 @@ class FakeClient extends RealtimeClient {
   private orderStatusHandler: RealtimeEventHandler<'order:status_changed'> | null = null;
 
   constructor() {
-    super({ url: 'wss://test', token: 't' });
+    super({ url: 'wss://test', getToken: async () => 't' });
   }
 
   override connect(): void {
@@ -97,7 +97,7 @@ class FakeClient extends RealtimeClient {
   }
 }
 
-const REALTIME = { url: 'wss://test', token: 'jwt-1' } as const;
+const REALTIME = { url: 'wss://test' } as const;
 
 function orderDetail(overrides: Partial<VendorOrderDetail> = {}): VendorOrderDetail {
   return {

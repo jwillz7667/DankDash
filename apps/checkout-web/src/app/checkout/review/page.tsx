@@ -1,7 +1,7 @@
 import Link from 'next/link';
 import { redirect } from 'next/navigation';
 import { type ReactNode } from 'react';
-import { placeOrder } from '@/app/checkout/actions';
+import { cancelCheckout, placeOrder } from '@/app/checkout/actions';
 import { ReviewForm } from '@/app/checkout/review/review-form';
 import { Brand } from '@/components/brand';
 import { ComplianceSummary } from '@/components/compliance-summary';
@@ -42,9 +42,12 @@ export default async function ReviewPage(props: {
         <Brand />
         <h1>Couldn’t load your order</h1>
         <div className="notice error">{message}</div>
-        <Link className="btn btn-ghost" href="/checkout/error?reason=cart">
-          Back to the app
-        </Link>
+        {/* Clears the session cookie (L-9) rather than leaving it behind. */}
+        <form action={cancelCheckout}>
+          <button type="submit" className="btn btn-ghost">
+            Back to the app
+          </button>
+        </form>
       </main>
     );
   }
@@ -86,6 +89,7 @@ export default async function ReviewPage(props: {
           subtotalCents={cart.subtotalCents}
           promoCode={cart.promoCode}
           discountCents={cart.discountCents}
+          initialTipCents={session.driverTipCents}
           action={placeOrder}
         />
       ) : (
@@ -93,6 +97,12 @@ export default async function ReviewPage(props: {
           Return to the app
         </Link>
       )}
+
+      <form action={cancelCheckout}>
+        <button type="submit" className="btn btn-ghost">
+          Cancel checkout
+        </button>
+      </form>
 
       <p className="fineprint">
         Taxes and the delivery fee are calculated at checkout. Payment is processed by Aeropay. You

@@ -42,6 +42,7 @@ import {
   parseInputToQuantity,
 } from '../../lib/listings/format.js';
 import { type VendorMenuActions } from '../../lib/listings/menu-actions.js';
+import { createLogger } from '../../lib/log.js';
 import { formatMoney } from '../../lib/orders/format.js';
 import { Badge } from '../ui/badge.js';
 import { Button } from '../ui/button.js';
@@ -109,6 +110,8 @@ function seedListingForm(listing: VendorListingWithProduct): ListingFormState {
   };
 }
 
+const log = createLogger('menu-item-editor');
+
 export function MenuItemEditor({
   mode,
   categories,
@@ -173,11 +176,15 @@ export function MenuItemEditor({
         setProductForm(seedProductForm(product));
         setProductImageKeys(product.imageKeys);
         setProductLoad({ kind: 'owned', product });
-      } catch {
+      } catch (error) {
         if (!run.active) return;
         // 404 (shared catalog product) or a transient failure — either way the
         // vendor can't edit product-level fields, so present them read-only and
-        // let listing edits proceed.
+        // let listing edits proceed. Logged so a transient failure is visible.
+        log.warn('product hydrate failed; showing product fields read-only', {
+          productId: mode.listing.productId,
+          error,
+        });
         setProductLoad({ kind: 'readonly' });
       }
     })();

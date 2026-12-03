@@ -29,7 +29,7 @@ class FakeClient extends RealtimeClient {
   constructor() {
     // FakeClient bypasses the socket entirely — we never call super.connect(),
     // never reach socket.io, so the constructor args are irrelevant.
-    super({ url: 'wss://test', token: 't' });
+    super({ url: 'wss://test', getToken: async () => 't' });
   }
 
   override connect(): void {
@@ -99,7 +99,7 @@ describe('useRealtimeOrders', () => {
     const fake = new FakeClient();
     const factory = vi.fn(() => fake);
     const { getByTestId, unmount } = render(
-      <Harness options={{ url: 'wss://test', token: 'jwt-1', clientFactory: factory }} />,
+      <Harness options={{ url: 'wss://test', clientFactory: factory }} />,
     );
 
     expect(factory).toHaveBeenCalledTimes(1);
@@ -120,20 +120,21 @@ describe('useRealtimeOrders', () => {
     const fake = new FakeClient();
     const factory = vi.fn(() => fake);
     const { getByTestId } = render(
-      <Harness
-        options={{ url: 'wss://test', token: 'jwt-1', enabled: false, clientFactory: factory }}
-      />,
+      <Harness options={{ url: 'wss://test', enabled: false, clientFactory: factory }} />,
     );
     expect(factory).not.toHaveBeenCalled();
     expect(fake.connectCalls).toBe(0);
     expect(getByTestId('status').textContent).toBe('idle');
   });
 
-  it('skips connecting when no token is present', () => {
+  it('hands the client a ticket fetcher, never a raw token (H-18)', async () => {
     const fake = new FakeClient();
     const factory = vi.fn(() => fake);
-    render(<Harness options={{ url: 'wss://test', token: '', clientFactory: factory }} />);
-    expect(factory).not.toHaveBeenCalled();
+    const getToken = vi.fn(async () => 'ticket-1');
+    render(<Harness options={{ url: 'wss://test', getToken, clientFactory: factory }} />);
+    const opts = factory.mock.calls[0] as unknown as [{ getToken: () => Promise<string> }];
+    expect(opts[0]).not.toHaveProperty('token');
+    await expect(opts[0].getToken()).resolves.toBe('ticket-1');
   });
 
   it('forwards order:created events to the supplied handler', () => {
@@ -144,7 +145,6 @@ describe('useRealtimeOrders', () => {
       <Harness
         options={{
           url: 'wss://test',
-          token: 'jwt-1',
           clientFactory: factory,
           onCreated,
         }}
@@ -173,16 +173,10 @@ describe('useRealtimeOrders', () => {
     const v2 = vi.fn();
 
     const { rerender } = render(
-      <Harness
-        options={{ url: 'wss://test', token: 'jwt-1', clientFactory: factory, onCreated: v1 }}
-      />,
+      <Harness options={{ url: 'wss://test', clientFactory: factory, onCreated: v1 }} />,
     );
 
-    rerender(
-      <Harness
-        options={{ url: 'wss://test', token: 'jwt-1', clientFactory: factory, onCreated: v2 }}
-      />,
-    );
+    rerender(<Harness options={{ url: 'wss://test', clientFactory: factory, onCreated: v2 }} />);
 
     expect(factory).toHaveBeenCalledTimes(1);
     expect(fake.disconnectCalls).toBe(0);
@@ -203,17 +197,19 @@ describe('useRealtimeOrders', () => {
     expect(v2).toHaveBeenCalledWith(payload);
   });
 
-  it('reopens when the URL or token identity changes', () => {
+  it('reopens when the URL or ticket source changes', () => {
     const factory = vi.fn(() => new FakeClient());
+    const t1 = async (): Promise<string> => 'a';
+    const t2 = async (): Promise<string> => 'b';
     const { rerender } = render(
-      <Harness options={{ url: 'wss://a', token: 'jwt-1', clientFactory: factory }} />,
+      <Harness options={{ url: 'wss://a', getToken: t1, clientFactory: factory }} />,
     );
     expect(factory).toHaveBeenCalledTimes(1);
 
-    rerender(<Harness options={{ url: 'wss://b', token: 'jwt-1', clientFactory: factory }} />);
+    rerender(<Harness options={{ url: 'wss://b', getToken: t1, clientFactory: factory }} />);
     expect(factory).toHaveBeenCalledTimes(2);
 
-    rerender(<Harness options={{ url: 'wss://b', token: 'jwt-2', clientFactory: factory }} />);
+    rerender(<Harness options={{ url: 'wss://b', getToken: t2, clientFactory: factory }} />);
     expect(factory).toHaveBeenCalledTimes(3);
   });
 });
@@ -249,9 +245,7 @@ describe('useDriverLocation', () => {
     const fake = new FakeClient();
     const factory = vi.fn(() => fake);
     const { getByTestId } = render(
-      <LocationHarness
-        options={{ url: 'wss://test', token: 'jwt-1', orderId: 'o-1', clientFactory: factory }}
-      />,
+      <LocationHarness options={{ url: 'wss://test', orderId: 'o-1', clientFactory: factory }} />,
     );
 
     expect(fake.connectCalls).toBe(1);
@@ -281,7 +275,6 @@ describe('useDriverLocation', () => {
       <LocationHarness
         options={{
           url: 'wss://test',
-          token: 'jwt-1',
           orderId: 'o-1',
           enabled: false,
           clientFactory: factory,
@@ -297,9 +290,7 @@ describe('useDriverLocation', () => {
     const fake = new FakeClient();
     const factory = vi.fn(() => fake);
     const { unmount } = render(
-      <LocationHarness
-        options={{ url: 'wss://test', token: 'jwt-1', orderId: 'o-1', clientFactory: factory }}
-      />,
+      <LocationHarness options={{ url: 'wss://test', orderId: 'o-1', clientFactory: factory }} />,
     );
     expect(fake.connectCalls).toBe(1);
     unmount();

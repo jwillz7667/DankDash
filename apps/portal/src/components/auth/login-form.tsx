@@ -26,6 +26,7 @@ import { useRouter } from 'next/navigation';
 import { signIn } from 'next-auth/react';
 import { useState, type ReactNode } from 'react';
 import { z } from 'zod';
+import { sanitizeCallbackPath } from '../../lib/auth/callback-url.js';
 import { Button } from '../ui/button.js';
 import { Input } from '../ui/input.js';
 import { Label } from '../ui/label.js';
@@ -51,6 +52,9 @@ export function LoginForm({ callbackUrl, initialError }: LoginFormProps): ReactN
   const [mfaCode, setMfaCode] = useState('');
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(humanizeError(initialError));
+  // Re-checked on the client too (H-17): the router navigates to this
+  // value directly, so it must never be an off-origin or script URL.
+  const safeCallbackUrl = sanitizeCallbackPath(callbackUrl);
 
   const handleSubmit = async (): Promise<void> => {
     setError(null);
@@ -85,7 +89,7 @@ export function LoginForm({ callbackUrl, initialError }: LoginFormProps): ReactN
       // equality covers both nullish branches.
       if (result.error == null) {
         // Success — session cookie set. Move to the callback URL.
-        router.replace(callbackUrl);
+        router.replace(safeCallbackUrl);
         router.refresh();
         return;
       }
@@ -124,7 +128,7 @@ export function LoginForm({ callbackUrl, initialError }: LoginFormProps): ReactN
       return;
     }
     if (result.error == null) {
-      router.replace(callbackUrl);
+      router.replace(safeCallbackUrl);
       router.refresh();
       return;
     }

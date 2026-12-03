@@ -9,6 +9,13 @@
 export const LOGIN_PATH = '/login';
 export const TWO_FACTOR_PATH = '/two-factor';
 export const DASHBOARD_PATH = '/dashboard';
+export const INVITATIONS_PATH = '/invitations';
+
+/**
+ * Portal route handlers an MFA-pending session may call: the enrollment
+ * steps themselves (C-5). Everything else is confined to /two-factor.
+ */
+const MFA_ENROLLMENT_API_PREFIX = '/api/portal/mfa/';
 
 /**
  * Auth.js's default session cookie names (no custom `cookies` config in
@@ -31,6 +38,8 @@ export const REFRESH_ERROR = 'RefreshAccessTokenError';
 export type MiddlewareSession = {
   readonly error?: string;
   readonly mfaRequired?: boolean;
+  /** Only pending staff invites, no accepted membership (C-6). */
+  readonly inviteAcceptanceRequired?: boolean;
 } | null;
 
 export type MiddlewareDecision =
@@ -76,10 +85,10 @@ export function routeRequest(input: {
     return { kind: 'redirect', to: LOGIN_PATH, callbackUrl: path, clearSession: true };
   }
 
-  // Healthy session already on /login → route home (or to /two-factor if
-  // a second factor is still outstanding).
+  // Healthy session already on /login → route home (or to the step that
+  // is still outstanding: MFA enrollment first, then invite acceptance).
   if (session && isLogin) {
-    return { kind: 'redirect', to: session.mfaRequired ? TWO_FACTOR_PATH : DASHBOARD_PATH };
+    return { kind: 'redirect', to: pendingStepPath(session) ?? DASHBOARD_PATH };
   }
 
   if (!session) {
@@ -89,9 +98,25 @@ export function routeRequest(input: {
     return { kind: 'redirect', to: LOGIN_PATH, callbackUrl: path };
   }
 
-  if (session.mfaRequired && !isTwoFactor) {
+  if (session.mfaRequired === true) {
+    if (isTwoFactor || path.startsWith(MFA_ENROLLMENT_API_PREFIX)) {
+      return { kind: 'next' };
+    }
     return { kind: 'redirect', to: TWO_FACTOR_PATH };
   }
 
+  if (session.inviteAcceptanceRequired === true) {
+    if (path === INVITATIONS_PATH) {
+      return { kind: 'next' };
+    }
+    return { kind: 'redirect', to: INVITATIONS_PATH };
+  }
+
   return { kind: 'next' };
+}
+
+function pendingStepPath(session: NonNullable<MiddlewareSession>): string | null {
+  if (session.mfaRequired === true) return TWO_FACTOR_PATH;
+  if (session.inviteAcceptanceRequired === true) return INVITATIONS_PATH;
+  return null;
 }

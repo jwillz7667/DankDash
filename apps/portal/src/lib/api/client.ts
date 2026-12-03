@@ -21,13 +21,21 @@
  *      with `status`, `code`, and the typed error envelope from the API.
  *      Consumers never see a bare `Error`.
  */
+import { createLogger } from '../log.js';
 import type {
+  AcceptInviteResponse,
   DispensaryMembershipsResponse,
   LoginResponse,
+  MeResponse,
+  MfaConfirmResponse,
+  MfaSetupResponse,
   RefreshResponse,
+  SocketTicketResponse,
   TokenPair,
 } from './types.js';
 import type { ErrorEnvelope } from '@dankdash/types';
+
+const log = createLogger('api-client');
 
 export interface ApiClientOptions {
   readonly baseUrl: string;
@@ -136,6 +144,44 @@ export class ApiClient {
     return this.request<DispensaryMembershipsResponse>('/v1/me/dispensaries');
   }
 
+  /** `GET /v1/me` — allowed for unenrolled privileged sessions. */
+  async me(): Promise<MeResponse> {
+    return this.request<MeResponse>('/v1/me');
+  }
+
+  /** `POST /v1/auth/mfa/setup` — re-authenticates with the password. */
+  async mfaSetup(currentPassword: string): Promise<MfaSetupResponse> {
+    return this.request<MfaSetupResponse>('/v1/auth/mfa/setup', {
+      method: 'POST',
+      body: { currentPassword },
+      skipRefresh: true,
+    });
+  }
+
+  /** `POST /v1/auth/mfa/confirm` — returns a new session; the old one is revoked. */
+  async mfaConfirm(code: string): Promise<MfaConfirmResponse> {
+    return this.request<MfaConfirmResponse>('/v1/auth/mfa/confirm', {
+      method: 'POST',
+      body: { code },
+      skipRefresh: true,
+    });
+  }
+
+  /** `POST /v1/auth/socket-ticket` — 60s realtime handshake ticket. */
+  async socketTicket(): Promise<SocketTicketResponse> {
+    return this.request<SocketTicketResponse>('/v1/auth/socket-ticket', {
+      method: 'POST',
+    });
+  }
+
+  /** `POST /v1/me/dispensaries/:id/accept-invite` (C-6). */
+  async acceptInvite(dispensaryId: string): Promise<AcceptInviteResponse> {
+    return this.request<AcceptInviteResponse>(
+      `/v1/me/dispensaries/${encodeURIComponent(dispensaryId)}/accept-invite`,
+      { method: 'POST' },
+    );
+  }
+
   async request<T>(path: string, options: RequestOptions = {}): Promise<T> {
     const url = this.buildUrl(path, options.query);
     const headers = this.buildHeaders(options);
@@ -170,9 +216,10 @@ export class ApiClient {
         await this.onTokenRefreshed(refreshed.tokens);
       }
       return true;
-    } catch {
+    } catch (error) {
       // Refresh failed — let the original 401 propagate so the consumer
       // can route to /login. We clear the refresh token to avoid looping.
+      log.warn('refresh after 401 failed; surfacing the original 401', { error });
       this.refreshToken = undefined;
       return false;
     }

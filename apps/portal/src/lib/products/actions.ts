@@ -7,7 +7,13 @@
  * server runtime. Same `buildServerApiClient` no-dispensary-context guard as
  * the listings/settings actions.
  */
-import { buildServerApiClient } from '../api/server-client.js';
+import { parseActionInput, vendorActionClient } from '../actions/guard.js';
+import {
+  CreateVendorProductInputSchema,
+  IdSchema,
+  ImageContentTypeSchema,
+  PatchVendorProductInputSchema,
+} from '../actions/schemas.js';
 import {
   createVendorProduct,
   deleteVendorProduct,
@@ -24,11 +30,9 @@ import type { ApiClient } from '../api/client.js';
 import type { ImageUploadTicket, UploadableImageType } from '../api/image-uploads.js';
 
 async function authedClient(): Promise<ApiClient> {
-  const ctx = await buildServerApiClient();
-  if (ctx?.dispensary == null) {
-    throw new NoDispensaryContextError();
-  }
-  return ctx.client;
+  return vendorActionClient({
+    noContextError: () => new NoDispensaryContextError(),
+  });
 }
 
 export async function listVendorProductsAction(): Promise<readonly VendorProduct[]> {
@@ -39,26 +43,36 @@ export async function listVendorProductsAction(): Promise<readonly VendorProduct
 export async function createVendorProductAction(
   input: CreateVendorProductInput,
 ): Promise<VendorProduct> {
-  return createVendorProduct(await authedClient(), input);
+  return createVendorProduct(
+    await authedClient(),
+    parseActionInput(CreateVendorProductInputSchema, input, 'input'),
+  );
 }
 
 export async function getVendorProductAction(id: string): Promise<VendorProduct> {
-  return getVendorProduct(await authedClient(), id);
+  return getVendorProduct(await authedClient(), parseActionInput(IdSchema, id, 'id'));
 }
 
 export async function patchVendorProductAction(
   id: string,
   input: PatchVendorProductInput,
 ): Promise<VendorProduct> {
-  return patchVendorProduct(await authedClient(), id, input);
+  return patchVendorProduct(
+    await authedClient(),
+    parseActionInput(IdSchema, id, 'id'),
+    parseActionInput(PatchVendorProductInputSchema, input, 'input'),
+  );
 }
 
 export async function deleteVendorProductAction(id: string): Promise<void> {
-  return deleteVendorProduct(await authedClient(), id);
+  return deleteVendorProduct(await authedClient(), parseActionInput(IdSchema, id, 'id'));
 }
 
 export async function requestProductImageUploadAction(
   contentType: UploadableImageType,
 ): Promise<ImageUploadTicket> {
-  return requestProductImageUpload(await authedClient(), contentType);
+  return requestProductImageUpload(
+    await authedClient(),
+    parseActionInput(ImageContentTypeSchema, contentType, 'contentType'),
+  );
 }

@@ -30,10 +30,10 @@ export const metadata: Metadata = {
  * API responds, which on a healthy queue is < 100ms), then hands the
  * orders to the client `QueueBoard` for reactive rendering.
  *
- * The realtime config (URL + access token + dispensary id) is read
- * here on the server and passed as a prop so the client component
- * doesn't have to know about Auth.js — the access token leaves the
- * server boundary only when an active dispensary is resolved.
+ * The realtime config (URL + dispensary id) is read here on the server
+ * and passed as a prop. No token crosses the server boundary (H-18): the
+ * client fetches a short-lived socket ticket from
+ * `/api/portal/realtime/ticket` on every (re)connect.
  *
  * Drag-drop, the order detail drawer, and the polling fallback land
  * in follow-up phases (14.3 – 14.4); the page boundary stays here so
@@ -63,7 +63,6 @@ export default async function OrdersPage(): Promise<ReactNode> {
   const { NEXT_PUBLIC_REALTIME_URL } = loadPublicEnv();
   const realtime: QueueBoardRealtimeConfig = {
     url: NEXT_PUBLIC_REALTIME_URL,
-    token: ctx.accessToken,
     dispensaryId: ctx.dispensary.id,
   };
 

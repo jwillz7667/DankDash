@@ -18,7 +18,8 @@
  * async functions. Helpers and error types live in
  * `actions-errors.ts`.
  */
-import { buildServerApiClient } from '../api/server-client.js';
+import { MANAGER_STAFF_ROLES, parseActionInput, vendorActionClient } from '../actions/guard.js';
+import { ImageContentTypeSchema, PatchVendorSettingsInputSchema } from '../actions/schemas.js';
 import {
   getVendorSettings,
   patchVendorSettings,
@@ -31,11 +32,10 @@ import type { ApiClient } from '../api/client.js';
 import type { ImageUploadTicket, UploadableImageType } from '../api/image-uploads.js';
 
 async function authedClient(): Promise<ApiClient> {
-  const ctx = await buildServerApiClient();
-  if (ctx?.dispensary == null) {
-    throw new NoDispensaryContextError();
-  }
-  return ctx.client;
+  return vendorActionClient({
+    staffRoles: MANAGER_STAFF_ROLES,
+    noContextError: () => new NoDispensaryContextError(),
+  });
 }
 
 export async function getVendorSettingsAction(): Promise<VendorSettings> {
@@ -45,11 +45,17 @@ export async function getVendorSettingsAction(): Promise<VendorSettings> {
 export async function patchVendorSettingsAction(
   input: PatchVendorSettingsInput,
 ): Promise<VendorSettings> {
-  return patchVendorSettings(await authedClient(), input);
+  return patchVendorSettings(
+    await authedClient(),
+    parseActionInput(PatchVendorSettingsInputSchema, input, 'input'),
+  );
 }
 
 export async function requestBrandImageUploadAction(
   contentType: UploadableImageType,
 ): Promise<ImageUploadTicket> {
-  return requestBrandImageUpload(await authedClient(), contentType);
+  return requestBrandImageUpload(
+    await authedClient(),
+    parseActionInput(ImageContentTypeSchema, contentType, 'contentType'),
+  );
 }
