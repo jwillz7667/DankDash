@@ -1,5 +1,5 @@
 # Gitleaks configuration for DankDash. Inherits the default ruleset and
-# adds project-specific allowlists for test fixtures, the example env
+# adds project-specific allowlists for named test fixtures, the example env
 # file, and intentional brand strings that look like high-entropy
 # secrets but aren't.
 #
@@ -36,12 +36,18 @@ paths = [
   '''(?i)^spec-docs/.*''',
   '''(?i)^docs/spec/.*''',
 
-  # Test fixtures intentionally contain example tokens / sample JWTs /
-  # synthetic IDs to exercise the parsers.
-  '''(?i).*/(test|tests|__tests__|__fixtures__|fixtures|test-utils)/.*''',
-  '''(?i).*\.fixture\.(ts|js|json)$''',
-  '''(?i).*\.test\.(ts|tsx|js|mjs|cjs|json)$''',
-  '''(?i).*\.spec\.(ts|tsx|js|mjs|cjs|json)$''',
+  # Known test fixtures only (Infra Info, audit 2026-12-02). Each file
+  # below holds a synthetic token, key or password that the generic rule
+  # flags; the list was produced by scanning the full history with the
+  # blanket test-file allowlist removed. A new hit in any other test file
+  # fails the scan: use an obviously fake value (or add the file here
+  # after review), never a blanket glob.
+  '''^apps/api/src/modules/auth/auth\.service\.test\.ts$''',
+  '''^apps/api/src/modules/drivers/controllers/driver-orders\.controller\.test\.ts$''',
+  '''^apps/api/src/modules/drivers/services/driver-id-scan\.service\.test\.ts$''',
+  '''^apps/api/src/modules/identity-verification/veriff\.client\.test\.ts$''',
+  '''^packages/config/src/env-check\.test\.ts$''',
+  '''^DankDashKit/Tests/DankDashNetworkTests/NotificationsDTOEncodingTests\.swift$''',
 
   # Drizzle migration SQL files include synthetic UUID seeds that flag
   # the generic high-entropy rule. They are not secrets.
@@ -55,9 +61,6 @@ paths = [
   '''(?i)^DankDashKit/.*/__Snapshots__/.*''',
   '''(?i)^DankDashKit/.*/VeriffConfig\.swift$''',
 
-  # Repo-level operator state.
-  '''(?i)^PROGRESS\.md$''',
-  '''(?i)^BLOCKED\.md$''',
 ]
 
 regexes = [
