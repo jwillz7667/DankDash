@@ -141,10 +141,27 @@ export default tseslint.config(
       'prefer-const': 'error',
       'no-restricted-syntax': [
         'error',
+        // Audit L-24: errors are typed per domain. Constructing a built-in
+        // error anywhere in source (not just in a `throw`) and extending one
+        // directly are both banned; DomainError in @dankdash/types is the one
+        // sanctioned direct subclass and carries an inline disable.
         {
-          selector: "ThrowStatement[argument.type='NewExpression'][argument.callee.name='Error']",
+          selector:
+            'NewExpression[callee.name=/^(Error|TypeError|RangeError|SyntaxError|ReferenceError|EvalError|URIError|AggregateError)$/]',
           message:
-            'Use a DomainError subclass from @dankdash/types instead of `throw new Error(...)`.',
+            'Use a DomainError subclass from @dankdash/types (ValidationError, InvariantError, ConfigError, RepositoryError, ...) instead of a built-in Error.',
+        },
+        {
+          selector:
+            'CallExpression[callee.name=/^(Error|TypeError|RangeError|SyntaxError|ReferenceError|EvalError|URIError|AggregateError)$/]',
+          message:
+            'Use a DomainError subclass from @dankdash/types instead of calling a built-in Error constructor.',
+        },
+        {
+          selector:
+            'ClassDeclaration[superClass.name=/^(Error|TypeError|RangeError|SyntaxError|ReferenceError|EvalError|URIError|AggregateError)$/]',
+          message:
+            'Extend DomainError (or one of its subclasses) from @dankdash/types, not a built-in Error.',
         },
         {
           // Audit M-18: interpolating a Restricted identifier into a log

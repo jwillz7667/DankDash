@@ -19,6 +19,9 @@ export interface ErrorEnvelope {
  * Non-`DomainError` exceptions are treated as unexpected and surfaced as
  * `INTERNAL_ERROR` — never let raw stack traces leave the process.
  */
+// The single sanctioned direct `Error` subclass: every other error in the
+// codebase extends DomainError (enforced by no-restricted-syntax, audit L-24).
+// eslint-disable-next-line no-restricted-syntax
 export abstract class DomainError extends Error {
   public abstract readonly code: string;
   public abstract readonly statusCode: number;
@@ -209,6 +212,24 @@ export class ExternalServiceError extends DomainError {
  */
 export class RepositoryError extends DomainError {
   public readonly code = 'REPOSITORY_INVARIANT_VIOLATION';
+  public readonly statusCode = 500;
+
+  constructor(message: string, details: ErrorDetails = {}, cause?: unknown) {
+    super(message, details, cause);
+  }
+}
+
+/**
+ * Raised when a caller breaks a pure function's documented contract: a
+ * negative price, an empty line list, a non-positive retry budget, a
+ * non-finite coordinate. Like RepositoryError these are programmer errors,
+ * not user input (request validation rejects bad input earlier with
+ * ValidationError), so they surface as a 500 with a stable
+ * `INVARIANT_VIOLATION` code ops can alert on. Replaces the raw
+ * `RangeError` / `TypeError` throws the lint rule now bans (audit L-24).
+ */
+export class InvariantError extends DomainError {
+  public readonly code = 'INVARIANT_VIOLATION';
   public readonly statusCode = 500;
 
   constructor(message: string, details: ErrorDetails = {}, cause?: unknown) {

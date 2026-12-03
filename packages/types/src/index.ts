@@ -12,6 +12,7 @@ export {
   ExternalServiceError,
   RateLimitError,
   RepositoryError,
+  InvariantError,
   EncryptionError,
   type EncryptionErrorCode,
   ConfigError,

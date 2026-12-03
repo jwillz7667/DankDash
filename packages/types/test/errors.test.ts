@@ -11,6 +11,7 @@ import {
   ExternalServiceError,
   FeatureDisabledError,
   ForbiddenError,
+  InvariantError,
   InventoryError,
   KycError,
   type KycErrorCode,
@@ -199,6 +200,7 @@ describe('coded DomainError subclasses', () => {
     ],
     [new DisputeError('DISPUTE_NOT_FOUND', 'no dispute'), 'DISPUTE_NOT_FOUND', 404],
     [new PasswordError('PASSWORD_HASH_MALFORMED', 'corrupt'), 'PASSWORD_HASH_MALFORMED', 500],
+    [new InvariantError('lines must not be empty'), 'INVARIANT_VIOLATION', 500],
   ] as const)('%s carries its code and status', (err, code, status) => {
     expect(err).toBeInstanceOf(DomainError);
     expect(err.code).toBe(code);
