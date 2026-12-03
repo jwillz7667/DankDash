@@ -621,7 +621,11 @@ public struct OrderTrackingFeature: Sendable {
     var statusDidChange = false
     switch event {
     case .statusChanged(_, let status, let occurredAt):
-      guard let current = state.order, current.status != status else { break }
+      // Drop events older than the status we already hold: a replay after
+      // a reconnect must not roll the order back to an earlier state.
+      guard let current = state.order,
+            current.status != status,
+            occurredAt >= current.statusChangedAt else { break }
       state.order = current.withStatus(status, at: occurredAt)
       state.events.append(
         OrderEvent(

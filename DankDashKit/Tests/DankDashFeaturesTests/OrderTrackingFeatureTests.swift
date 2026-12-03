@@ -192,6 +192,36 @@ final class OrderTrackingFeatureTests: XCTestCase {
     )
   }
 
+  /// Socket.io gives no ordering guarantee across a reconnect: a
+  /// `prepping` event replayed after the order already moved on must not
+  /// roll the tracking screen back.
+  func test_realtimeStatusChanged_isIgnored_whenOlderThanCurrentStatus() async {
+    let orderId = UUID()
+    let currentChangedAt = Date(timeIntervalSinceReferenceDate: 5_000)
+    let order = makeOrder(id: orderId, status: .accepted)
+      .withStatus(.enRoutePickup, at: currentChangedAt)
+    let clock = TestClock()
+
+    let store = TestStore(
+      initialState: OrderTrackingFeature.State(orderId: orderId, order: order)
+    ) {
+      OrderTrackingFeature()
+    } withDependencies: {
+      $0.continuousClock = clock
+      $0.uuid = .incrementing
+    }
+
+    await store.send(
+      .realtimeEventReceived(
+        .statusChanged(
+          orderId: orderId,
+          status: .prepping,
+          occurredAt: Date(timeIntervalSinceReferenceDate: 4_000)
+        )
+      )
+    )
+  }
+
   func test_realtimeStatusChanged_isIgnored_forWrongOrderId() async {
     let orderId = UUID()
     let other = UUID()
