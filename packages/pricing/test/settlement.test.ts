@@ -15,6 +15,7 @@ import { describe, expect, it } from 'vitest';
 import {
   allocateRefundReversal,
   computeSettlementDistribution,
+  MAX_DISPENSARY_FUNDED_PERCENT,
   maxDispensaryFundedDiscountCents,
   type SettlementInput,
 } from '../src/index.js';
@@ -106,6 +107,15 @@ describe('maxDispensaryFundedDiscountCents', () => {
 
   it('rejects a negative subtotal', () => {
     expect(() => maxDispensaryFundedDiscountCents(-1)).toThrow(InvariantError);
+  });
+});
+
+describe('MAX_DISPENSARY_FUNDED_PERCENT', () => {
+  it('is the whole percent left after the platform fee', () => {
+    expect(MAX_DISPENSARY_FUNDED_PERCENT).toBe(85);
+    expect(MAX_DISPENSARY_FUNDED_PERCENT).toBe(
+      Math.floor(maxDispensaryFundedDiscountCents(10_000) / 100),
+    );
   });
 });
 

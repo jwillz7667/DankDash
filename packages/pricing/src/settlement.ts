@@ -101,6 +101,16 @@ export function maxDispensaryFundedDiscountCents(subtotalCents: number): number 
   return subtotalCents - computePlatformFeeCents(subtotalCents);
 }
 
+/**
+ * Largest whole percent a dispensary can fund on a percent promo: 100% less
+ * the platform fee (85 at the 15% rate). Derived from the fee math so a rate
+ * change moves it automatically. Promo creation (API) and the vendor portal
+ * editor both validate against this value.
+ */
+export const MAX_DISPENSARY_FUNDED_PERCENT: number = Math.floor(
+  maxDispensaryFundedDiscountCents(10_000) / 100,
+);
+
 export function computeSettlementDistribution(input: SettlementInput): SettlementDistribution {
   requireNonNegativeInt(input.subtotalCents, 'subtotalCents');
   requireNonNegativeInt(input.cannabisTaxCents, 'cannabisTaxCents');

@@ -26,7 +26,7 @@
  * The repo's `WHERE dispensary_id = ?` stays the primary guard.
  */
 import { withRlsScope, type Database } from '@dankdash/db';
-import { maxDispensaryFundedDiscountCents } from '@dankdash/pricing';
+import { MAX_DISPENSARY_FUNDED_PERCENT, maxDispensaryFundedDiscountCents } from '@dankdash/pricing';
 import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from '@dankdash/types';
 import { Injectable } from '@nestjs/common';
 import { projectPromo } from '../promo.mapper.js';
@@ -130,13 +130,6 @@ function assertManagerPlus(ctx: VendorContext): void {
     });
   }
 }
-
-/**
- * Largest whole percent a dispensary can fund: 100% less the platform fee
- * (85% at the current 15% rate). Derived from the pricing package so a rate
- * change moves it automatically.
- */
-const MAX_DISPENSARY_FUNDED_PERCENT = Math.floor(maxDispensaryFundedDiscountCents(10_000) / 100);
 
 /**
  * A vendor promo is dispensary-funded, and the dispensary's settlement share

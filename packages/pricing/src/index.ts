@@ -21,6 +21,7 @@ export { computeOrderTotals, computePlatformFeeCents } from './totals.js';
 export {
   allocateRefundReversal,
   computeSettlementDistribution,
+  MAX_DISPENSARY_FUNDED_PERCENT,
   maxDispensaryFundedDiscountCents,
   type DiscountFunder,
   type RefundReversal,
