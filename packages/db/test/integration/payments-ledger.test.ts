@@ -13,6 +13,7 @@
  *   - 0031  migration backfill of legacy payouts
  */
 import { readFile } from 'node:fs/promises';
+import { PaymentError } from '@dankdash/types';
 import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   LedgerEntriesRepository,
@@ -25,8 +26,10 @@ import {
   claimUnpaidEntriesForPayout,
   finalizeRefund,
   newId,
+  retryPendingRefund,
   reverseFailedOrderPayment,
   stableUuid,
+  type FailedOrderReversalCursor,
   type PaymentReversalGateway,
 } from '../../src/index.js';
 import { getPool, seedDefault } from '../setup.js';
@@ -45,12 +48,19 @@ class FakeGateway implements PaymentReversalGateway {
   refunds: string[] = [];
   cancels: string[] = [];
   failRefund = false;
+  /** Error thrown when `failRefund` is set; defaults to an indeterminate 5xx. */
+  refundError: Error = new PaymentError(
+    'PAYMENT_PROVIDER_UNAVAILABLE',
+    'Aeropay returned an unexpected status',
+    { status: 503 },
+    502,
+  );
   failCancel = false;
   refundPayment = (input: {
     readonly idempotencyKey: string;
   }): Promise<{ readonly id: string }> => {
     this.refunds.push(input.idempotencyKey);
-    if (this.failRefund) return Promise.reject(new Error('aeropay 503'));
+    if (this.failRefund) return Promise.reject(this.refundError);
     return Promise.resolve({ id: `re_${input.idempotencyKey}` });
   };
   cancelPayment = (paymentId: string): Promise<{ readonly id: string }> => {
@@ -409,7 +419,7 @@ describe('payments remediation — integration', () => {
       expect(await netFor(orderId, 'dispensary')).toBe(0);
     });
 
-    it('finalizeRefund marks the refund failed on a provider error and never writes legs', async () => {
+    it('finalizeRefund leaves the refund pending on an indeterminate provider error', async () => {
       const orderId = await insertOrder({ status: 'delivered' });
       await insertPayment(orderId, 'settled');
       await settle(orderId, DRIVER_USER);
@@ -422,16 +432,190 @@ describe('payments remediation — integration', () => {
       });
       const gateway = new FakeGateway();
       gateway.failRefund = true;
+      const deps = { db: getPool().db, gateway };
+
+      await expect(finalizeRefund(deps, refund.id)).rejects.toMatchObject({
+        code: 'PAYMENT_PROVIDER_UNAVAILABLE',
+        details: { refundStatus: 'pending' },
+      });
+      const afterTimeout = await refunds.findById(refund.id);
+      expect(afterTimeout?.status).toBe('pending');
+      expect(afterTimeout?.finalizeAttemptedAt).not.toBeNull();
+      expect(await netFor(orderId, 'refund_reserve')).toBe(0);
+      // Authorized and attempted: the retry sweep may pick it up.
+      const retryable = await refunds.listRetryablePending({
+        createdBefore: new Date(Date.now() + 60_000),
+        limit: 10,
+      });
+      expect(retryable.map((r) => r.id)).toEqual([refund.id]);
+
+      // The retry reuses the same idempotency key and completes once.
+      gateway.failRefund = false;
+      expect((await finalizeRefund(deps, refund.id)).kind).toBe('completed');
+      expect(gateway.refunds).toEqual([`refund:${refund.id}`, `refund:${refund.id}`]);
+      expect((await finalizeRefund(deps, refund.id)).kind).toBe('not_pending');
+      expect(await netFor(orderId, 'refund_reserve')).toBeLessThan(0);
+    });
+
+    it('finalizeRefund marks the refund failed on a definitive rejection and never writes legs', async () => {
+      const orderId = await insertOrder({ status: 'delivered' });
+      await insertPayment(orderId, 'settled');
+      await settle(orderId, DRIVER_USER);
+      const refunds = new RefundsRepository(getPool().db);
+      const refund = await refunds.create({
+        orderId,
+        amountCents: 1_000,
+        reasonCode: 'quality',
+        initiatedBy: DEREK,
+      });
+      const gateway = new FakeGateway();
+      gateway.failRefund = true;
+      gateway.refundError = new PaymentError('PAYMENT_DECLINED', 'no', { status: 402 }, 402);
 
       await expect(finalizeRefund({ db: getPool().db, gateway }, refund.id)).rejects.toMatchObject({
-        code: 'PAYMENT_PROVIDER_UNAVAILABLE',
+        code: 'PAYMENT_DECLINED',
       });
       expect((await refunds.findById(refund.id))?.status).toBe('failed');
       expect(await netFor(orderId, 'refund_reserve')).toBe(0);
-      // A failed refund is not pending any more: a second finalize is a no-op.
       expect((await finalizeRefund({ db: getPool().db, gateway }, refund.id)).kind).toBe(
         'not_pending',
       );
+    });
+
+    it('a staff refund awaiting approval is never picked up by the retry sweep', async () => {
+      const orderId = await insertOrder({ status: 'delivered' });
+      await insertPayment(orderId, 'settled');
+      const refunds = new RefundsRepository(getPool().db);
+      await refunds.create({
+        orderId,
+        amountCents: 50_000,
+        reasonCode: 'quality',
+        initiatedBy: DEREK,
+      });
+      expect(
+        await refunds.listRetryablePending({
+          createdBefore: new Date(Date.now() + 60_000),
+          limit: 10,
+        }),
+      ).toEqual([]);
+    });
+
+    it('a provider timeout on the automatic refund never refunds twice across sweeps (H-10)', async () => {
+      const orderId = await insertOrder({ status: 'canceled' });
+      const paymentId = await insertPayment(orderId, 'settled');
+      await settle(orderId, null);
+      const gateway = new FakeGateway();
+      gateway.failRefund = true;
+      const deps = { db: getPool().db, gateway };
+      const reverse = (): ReturnType<typeof reverseFailedOrderPayment> =>
+        reverseFailedOrderPayment(deps, {
+          paymentTransactionId: paymentId,
+          initiatedByUserId: null,
+        });
+
+      const first = await reverse();
+      const second = await reverse();
+
+      expect(first.kind).toBe('refund_pending');
+      expect(second.kind).toBe('refund_pending');
+      const rows = await new RefundsRepository(getPool().db).listForOrder(orderId);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ status: 'pending', automatic: true, amountCents: TOTAL });
+      // Exactly one idempotency key was ever used.
+      expect(new Set(gateway.refunds)).toEqual(new Set([`refund:${rows[0]?.id ?? ''}`]));
+
+      // The provider recovers: the same refund completes, and nothing else is owed.
+      gateway.failRefund = false;
+      expect((await reverse()).kind).toBe('refunded');
+      // Fully refunded: the payment row is no longer reversible at all.
+      expect((await reverse()).kind).toBe('not_reversible');
+      expect(new Set(gateway.refunds).size).toBe(1);
+      expect(await new RefundsRepository(getPool().db).listForOrder(orderId)).toHaveLength(1);
+    });
+
+    it('a definitive refusal flags the payment once and stops creating refunds (H-10)', async () => {
+      const orderId = await insertOrder({ status: 'rejected' });
+      const paymentId = await insertPayment(orderId, 'settled');
+      await settle(orderId, null);
+      const gateway = new FakeGateway();
+      gateway.failRefund = true;
+      gateway.refundError = new PaymentError('PAYMENT_DECLINED', 'no', { status: 402 }, 402);
+      const deps = { db: getPool().db, gateway };
+      const reverse = (): ReturnType<typeof reverseFailedOrderPayment> =>
+        reverseFailedOrderPayment(deps, {
+          paymentTransactionId: paymentId,
+          initiatedByUserId: null,
+        });
+
+      expect((await reverse()).kind).toBe('refund_rejected');
+      expect(await reverse()).toEqual({ kind: 'refund_rejected', refundId: null });
+      expect(gateway.refunds).toHaveLength(1);
+      const rows = await new RefundsRepository(getPool().db).listForOrder(orderId);
+      expect(rows.map((r) => r.status)).toEqual(['failed']);
+      const payment = await new PaymentTransactionsRepository(getPool().db).findById(paymentId);
+      expect(payment?.reviewReason).toBe('automatic_refund_rejected');
+      const work = await new PaymentTransactionsRepository(
+        getPool().db,
+      ).listFailedOrderPaymentsNeedingReversal({
+        quietBefore: new Date(Date.now() + 3_600_000),
+        limit: 50,
+      });
+      expect(work.find((w) => w.orderId === orderId)).toBeUndefined();
+    });
+
+    it('retryPendingRefund completes a timed-out automatic refund under its own key, and flags a later refusal', async () => {
+      const orderId = await insertOrder({ status: 'canceled' });
+      const paymentId = await insertPayment(orderId, 'settled');
+      await settle(orderId, null);
+      const gateway = new FakeGateway();
+      gateway.failRefund = true;
+      const deps = { db: getPool().db, gateway };
+      const pending = await reverseFailedOrderPayment(deps, {
+        paymentTransactionId: paymentId,
+        initiatedByUserId: null,
+      });
+      if (pending.kind !== 'refund_pending') throw new Error(`unexpected ${pending.kind}`);
+
+      // Still down: stays pending.
+      expect((await retryPendingRefund(deps, pending.refundId)).kind).toBe('still_pending');
+      // The retried key now gets a 422 (e.g. an idempotency conflict): not
+      // proof the refund failed, so it stays pending too.
+      gateway.refundError = new PaymentError('PAYMENT_DECLINED', 'conflict', { status: 422 }, 402);
+      expect((await retryPendingRefund(deps, pending.refundId)).kind).toBe('still_pending');
+      // A definitive refusal (402) fails it and flags the payment.
+      gateway.refundError = new PaymentError('PAYMENT_DECLINED', 'no', { status: 402 }, 402);
+      expect(await retryPendingRefund(deps, pending.refundId)).toEqual({
+        kind: 'rejected',
+        automatic: true,
+      });
+      expect(new Set(gateway.refunds)).toEqual(new Set([`refund:${pending.refundId}`]));
+      const payment = await new PaymentTransactionsRepository(getPool().db).findById(paymentId);
+      expect(payment?.reviewReason).toBe('automatic_refund_rejected');
+      expect((await retryPendingRefund(deps, pending.refundId)).kind).toBe('not_pending');
+    });
+
+    it('listFailedOrderPaymentsNeedingReversal pages past rows at the head of the list', async () => {
+      const ids: string[] = [];
+      for (let i = 0; i < 3; i += 1) {
+        const orderId = await insertOrder({ status: 'canceled' });
+        ids.push(await insertPayment(orderId, 'authorized'));
+      }
+      const repo = new PaymentTransactionsRepository(getPool().db);
+      const quietBefore = new Date(Date.now() + 3_600_000);
+      const seen: string[] = [];
+      let after: FailedOrderReversalCursor | null = null;
+      for (;;) {
+        const page = await repo.listFailedOrderPaymentsNeedingReversal({
+          quietBefore,
+          limit: 1,
+          after,
+        });
+        const last = page[page.length - 1];
+        if (last === undefined) break;
+        seen.push(...page.map((p) => p.paymentId));
+        after = last;
+      }
+      expect(seen.sort()).toEqual([...ids].sort());
     });
   });
 
@@ -452,6 +636,37 @@ describe('payments remediation — integration', () => {
         DRIVER_USER,
       );
       expect(unpaid.reduce((s, e) => s + e.creditCents - e.debitCents, 0)).toBe(800);
+    });
+
+    it('moves earnings credited to a driver who dropped the order onto the delivering driver', async () => {
+      const db = getPool().db;
+      const droppedDriver = stableUuid('user', 'driver-2');
+      // Settled while `droppedDriver` was assigned; DRIVER_USER delivered it.
+      const orderId = await insertOrder({ status: 'delivered', driverId: DRIVER_USER });
+      await insertPayment(orderId, 'settled');
+      await settle(orderId, droppedDriver);
+
+      expect(await new LedgerEntriesRepository(db).listOrdersWithHeldDriverEarnings(10)).toEqual([
+        { orderId },
+      ]);
+      expect(await assignHeldDriverEarnings(db, orderId)).toBe(800);
+      expect(await assignHeldDriverEarnings(db, orderId)).toBe(0);
+      expect(await new LedgerEntriesRepository(db).listOrdersWithHeldDriverEarnings(10)).toEqual(
+        [],
+      );
+      const ledger = new LedgerEntriesRepository(db);
+      const net = (rows: readonly { creditCents: number; debitCents: number }[]): number =>
+        rows.reduce((s, e) => s + e.creditCents - e.debitCents, 0);
+      expect(net(await ledger.listUnpaidForRecipient('driver', DRIVER_USER))).toBe(800);
+      expect(net(await ledger.listUnpaidForRecipient('driver', droppedDriver))).toBe(0);
+    });
+
+    it('does not move earnings while the order is still in flight', async () => {
+      const db = getPool().db;
+      const orderId = await insertOrder({ status: 'en_route_dropoff', driverId: DRIVER_USER });
+      await insertPayment(orderId, 'settled');
+      await settle(orderId, null);
+      expect(await assignHeldDriverEarnings(db, orderId)).toBe(0);
     });
   });
 
@@ -479,10 +694,25 @@ describe('payments remediation — integration', () => {
   });
 
   describe('0031 backfill', () => {
+    const STP = stableUuid('dispensary', 'stp');
+
+    async function runBackfill(): Promise<void> {
+      const sql = await readFile(
+        new URL('../../src/migrations/0031_payments_ledger_payouts.sql', import.meta.url),
+        'utf8',
+      );
+      const backfill = sql
+        .split('--> statement-breakpoint')
+        .filter((stmt) => /^\s*-- \([abcd]\)|INSERT INTO "ledger_entries"/m.test(stmt));
+      expect(backfill).toHaveLength(5);
+      for (const stmt of backfill) await getPool().sql.unsafe(stmt);
+    }
+
     it('allocates entries paid by legacy windowed payouts, cancels no-bank rows, and debits legacy cashouts', async () => {
       const pool = getPool();
       const ledger = new LedgerEntriesRepository(pool.db);
       const payouts = new PayoutsRepository(pool.db);
+      await pool.sql`UPDATE drivers SET aeropay_account_ref = NULL WHERE user_id = ${DRIVER_USER}`;
       // Paid window 2026-05-17 (Central) for the dispensary.
       await ledger.recordTransaction([
         {
@@ -532,14 +762,7 @@ describe('payments remediation — integration', () => {
         status: 'completed',
       });
 
-      const sql = await readFile(
-        new URL('../../src/migrations/0031_payments_ledger_payouts.sql', import.meta.url),
-        'utf8',
-      );
-      const backfill = sql
-        .split('--> statement-breakpoint')
-        .filter((stmt) => /^\s*-- \([abc]\)|INSERT INTO "ledger_entries"/m.test(stmt));
-      for (const stmt of backfill) await pool.sql.unsafe(stmt);
+      await runBackfill();
 
       expect(await payouts.listAllocatedEntryIds(paid.id)).toHaveLength(1);
       expect((await payouts.findById(noBank.id))?.status).toBe('canceled');
@@ -549,6 +772,128 @@ describe('payments remediation — integration', () => {
         SELECT debit_cents AS debit FROM ledger_entries WHERE payout_id = ${cashout.id} AND account_type = 'driver'
       `;
       expect(driverLegs.map((r) => r.debit)).toEqual([1_100]);
+    });
+
+    it('keeps a legacy pending row that may have reached Aeropay, pins its bank, and pays its entries only through it', async () => {
+      const pool = getPool();
+      const ledger = new LedgerEntriesRepository(pool.db);
+      const payouts = new PayoutsRepository(pool.db);
+      await pool.sql`UPDATE dispensaries SET aeropay_account_ref = 'ba_mpls_legacy' WHERE id = ${MPLS}`;
+      await pool.sql`UPDATE dispensaries SET aeropay_account_ref = NULL WHERE id = ${STP}`;
+      await ledger.recordTransaction([
+        {
+          accountType: 'dispensary',
+          accountRef: MPLS,
+          creditCents: 4_000,
+          description: 'window',
+          occurredAt: new Date('2026-05-17T12:00:00Z'),
+        },
+        {
+          accountType: 'dispensary',
+          accountRef: STP,
+          creditCents: 2_500,
+          description: 'window',
+          occurredAt: new Date('2026-05-17T12:00:00Z'),
+        },
+        { accountType: 'platform_revenue', debitCents: 6_500, description: 'offset' },
+      ]);
+      // The old job crashed after inserting this row: it may or may not have
+      // reached Aeropay.
+      const crashed = await payouts.create({
+        recipientType: 'dispensary',
+        recipientId: MPLS,
+        periodStart: '2026-05-17',
+        periodEnd: '2026-05-18',
+        grossCents: 4_000,
+        netCents: 4_000,
+        scheduledFor: '2026-05-18',
+        status: 'pending',
+      });
+      // No bank on file: the old job could never have dispatched it.
+      const neverSent = await payouts.create({
+        recipientType: 'dispensary',
+        recipientId: STP,
+        periodStart: '2026-05-17',
+        periodEnd: '2026-05-18',
+        grossCents: 2_500,
+        netCents: 2_500,
+        scheduledFor: '2026-05-18',
+        status: 'pending',
+      });
+
+      await runBackfill();
+
+      const kept = await payouts.findById(crashed.id);
+      expect(kept).toMatchObject({ status: 'pending', dispatchBankAccountRef: 'ba_mpls_legacy' });
+      expect(await payouts.listAllocatedEntryIds(crashed.id)).toHaveLength(1);
+      // The nightly job finds nothing to pay MPLS a second time...
+      expect(await ledger.listUnpaidForRecipient('dispensary', MPLS)).toEqual([]);
+      const claim = await claimUnpaidEntriesForPayout(pool.db, {
+        recipientType: 'dispensary',
+        recipientId: MPLS,
+        now: NOW,
+      });
+      expect(claim.kind).toBe('nothing');
+      // ...and the stale-pending sweep still sees the legacy row.
+      const stale = await payouts.listStalePending(new Date(Date.now() + 60_000));
+      expect(stale.map((p) => p.id)).toContain(crashed.id);
+
+      // The no-bank row is canceled and its entries stay unpaid for the next run.
+      expect((await payouts.findById(neverSent.id))?.status).toBe('canceled');
+      expect(
+        (await ledger.listUnpaidForRecipient('dispensary', STP)).map((e) => e.creditCents),
+      ).toEqual([2_500]);
+    });
+  });
+
+  describe('PayoutsRepository dispatch helpers (M-26, Workers L1)', () => {
+    it('pins the first dispatch bank account and keeps it on retry', async () => {
+      const payouts = new PayoutsRepository(getPool().db);
+      const row = await payouts.create({
+        recipientType: 'dispensary',
+        recipientId: MPLS,
+        periodStart: '2026-05-17',
+        periodEnd: '2026-05-18',
+        grossCents: 100,
+        netCents: 100,
+        scheduledFor: '2026-05-18',
+      });
+      expect(
+        (await payouts.pinDispatchBankAccount(row.id, 'ba_first'))?.dispatchBankAccountRef,
+      ).toBe('ba_first');
+      expect(
+        (await payouts.pinDispatchBankAccount(row.id, 'ba_relinked'))?.dispatchBankAccountRef,
+      ).toBe('ba_first');
+      await payouts.transitionStatus(row.id, ['pending'], 'processing');
+      expect(await payouts.pinDispatchBankAccount(row.id, 'ba_other')).toBeNull();
+    });
+
+    it('listStalePending pages with a keyset cursor', async () => {
+      const payouts = new PayoutsRepository(getPool().db);
+      const ids: string[] = [];
+      for (let i = 0; i < 3; i += 1) {
+        const row = await payouts.create({
+          recipientType: 'dispensary',
+          recipientId: MPLS,
+          periodStart: '2026-05-17',
+          periodEnd: '2026-05-18',
+          grossCents: 100,
+          netCents: 100,
+          scheduledFor: '2026-05-18',
+        });
+        ids.push(row.id);
+      }
+      const cutoff = new Date(Date.now() + 60_000);
+      const seen: string[] = [];
+      let after: { readonly createdAt: Date; readonly id: string } | null = null;
+      for (;;) {
+        const page = await payouts.listStalePending(cutoff, 2, after);
+        const last = page[page.length - 1];
+        if (last === undefined) break;
+        seen.push(...page.map((p) => p.id));
+        after = last;
+      }
+      expect(seen.sort()).toEqual([...ids].sort());
     });
   });
 });

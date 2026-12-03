@@ -2,7 +2,7 @@
 -- DankDash — 0031_payments_ledger_payouts
 --
 -- Payments remediation for the 2026-12-02 red-team audit (C-2, H-11, H-14,
--- M-3, M-9, M-26). Four changes:
+-- M-3, M-9, M-26, H-10). Six changes:
 --
 -- 1. payout_ledger_allocations — links each ledger entry to the payout that
 --    paid it. The payout job now pays "every unpaid ledger entry" for a
@@ -33,21 +33,43 @@
 --    written by the old code after (or before) a handler ran; they default to
 --    'processed', matching what the old code assumed.
 --
--- Backfill (C-2, H-14):
---   a. Ledger entries already paid by a legacy windowed payout that reached
---      'processing' or 'completed' are allocated to it, so the new job never
---      pays them twice. Entries in windows whose payout failed, was skipped
---      (net <= 0) or never existed stay unpaid and are paid by the next run —
---      they were never paid out.
---   b. Legacy 'pending' windowed driver rows (no bank on file; nothing ever
---      dispatched them) are canceled with reason
---      'superseded_by_unpaid_ledger_payouts'. Their entries stay unpaid and
---      are paid once the driver links a bank.
---   c. Legacy instant cashouts (period dates before 2000-01-01 — the epoch
---      shim the cashout service used) that are pending / processing /
---      completed get the driver-ledger debit they never wrote, tagged with the
---      payout id, so the driver ledger is the single source of truth for what
---      a driver is still owed.
+-- 5. refunds.automatic / refunds.finalize_attempted_at (H-10). A provider
+--    timeout or 5xx during a refund no longer marks the refund `failed` (the
+--    refund may have executed upstream); it stays `pending` and is retried
+--    under the same `refund:<id>` idempotency key. `finalize_attempted_at`
+--    records that a finalize was authorized and reached the provider call, so
+--    the sweeper may retry it; `automatic` marks the failed-order reversal's
+--    own refunds, which the sweeper reuses instead of creating new ones. At
+--    most one automatic refund per order may be open at a time.
+--
+-- 6. payouts.dispatch_bank_account_ref (M-26). The bank account a payout was
+--    first dispatched to. A retry under the same `payout:<id>` key reuses it,
+--    so a recipient who re-links a bank between attempts cannot turn the
+--    retry into an idempotency conflict.
+--
+-- Backfill (C-2, H-14, M-26). Legacy windowed payouts are those with
+-- period_start on or after 2000-01-01; legacy instant cashouts used an epoch
+-- shim and have period_start before it.
+--   a. Legacy windowed 'pending' rows (dispensary or driver) whose recipient
+--      has no bank on file today were never dispatched (the old job could not
+--      dispatch without one). They are canceled with reason
+--      'superseded_by_unpaid_ledger_payouts'; their entries stay unpaid and are
+--      paid by the first run after the recipient links a bank.
+--   b. Every other legacy windowed 'pending' row may have reached Aeropay (the
+--      old job crashed between insert and dispatch, or between dispatch and
+--      the status write). It is kept, pinned to the recipient's current bank,
+--      and its window's entries are allocated to it in (c), so only the
+--      stale-pending sweep pays them, under the same `payout:<id>` key; the
+--      nightly job never pays them a second time.
+--   c. Ledger entries in the window of a legacy windowed payout that is
+--      'pending' (after a), 'processing' or 'completed' are allocated to it.
+--      Entries in windows whose payout failed, was canceled or skipped (net
+--      <= 0), or never existed stay unpaid and are paid by the next run; they
+--      were never paid out.
+--   d. Legacy instant cashouts that are pending / processing / completed get
+--      the driver-ledger debit they never wrote, tagged with the payout id, so
+--      the driver ledger is the single source of truth for what a driver is
+--      still owed.
 -- ============================================================================
 
 CREATE TABLE "payout_ledger_allocations" (
@@ -78,7 +100,49 @@ ALTER TABLE "webhook_events_processed"
   ADD CONSTRAINT "webhook_events_processed_status_chk"
     CHECK (status IN ('processing', 'processed', 'failed'));
 --> statement-breakpoint
--- (a) allocate entries already paid by legacy windowed payouts.
+ALTER TABLE "refunds"
+  ADD COLUMN "automatic" boolean NOT NULL DEFAULT false,
+  ADD COLUMN "finalize_attempted_at" timestamptz;
+--> statement-breakpoint
+CREATE UNIQUE INDEX "refunds_one_open_automatic_uq"
+  ON "refunds" ("order_id")
+  WHERE automatic AND status = 'pending';
+--> statement-breakpoint
+CREATE INDEX "refunds_pending_retry_idx"
+  ON "refunds" ("created_at", "id")
+  WHERE status = 'pending';
+--> statement-breakpoint
+ALTER TABLE "payouts" ADD COLUMN "dispatch_bank_account_ref" text;
+--> statement-breakpoint
+-- (a) cancel legacy windowed pending rows that could never have been dispatched.
+UPDATE "payouts" p
+SET status = 'canceled',
+    failure_reason = 'superseded_by_unpaid_ledger_payouts',
+    updated_at = NOW()
+WHERE p.status = 'pending'
+  AND p.aeropay_payout_ref IS NULL
+  AND p.period_start >= DATE '2000-01-01'
+  AND (
+       (p.recipient_type = 'dispensary' AND NOT EXISTS (
+          SELECT 1 FROM "dispensaries" d
+          WHERE d.id = p.recipient_id AND d.aeropay_account_ref IS NOT NULL))
+    OR (p.recipient_type = 'driver' AND NOT EXISTS (
+          SELECT 1 FROM "drivers" dr
+          WHERE dr.user_id = p.recipient_id AND dr.aeropay_account_ref IS NOT NULL))
+  );
+--> statement-breakpoint
+-- (b) pin the remaining legacy pending rows to the bank the old job would have used.
+UPDATE "payouts" p
+SET dispatch_bank_account_ref = COALESCE(
+      (SELECT d.aeropay_account_ref FROM "dispensaries" d
+        WHERE p.recipient_type = 'dispensary' AND d.id = p.recipient_id),
+      (SELECT dr.aeropay_account_ref FROM "drivers" dr
+        WHERE p.recipient_type = 'driver' AND dr.user_id = p.recipient_id))
+WHERE p.status = 'pending'
+  AND p.period_start >= DATE '2000-01-01'
+  AND p.dispatch_bank_account_ref IS NULL;
+--> statement-breakpoint
+-- (c) allocate entries in the windows of legacy payouts that paid or may pay them.
 INSERT INTO "payout_ledger_allocations" ("ledger_entry_id", "payout_id")
 SELECT le.id, p.id
 FROM "payouts" p
@@ -91,19 +155,10 @@ JOIN "ledger_entries" le
  AND le.occurred_at >= (p.period_start::timestamp AT TIME ZONE 'America/Chicago')
  AND le.occurred_at <  (p.period_end::timestamp AT TIME ZONE 'America/Chicago')
 WHERE p.period_start >= DATE '2000-01-01'
-  AND p.status IN ('processing', 'completed')
+  AND p.status IN ('pending', 'processing', 'completed')
 ON CONFLICT ("ledger_entry_id") DO NOTHING;
 --> statement-breakpoint
--- (b) cancel legacy no-bank pending windowed driver rows.
-UPDATE "payouts"
-SET status = 'canceled',
-    failure_reason = 'superseded_by_unpaid_ledger_payouts'
-WHERE recipient_type = 'driver'
-  AND status = 'pending'
-  AND aeropay_payout_ref IS NULL
-  AND period_start >= DATE '2000-01-01';
---> statement-breakpoint
--- (c) driver-ledger debit for legacy instant cashouts.
+-- (d) driver-ledger debit for legacy instant cashouts.
 INSERT INTO "ledger_entries"
   ("id", "payout_id", "account_type", "account_ref", "debit_cents", "credit_cents", "description", "occurred_at")
 SELECT gen_random_uuid(), p.id, 'driver', p.recipient_id, p.net_cents, 0,

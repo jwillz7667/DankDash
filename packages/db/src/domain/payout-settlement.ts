@@ -75,14 +75,39 @@ const DEFINITIVE_REJECTION_CODES: ReadonlySet<string> = new Set([
   'PAYMENT_AMOUNT_MISMATCH',
 ]);
 
+/** HTTP statuses that, on a REPEATED idempotency key, may be a key conflict. */
+const RETRY_CONFLICT_STATUSES: ReadonlySet<number> = new Set([409, 422]);
+
 /**
- * True when a payout dispatch error proves the provider did NOT create the
- * payout (a 402/404/422-class rejection). Anything else — a timeout, a 5xx, a
- * malformed response — is indeterminate: the payout may exist upstream, so
- * the row must stay `pending` and be retried with the same idempotency key,
- * never failed-and-released (which would let the next run pay the same money
- * under a new key; Workers M-26 / Payments L1).
+ * True when a provider error proves the provider did NOT move the money (a
+ * 402/404/422-class rejection of a payout or a refund). Anything else — a
+ * timeout, a 5xx, a malformed response — is indeterminate: the payout or
+ * refund may exist upstream, so the row must stay `pending` and be retried
+ * with the same idempotency key, never failed (and, for payouts, released),
+ * which would let the next run move the same money under a new key (Workers
+ * M-26 / Payments L1 / H-10).
+ *
+ * `retriedKey`: the idempotency key was (or may have been) sent before. A 409
+ * or 422 then may be the provider refusing a key reused with a different
+ * body rather than a rejection of the money movement, so it is treated as
+ * indeterminate too.
  */
-export function isDefinitivePayoutRejection(err: unknown): boolean {
-  return err instanceof PaymentError && DEFINITIVE_REJECTION_CODES.has(err.code);
+export function isDefinitiveProviderRejection(
+  err: unknown,
+  opts: { readonly retriedKey?: boolean } = {},
+): boolean {
+  if (!(err instanceof PaymentError) || !DEFINITIVE_REJECTION_CODES.has(err.code)) return false;
+  if (opts.retriedKey === true) {
+    const status = err.details['status'];
+    if (typeof status === 'number' && RETRY_CONFLICT_STATUSES.has(status)) return false;
+  }
+  return true;
+}
+
+/** Payout-dispatch spelling of {@link isDefinitiveProviderRejection}. */
+export function isDefinitivePayoutRejection(
+  err: unknown,
+  opts: { readonly retriedKey?: boolean } = {},
+): boolean {
+  return isDefinitiveProviderRejection(err, opts);
 }

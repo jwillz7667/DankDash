@@ -1,5 +1,6 @@
 import { RepositoryError } from '@dankdash/types';
-import { and, asc, desc, eq, gt, inArray, isNull, lt, or, sql, sum } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, inArray, isNull, lt, or, sql, sum, type SQL } from 'drizzle-orm';
+import { type AnyPgColumn } from 'drizzle-orm/pg-core';
 import {
   FAILED_TERMINAL_ORDER_STATUSES,
   PAYMENT_STATUS_PREDECESSORS,
@@ -31,6 +32,16 @@ import {
   type Refund,
 } from '../schema/payments.js';
 import { BaseRepository, newId } from './base.js';
+
+/**
+ * A timestamp column truncated to the millisecond precision a JS `Date`
+ * carries. Keyset cursors compare against a `Date` read back from the row; a
+ * microsecond column (anything stamped by `now()`) would otherwise compare
+ * greater than its own cursor and the page loop would never advance.
+ */
+function msTrunc(column: AnyPgColumn): SQL<Date> {
+  return sql<Date>`date_trunc('milliseconds', ${column})`;
+}
 
 export class PaymentMethodsRepository extends BaseRepository {
   async findById(id: string): Promise<PaymentMethod | null> {
@@ -288,20 +299,42 @@ export class PaymentTransactionsRepository extends BaseRepository {
    * whose order ended in a failed terminal state at least `quietBefore` ago and
    * that still hold money — an uncanceled `initiated` / `authorized` payment,
    * or a `settled` / `partially_refunded` one whose pending + completed refunds
-   * do not yet cover the charge. Oldest order update first, keyset-paginated
-   * on (orders.updated_at, payment id).
+   * do not yet cover the charge. An order whose automatic refund the provider
+   * definitively refused is left to ops (the payment is flagged for review)
+   * instead of being retried with a new refund every tick.
+   *
+   * Oldest order update first, keyset-paginated on (orders.updated_at,
+   * payment id): pass the last row of a page as `after`. The sweeper walks
+   * every page in a tick, so rows that keep failing (a void the provider
+   * refuses, an erroring refund) cannot starve the rows behind them (Workers
+   * L1).
    */
   async listFailedOrderPaymentsNeedingReversal(input: {
     readonly quietBefore: Date;
     readonly limit: number;
-  }): Promise<readonly { readonly paymentId: string; readonly orderId: string }[]> {
+    readonly after?: FailedOrderReversalCursor | null;
+  }): Promise<readonly FailedOrderReversalWorkItem[]> {
     const outstanding = sql<number>`COALESCE((
       SELECT SUM(${refunds.amountCents}) FROM ${refunds}
       WHERE ${refunds.orderId} = ${paymentTransactions.orderId}
         AND ${refunds.status} IN ('pending', 'completed')
     ), 0)`;
+    const rejectedAutomatic = sql`EXISTS (
+      SELECT 1 FROM ${refunds}
+      WHERE ${refunds.orderId} = ${paymentTransactions.orderId}
+        AND ${refunds.automatic} AND ${refunds.status} = 'failed'
+    )`;
+    const after = input.after ?? null;
+    const cursor =
+      after === null
+        ? undefined
+        : sql`(${msTrunc(orders.updatedAt)}, ${paymentTransactions.id}) > (${after.orderUpdatedAt.toISOString()}::timestamptz, ${after.paymentId}::uuid)`;
     return this.db
-      .select({ paymentId: paymentTransactions.id, orderId: paymentTransactions.orderId })
+      .select({
+        paymentId: paymentTransactions.id,
+        orderId: paymentTransactions.orderId,
+        orderUpdatedAt: sql<Date>`${msTrunc(orders.updatedAt)}`.mapWith(orders.updatedAt),
+      })
       .from(paymentTransactions)
       .innerJoin(orders, eq(orders.id, paymentTransactions.orderId))
       .where(
@@ -314,13 +347,25 @@ export class PaymentTransactionsRepository extends BaseRepository {
             and(
               inArray(paymentTransactions.status, ['settled', 'partially_refunded']),
               sql`${outstanding} < ${paymentTransactions.amountCents}`,
+              sql`NOT ${rejectedAutomatic}`,
             ),
           ),
+          cursor,
         ),
       )
-      .orderBy(asc(orders.updatedAt), asc(paymentTransactions.id))
+      .orderBy(asc(msTrunc(orders.updatedAt)), asc(paymentTransactions.id))
       .limit(input.limit);
   }
+}
+
+/** Keyset cursor for {@link PaymentTransactionsRepository.listFailedOrderPaymentsNeedingReversal}. */
+export interface FailedOrderReversalCursor {
+  readonly orderUpdatedAt: Date;
+  readonly paymentId: string;
+}
+
+export interface FailedOrderReversalWorkItem extends FailedOrderReversalCursor {
+  readonly orderId: string;
 }
 
 /**
@@ -459,49 +504,63 @@ export class LedgerEntriesRepository extends BaseRepository {
   }
 
   /**
-   * Driver earnings parked on the held driver account (`driver` with a null
-   * ref) for an order: the tip and delivery fee of an order that settled
-   * before a driver was assigned (Payments M9). Positive = still held.
+   * Net driver earnings an order credited, per driver account ref (`null` =
+   * the held account). Positive nets only. Used to move earnings onto the
+   * driver who actually delivered the order (Payments M9).
    */
-  async heldDriverCentsForOrder(orderId: string): Promise<number> {
-    const [row] = await this.db
+  async driverEarningsByRefForOrder(
+    orderId: string,
+  ): Promise<readonly { readonly accountRef: string | null; readonly netCents: number }[]> {
+    const rows = await this.db
       .select({
-        net: sql<string>`COALESCE(SUM(${ledgerEntries.creditCents}) - SUM(${ledgerEntries.debitCents}), 0)`,
+        accountRef: ledgerEntries.accountRef,
+        net: sql<string>`SUM(${ledgerEntries.creditCents}) - SUM(${ledgerEntries.debitCents})`,
       })
       .from(ledgerEntries)
-      .where(
-        and(
-          eq(ledgerEntries.orderId, orderId),
-          eq(ledgerEntries.accountType, 'driver'),
-          isNull(ledgerEntries.accountRef),
-        ),
-      );
-    return Number(row?.net ?? '0');
+      .where(and(eq(ledgerEntries.orderId, orderId), eq(ledgerEntries.accountType, 'driver')))
+      .groupBy(ledgerEntries.accountRef)
+      .orderBy(asc(ledgerEntries.accountRef));
+    return rows
+      .map((r) => ({ accountRef: r.accountRef, netCents: Number(r.net) }))
+      .filter((r) => r.netCents > 0);
   }
 
   /**
-   * Orders whose driver earnings are still parked on the held account although
-   * a driver has delivered them — the sweeper's backstop for a missed
-   * delivered-event assignment.
+   * Driver earnings of an order that sit on an account other than the
+   * delivering driver's: the held account (the order settled before a driver
+   * was assigned) or a driver who was assigned at settlement and later
+   * dropped the order (Payments M9). Positive = still to move.
+   */
+  async misassignedDriverCentsForOrder(orderId: string, driverId: string | null): Promise<number> {
+    const byRef = await this.driverEarningsByRefForOrder(orderId);
+    return byRef.filter((r) => r.accountRef !== driverId).reduce((sum, r) => sum + r.netCents, 0);
+  }
+
+  /**
+   * Delivered (or disputed) orders whose driver earnings are still credited to
+   * an account other than `orders.driver_id` — the sweeper's backstop for a
+   * missed delivered-event reassignment.
    */
   async listOrdersWithHeldDriverEarnings(
     limit: number,
   ): Promise<readonly { readonly orderId: string }[]> {
-    return this.db
-      .select({ orderId: orders.id })
+    const rows = await this.db
+      .selectDistinct({ orderId: orders.id })
       .from(ledgerEntries)
       .innerJoin(orders, eq(orders.id, ledgerEntries.orderId))
       .where(
         and(
           eq(ledgerEntries.accountType, 'driver'),
-          isNull(ledgerEntries.accountRef),
           sql`${orders.driverId} IS NOT NULL`,
+          sql`${ledgerEntries.accountRef} IS DISTINCT FROM ${orders.driverId}`,
           inArray(orders.status, ['delivered', 'disputed']),
         ),
       )
-      .groupBy(orders.id)
+      .groupBy(orders.id, ledgerEntries.accountRef)
       .having(sql`SUM(${ledgerEntries.creditCents}) - SUM(${ledgerEntries.debitCents}) > 0`)
+      .orderBy(asc(orders.id))
       .limit(limit);
+    return rows;
   }
 }
 
@@ -593,18 +652,70 @@ export class PayoutsRepository extends BaseRepository {
   /**
    * `pending` payouts created before `createdBefore`: rows whose dispatch never
    * completed (the process died between insert and the Aeropay call, or
-   * between the call and the status write) and cashouts created while the
-   * recipient had no bank on file. The payout job's sweeper re-dispatches them
-   * with the same `payout:<id>` idempotency key, so a call that already
-   * reached Aeropay coalesces instead of paying twice (M-26).
+   * between the call and the status write), rows left pending by an
+   * indeterminate Aeropay error, and cashouts created while the recipient had
+   * no bank on file. The payout job's sweeper re-dispatches them with the same
+   * `payout:<id>` idempotency key, so a call that already reached Aeropay
+   * coalesces instead of paying twice (M-26).
+   *
+   * Keyset-paginated on `(created_at, id)` like {@link listStuckProcessing}:
+   * the sweeper walks every page, so rows that stay pending (no bank yet, a
+   * provider outage) cannot starve the rows behind them (Workers L1).
    */
-  async listStalePending(createdBefore: Date, limit = 200): Promise<readonly Payout[]> {
+  async listStalePending(
+    createdBefore: Date,
+    limit = 200,
+    after: { readonly createdAt: Date; readonly id: string } | null = null,
+  ): Promise<readonly Payout[]> {
+    const cursor =
+      after === null
+        ? undefined
+        : sql`(${msTrunc(payouts.createdAt)}, ${payouts.id}) > (${after.createdAt.toISOString()}::timestamptz, ${after.id}::uuid)`;
     return this.db
       .select()
       .from(payouts)
-      .where(and(eq(payouts.status, 'pending'), lt(payouts.createdAt, createdBefore)))
-      .orderBy(asc(payouts.createdAt), asc(payouts.id))
+      .where(and(eq(payouts.status, 'pending'), lt(payouts.createdAt, createdBefore), cursor))
+      .orderBy(asc(msTrunc(payouts.createdAt)), asc(payouts.id))
       .limit(limit);
+  }
+
+  /**
+   * The Aeropay bank account currently on file for a payout recipient
+   * (`dispensaries.aeropay_account_ref` / `drivers.aeropay_account_ref`), or
+   * null when none is linked.
+   */
+  async recipientBankAccountRef(
+    recipientType: PayoutRecipient,
+    recipientId: string,
+  ): Promise<string | null> {
+    const rows =
+      recipientType === 'driver'
+        ? await this.db.execute<{ ref: string | null }>(
+            sql`SELECT aeropay_account_ref AS ref FROM drivers WHERE user_id = ${recipientId}`,
+          )
+        : await this.db.execute<{ ref: string | null }>(
+            sql`SELECT aeropay_account_ref AS ref FROM dispensaries WHERE id = ${recipientId}`,
+          );
+    return rows[0]?.ref ?? null;
+  }
+
+  /**
+   * Record the bank account a pending payout is dispatched to, unless one is
+   * already recorded (M-26). Returns the row with the bank account every
+   * dispatch of this payout must use, or null when the payout is missing or no
+   * longer `pending`. A retry under the same `payout:<id>` key therefore sends
+   * the same body even if the recipient re-linked a bank in between.
+   */
+  async pinDispatchBankAccount(id: string, bankAccountRef: string): Promise<Payout | null> {
+    const [row] = await this.db
+      .update(payouts)
+      .set({
+        dispatchBankAccountRef: sql`COALESCE(${payouts.dispatchBankAccountRef}, ${bankAccountRef})`,
+        updatedAt: new Date(),
+      })
+      .where(and(eq(payouts.id, id), eq(payouts.status, 'pending')))
+      .returning();
+    return row ?? null;
   }
 
   async create(input: Omit<NewPayout, 'id'> & { readonly id?: string }): Promise<Payout> {
@@ -789,6 +900,86 @@ export class RefundsRepository extends BaseRepository {
       .where(and(eq(refunds.id, id), eq(refunds.status, 'pending'), isNull(refunds.approvedBy)))
       .returning();
     return row ?? null;
+  }
+
+  /**
+   * Stamp the first finalize attempt on a pending refund (H-10): from here on
+   * the refund is authorized and may be retried by the sweeper under the same
+   * `refund:<id>` key. Returns null when the refund is no longer pending.
+   */
+  async markFinalizeAttempt(id: string, at: Date): Promise<Refund | null> {
+    const [row] = await this.db
+      .update(refunds)
+      .set({
+        finalizeAttemptedAt: sql`COALESCE(${refunds.finalizeAttemptedAt}, ${at.toISOString()}::timestamptz)`,
+      })
+      .where(and(eq(refunds.id, id), eq(refunds.status, 'pending')))
+      .returning();
+    return row ?? null;
+  }
+
+  /** The order's open (pending) automatic refund, if any (at most one, by index). */
+  async findOpenAutomatic(orderId: string): Promise<Refund | null> {
+    const [row] = await this.db
+      .select()
+      .from(refunds)
+      .where(
+        and(
+          eq(refunds.orderId, orderId),
+          eq(refunds.automatic, true),
+          eq(refunds.status, 'pending'),
+        ),
+      )
+      .limit(1);
+    return row ?? null;
+  }
+
+  /** True when the provider definitively refused an automatic refund for the order. */
+  async hasRejectedAutomatic(orderId: string): Promise<boolean> {
+    const [row] = await this.db
+      .select({ id: refunds.id })
+      .from(refunds)
+      .where(
+        and(
+          eq(refunds.orderId, orderId),
+          eq(refunds.automatic, true),
+          eq(refunds.status, 'failed'),
+        ),
+      )
+      .limit(1);
+    return row !== undefined;
+  }
+
+  /**
+   * Pending refunds the sweeper may (re)finalize (H-10): automatic refunds,
+   * and staff refunds whose finalize already reached the provider (so they
+   * were approved). A staff refund still waiting for admin approval has no
+   * attempt stamp and is never picked up. Created before `createdBefore`,
+   * keyset-paginated on `(created_at, id)`.
+   */
+  async listRetryablePending(input: {
+    readonly createdBefore: Date;
+    readonly limit: number;
+    readonly after?: { readonly createdAt: Date; readonly id: string } | null;
+  }): Promise<readonly Refund[]> {
+    const after = input.after ?? null;
+    const cursor =
+      after === null
+        ? undefined
+        : sql`(${msTrunc(refunds.createdAt)}, ${refunds.id}) > (${after.createdAt.toISOString()}::timestamptz, ${after.id}::uuid)`;
+    return this.db
+      .select()
+      .from(refunds)
+      .where(
+        and(
+          eq(refunds.status, 'pending'),
+          or(eq(refunds.automatic, true), sql`${refunds.finalizeAttemptedAt} IS NOT NULL`),
+          lt(refunds.createdAt, input.createdBefore),
+          cursor,
+        ),
+      )
+      .orderBy(asc(msTrunc(refunds.createdAt)), asc(refunds.id))
+      .limit(input.limit);
   }
 
   /**

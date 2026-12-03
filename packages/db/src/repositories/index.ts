@@ -76,6 +76,8 @@ export {
   PayoutsRepository,
   RefundsRepository,
   accountTypesForRecipient,
+  type FailedOrderReversalCursor,
+  type FailedOrderReversalWorkItem,
 } from './payments.repo.js';
 export {
   type PromoCodePatch,

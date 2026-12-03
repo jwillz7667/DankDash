@@ -21,6 +21,16 @@ UPDATE "payouts"
 SET status = 'pending', failure_reason = NULL
 WHERE status = 'canceled' AND failure_reason = 'superseded_by_unpaid_ledger_payouts';
 --> statement-breakpoint
+ALTER TABLE "payouts" DROP COLUMN IF EXISTS "dispatch_bank_account_ref";
+--> statement-breakpoint
+DROP INDEX IF EXISTS "refunds_pending_retry_idx";
+--> statement-breakpoint
+DROP INDEX IF EXISTS "refunds_one_open_automatic_uq";
+--> statement-breakpoint
+ALTER TABLE "refunds"
+  DROP COLUMN IF EXISTS "finalize_attempted_at",
+  DROP COLUMN IF EXISTS "automatic";
+--> statement-breakpoint
 ALTER TABLE "webhook_events_processed"
   DROP CONSTRAINT IF EXISTS "webhook_events_processed_status_chk",
   DROP COLUMN IF EXISTS "updated_at",

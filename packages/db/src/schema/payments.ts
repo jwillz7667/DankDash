@@ -148,6 +148,8 @@ export const payouts = pgTable(
     initiatedAt: timestamp('initiated_at', { withTimezone: true, mode: 'date' }),
     completedAt: timestamp('completed_at', { withTimezone: true, mode: 'date' }),
     failureReason: text('failure_reason'),
+    /** Bank account of the first dispatch; retries reuse it (M-26, 0031). */
+    dispatchBankAccountRef: text('dispatch_bank_account_ref'),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
   },
@@ -197,6 +199,13 @@ export const refunds = pgTable(
     status: refundStatus('status').notNull().default('pending'),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
     completedAt: timestamp('completed_at', { withTimezone: true, mode: 'date' }),
+    /** Created by the failed-order reversal (H-10), not by staff (0031). */
+    automatic: boolean('automatic').notNull().default(false),
+    /**
+     * Set when a finalize reached the provider call (0031). A pending refund
+     * with this set was authorized and may be retried under `refund:<id>`.
+     */
+    finalizeAttemptedAt: timestamp('finalize_attempted_at', { withTimezone: true, mode: 'date' }),
   },
   (table) => [
     check('refunds_amount_positive', sql`${table.amountCents} > 0`),
@@ -205,6 +214,12 @@ export const refunds = pgTable(
       sql`${table.initiatedBy} != ${table.approvedBy} OR ${table.approvedBy} IS NULL`,
     ),
     index('refunds_order_idx').on(table.orderId),
+    uniqueIndex('refunds_one_open_automatic_uq')
+      .on(table.orderId)
+      .where(sql`${table.automatic} AND ${table.status} = 'pending'`),
+    index('refunds_pending_retry_idx')
+      .on(table.createdAt, table.id)
+      .where(sql`${table.status} = 'pending'`),
   ],
 );
 

@@ -30,6 +30,7 @@ export {
 export * from './repositories/index.js';
 export {
   isDefinitivePayoutRejection,
+  isDefinitiveProviderRejection,
   payoutUpstreamWindow,
   resolvePayoutTerminalTransition,
   type PayoutTerminalResolution,
@@ -51,17 +52,20 @@ export {
   type RefundLedgerOrder,
 } from './domain/refund-ledger.js';
 export {
+  AUTOMATIC_REFUND_REJECTED_REVIEW_REASON,
   assignHeldDriverEarnings,
   centralDate,
   claimUnpaidEntriesForPayout,
   finalizeRefund,
   findRefundablePayment,
+  retryPendingRefund,
   reverseFailedOrderPayment,
   type FailedOrderReversalOutcome,
   type FinalizeRefundOutcome,
   type PaymentFlowDeps,
   type PaymentReversalGateway,
   type PayoutClaim,
+  type RefundRetryOutcome,
 } from './services/payment-flows.js';
 export {
   STALE_SHIFT_INACTIVITY_MS,

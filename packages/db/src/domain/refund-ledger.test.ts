@@ -1,7 +1,11 @@
 import { ExternalServiceError, PaymentError } from '@dankdash/types';
 import { describe, expect, it } from 'vitest';
 import { canAdvancePaymentStatus, isFailedTerminalOrderStatus } from './payment-status.js';
-import { isDefinitivePayoutRejection, payoutUpstreamWindow } from './payout-settlement.js';
+import {
+  isDefinitivePayoutRejection,
+  isDefinitiveProviderRejection,
+  payoutUpstreamWindow,
+} from './payout-settlement.js';
 import {
   buildRefundLedgerEntries,
   isOrderDistributed,
@@ -138,6 +142,17 @@ describe('ledger helpers', () => {
       isDefinitivePayoutRejection(new PaymentError('PAYMENT_PROVIDER_UNAVAILABLE', 'x', {}, 502)),
     ).toBe(false);
     expect(isDefinitivePayoutRejection(new ExternalServiceError('aeropay', 'timeout'))).toBe(false);
+  });
+
+  it('treats a 409 / 422 on a retried idempotency key as indeterminate (M-26)', () => {
+    const conflict = new PaymentError('PAYMENT_DECLINED', 'x', { status: 422 }, 402);
+    const declined = new PaymentError('PAYMENT_DECLINED', 'x', { status: 402 }, 402);
+    expect(isDefinitiveProviderRejection(conflict)).toBe(true);
+    expect(isDefinitiveProviderRejection(conflict, { retriedKey: true })).toBe(false);
+    expect(isDefinitivePayoutRejection(conflict, { retriedKey: true })).toBe(false);
+    expect(isDefinitiveProviderRejection(declined, { retriedKey: true })).toBe(true);
+    const local = new PaymentError('PAYMENT_AMOUNT_MISMATCH', 'x', {}, 422);
+    expect(isDefinitiveProviderRejection(local, { retriedKey: true })).toBe(true);
   });
 
   it('derives the upstream payout window from the row only', () => {
