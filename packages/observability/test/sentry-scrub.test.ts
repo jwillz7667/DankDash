@@ -94,6 +94,47 @@ describe('scrubSentryEvent', () => {
   });
 });
 
+describe('query-string tokens', () => {
+  it('keeps no trace of a query-string token anywhere in the event', () => {
+    const out = scrubSentryEvent({
+      message: 'GET https://api.example/x?token=secret failed',
+      request: {
+        url: 'https://api.example/x?token=secret#frag',
+        method: 'GET',
+        query_string: 'token=secret',
+      },
+      breadcrumbs: [
+        {
+          category: 'http',
+          message: 'GET /x?token=secret',
+          data: {
+            url: 'https://api.example/x?token=secret',
+            'http.query': '?token=secret',
+            'http.fragment': '#secret',
+            method: 'GET',
+          },
+        },
+        { category: 'navigation', data: { from: '/a?token=secret', to: '/b?token=secret' } },
+      ],
+      exception: {
+        values: [{ type: 'Error', value: 'fetch https://api.example/x?token=secret: 500' }],
+      },
+    });
+    expect(JSON.stringify(out)).not.toContain('secret');
+    expect(out.request?.url).toBe('https://api.example/x');
+    expect(out.breadcrumbs?.[0]?.data).toEqual({ url: 'https://api.example/x', method: 'GET' });
+    expect(out.breadcrumbs?.[1]?.data).toEqual({ from: '/a', to: '/b' });
+    expect(out.exception?.values?.[0]?.value).toBe(
+      `fetch https://api.example/x?${SENTRY_CENSOR} 500`,
+    );
+  });
+
+  it('leaves prose question marks alone', () => {
+    const out = scrubSentryEvent({ message: 'is the order ready? yes' });
+    expect(out.message).toBe('is the order ready? yes');
+  });
+});
+
 describe('isSensitiveKey', () => {
   it('matches every pino leaf key regardless of casing or separators', () => {
     for (const key of SENSITIVE_LEAF_KEYS) {

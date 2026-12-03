@@ -11,7 +11,15 @@
  *   - `request.data`         — request bodies (passwords, MFA codes, DOB).
  *   - `request.cookies`      — session cookies.
  *   - `request.query_string` — handoff / reset tokens travel in query strings.
+ *     For the same reason the query and fragment are cut from `request.url`
+ *     (Sentry builds it as the absolute URL including the query) and from
+ *     breadcrumb `data.url`, and breadcrumb `data['http.query']` /
+ *     `data['http.fragment']` are dropped.
  *   - `user` fields other than `id` (email, ip_address, username).
+ *
+ * Free text (`message`, exception `value`, breadcrumb `message`) cannot be
+ * key-scrubbed, so any `?key=value...` query string embedded in it is
+ * replaced by `?[REDACTED]`.
  *
  * What is redacted in place (recursively, by normalised key name):
  *   - `request.headers` credential and signature headers.
@@ -96,6 +104,22 @@ function scrubHeaders(headers: unknown): Record<string, string> | undefined {
   return out;
 }
 
+/** Cut the query string and fragment from a URL (absolute or relative). */
+export function stripUrlQuery(url: string): string {
+  const cut = url.search(/[?#]/);
+  return cut === -1 ? url : url.slice(0, cut);
+}
+
+/** A `?k=v` / `&k=v` query string embedded in free text, up to whitespace or a quote. */
+const EMBEDDED_QUERY = /\?[A-Za-z0-9_.~%-]+=[^\s"'<>`]*/g;
+
+/** Redact query strings embedded in free text (error messages, log lines). */
+export function scrubText(text: string): string {
+  return text.replace(EMBEDDED_QUERY, `?${SENTRY_CENSOR}`);
+}
+
+const DROPPED_BREADCRUMB_DATA_KEYS: ReadonlySet<string> = new Set(['http.query', 'http.fragment']);
+
 export function scrubSentryEvent<E extends Event>(event: E): E {
   const out: E = { ...event };
 
@@ -104,10 +128,23 @@ export function scrubSentryEvent<E extends Event>(event: E): E {
     delete request.data;
     delete request.cookies;
     delete request.query_string;
+    if (typeof request.url === 'string') request.url = stripUrlQuery(request.url);
     const scrubbedHeaders = scrubHeaders(event.request.headers);
     if (scrubbedHeaders === undefined) delete request.headers;
     else request.headers = scrubbedHeaders;
     out.request = request;
+  }
+
+  if (typeof event.message === 'string') {
+    out.message = scrubText(event.message);
+  }
+  if (event.logentry !== undefined) {
+    out.logentry = {
+      ...event.logentry,
+      ...(typeof event.logentry.message === 'string'
+        ? { message: scrubText(event.logentry.message) }
+        : {}),
+    };
   }
 
   if (event.user !== undefined) {
@@ -133,7 +170,11 @@ export function scrubSentryEvent<E extends Event>(event: E): E {
   if (event.exception?.values !== undefined) {
     out.exception = {
       ...event.exception,
-      values: event.exception.values.map((value) => {
+      values: event.exception.values.map((original) => {
+        const value =
+          typeof original.value === 'string'
+            ? { ...original, value: scrubText(original.value) }
+            : original;
         const data = value.mechanism?.data;
         if (value.mechanism === undefined || data === undefined) return value;
         const scrubbed: Record<string, string | boolean> = {};
@@ -148,6 +189,17 @@ export function scrubSentryEvent<E extends Event>(event: E): E {
 }
 
 export function scrubBreadcrumb(crumb: Breadcrumb): Breadcrumb {
-  if (crumb.data === undefined) return crumb;
-  return { ...crumb, data: scrubRecord(crumb.data) ?? {} };
+  const out: Breadcrumb = { ...crumb };
+  if (typeof crumb.message === 'string') out.message = scrubText(crumb.message);
+  if (crumb.data === undefined) return out;
+  const data = Object.fromEntries(
+    Object.entries(scrubRecord(crumb.data) ?? {}).filter(
+      ([key]) => !DROPPED_BREADCRUMB_DATA_KEYS.has(key),
+    ),
+  );
+  if (typeof data['url'] === 'string') data['url'] = stripUrlQuery(data['url']);
+  if (typeof data['to'] === 'string') data['to'] = stripUrlQuery(data['to']);
+  if (typeof data['from'] === 'string') data['from'] = stripUrlQuery(data['from']);
+  out.data = data;
+  return out;
 }
