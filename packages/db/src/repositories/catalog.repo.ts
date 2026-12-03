@@ -1,5 +1,5 @@
 import { RepositoryError } from '@dankdash/types';
-import { and, asc, desc, eq, exists, inArray, isNull, sql, type SQL } from 'drizzle-orm';
+import { and, asc, desc, eq, exists, inArray, isNotNull, isNull, sql, type SQL } from 'drizzle-orm';
 import {
   dispensaryListings,
   productCategories,
@@ -53,10 +53,198 @@ export class ProductCategoriesRepository extends BaseRepository {
   }
 }
 
+/**
+ * Name of the partial unique index that keeps one ACTIVE listing per
+ * (dispensary, sku). Callers map a 23505 on it to 409 LISTING_SKU_TAKEN.
+ */
+export const DISPENSARY_LISTING_ACTIVE_SKU_UNIQUE = 'dispensary_listings_disp_sku_active_uq';
+
+/**
+ * Product columns under admin governance once a product has been forked: the
+ * compliance-relevant identity and potency of the SKU. A potency correction on
+ * a shared source is copied onto every fork, and a vendor cannot diverge a
+ * fork from its source on these columns.
+ */
+export const GOVERNED_PRODUCT_COLUMNS = [
+  'productType',
+  'thcMgPerUnit',
+  'cbdMgPerUnit',
+  'weightGramsPerUnit',
+  'servingCount',
+  'thcMgPerServing',
+] as const satisfies readonly (keyof Product)[];
+
+export type GovernedProductColumn = (typeof GOVERNED_PRODUCT_COLUMNS)[number];
+
+type ProductPatch = Partial<Omit<NewProduct, 'id' | 'createdAt'>>;
+
+/** The governed subset of a patch (only the columns it actually carries). */
+function governedSubset(patch: ProductPatch): ProductPatch {
+  return {
+    ...(patch.productType !== undefined ? { productType: patch.productType } : {}),
+    ...(patch.thcMgPerUnit !== undefined ? { thcMgPerUnit: patch.thcMgPerUnit } : {}),
+    ...(patch.cbdMgPerUnit !== undefined ? { cbdMgPerUnit: patch.cbdMgPerUnit } : {}),
+    ...(patch.weightGramsPerUnit !== undefined
+      ? { weightGramsPerUnit: patch.weightGramsPerUnit }
+      : {}),
+    ...(patch.servingCount !== undefined ? { servingCount: patch.servingCount } : {}),
+    ...(patch.thcMgPerServing !== undefined ? { thcMgPerServing: patch.thcMgPerServing } : {}),
+  };
+}
+
+/**
+ * A patch with every governed column removed. A fork's governed columns are
+ * owned by its source (admin corrections cascade onto them), so a vendor
+ * write to a fork never carries them, even when the value was validated as
+ * equal: a value read before a concurrent admin correction would otherwise
+ * overwrite that correction (audit L-11).
+ */
+export function omitGovernedColumns<T extends ProductPatch>(
+  patch: T,
+): Omit<T, GovernedProductColumn> {
+  const {
+    productType: _productType,
+    thcMgPerUnit: _thcMgPerUnit,
+    cbdMgPerUnit: _cbdMgPerUnit,
+    weightGramsPerUnit: _weightGramsPerUnit,
+    servingCount: _servingCount,
+    thcMgPerServing: _thcMgPerServing,
+    ...rest
+  } = patch;
+  return rest;
+}
+
+/** Outcome of a vendor update of its own product (see `updateForDispensary`). */
+export type VendorProductUpdateResult =
+  | { readonly kind: 'updated'; readonly product: Product }
+  | { readonly kind: 'not_found' }
+  | { readonly kind: 'source_withdrawn'; readonly sourceProductId: string };
+
+export type AdminProductOwnership = 'all' | 'shared' | 'vendor';
+
 export class ProductsRepository extends BaseRepository {
   async findById(id: string): Promise<Product | null> {
     const [row] = await this.db.select().from(products).where(eq(products.id, id)).limit(1);
     return row ?? null;
+  }
+
+  /**
+   * A product as the consumer-facing surfaces may show it: active, not
+   * tombstoned, and passing the same {@link globalVisibilityFilter} the global
+   * browse and search apply. Detail, store-list and favorites reads use this
+   * so a vendor's private (unlisted) product can never be fetched by id.
+   */
+  async findPubliclyVisibleById(id: string): Promise<Product | null> {
+    const [row] = await this.db
+      .select()
+      .from(products)
+      .where(and(eq(products.id, id), ...this.publicVisibilityFilters()))
+      .limit(1);
+    return row ?? null;
+  }
+
+  /** Bulk {@link findPubliclyVisibleById}; invisible ids are simply absent. */
+  async findManyPubliclyVisibleByIds(ids: readonly string[]): Promise<readonly Product[]> {
+    if (ids.length === 0) return [];
+    return this.db
+      .select()
+      .from(products)
+      .where(and(inArray(products.id, ids), ...this.publicVisibilityFilters()));
+  }
+
+  private publicVisibilityFilters(): readonly SQL[] {
+    return [eq(products.isActive, true), isNull(products.deletedAt), this.globalVisibilityFilter()];
+  }
+
+  /**
+   * Admin catalog listing across ownership (audit L-11): admins need to find
+   * vendor-owned products and forks to govern them. `ownership` narrows to the
+   * shared catalog or vendor-owned rows; `dispensaryId` narrows to one owner.
+   * Tombstones are excluded unless `includeDeleted`.
+   */
+  async listForAdmin(input: {
+    readonly ownership: AdminProductOwnership;
+    readonly dispensaryId?: string | undefined;
+    readonly includeDeleted: boolean;
+    readonly limit: number;
+    readonly offset: number;
+  }): Promise<{ readonly results: readonly Product[]; readonly total: number }> {
+    const filters: SQL[] = [];
+    if (input.ownership === 'shared') filters.push(isNull(products.createdByDispensaryId));
+    if (input.ownership === 'vendor') filters.push(isNotNull(products.createdByDispensaryId));
+    if (input.dispensaryId !== undefined) {
+      filters.push(eq(products.createdByDispensaryId, input.dispensaryId));
+    }
+    if (!input.includeDeleted) filters.push(isNull(products.deletedAt));
+    const whereClause = filters.length > 0 ? and(...filters) : undefined;
+
+    const [rows, totalRows] = await Promise.all([
+      this.db
+        .select()
+        .from(products)
+        .where(whereClause)
+        .orderBy(desc(products.updatedAt), desc(products.id))
+        .limit(input.limit)
+        .offset(input.offset),
+      this.db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(products)
+        .where(whereClause),
+    ]);
+    return { results: rows, total: totalRows[0]?.count ?? 0 };
+  }
+
+  /**
+   * Admin update that carries governance to copy-on-write forks (audit L-11),
+   * atomically:
+   *   - the governed columns the patch carries (potency / product type) are
+   *     copied onto every fork of this product;
+   *   - a takedown (`isActive: false`) deactivates every fork too.
+   *     Re-activating the source does not re-activate forks: a fork may have
+   *     been switched off by its vendor for its own reasons.
+   *
+   * Returns the updated row and the ids of every fork touched, or null when
+   * the product does not exist or is tombstoned.
+   */
+  async updateWithForkCascade(
+    id: string,
+    patch: ProductPatch,
+  ): Promise<{ readonly product: Product; readonly forkIds: readonly string[] } | null> {
+    return this.db.transaction(async (tx) => {
+      const now = new Date();
+      const [row] = await tx
+        .update(products)
+        .set({ ...patch, updatedAt: now })
+        .where(and(eq(products.id, id), isNull(products.deletedAt)))
+        .returning();
+      if (row === undefined) return null;
+
+      const forkPatch: ProductPatch = {
+        ...governedSubset(patch),
+        ...(patch.isActive === false ? { isActive: false } : {}),
+      };
+      if (Object.keys(forkPatch).length === 0) return { product: row, forkIds: [] };
+
+      const forks = await tx
+        .update(products)
+        .set({ ...forkPatch, updatedAt: now })
+        .where(and(eq(products.sourceProductId, id), isNull(products.deletedAt)))
+        .returning({ id: products.id });
+      return { product: row, forkIds: forks.map((f) => f.id) };
+    });
+  }
+
+  /**
+   * Every dispensary with a listing (active or not) for any of the products.
+   * Used to invalidate the cached menus a product edit can change.
+   */
+  async listDispensaryIdsListing(productIds: readonly string[]): Promise<readonly string[]> {
+    if (productIds.length === 0) return [];
+    const rows = await this.db
+      .selectDistinct({ dispensaryId: dispensaryListings.dispensaryId })
+      .from(dispensaryListings)
+      .where(inArray(dispensaryListings.productId, productIds));
+    return rows.map((r) => r.dispensaryId);
   }
 
   /**
@@ -123,10 +311,9 @@ export class ProductsRepository extends BaseRepository {
    *                       outer row set deduplicated even when a dispensary
    *                       has multiple listings for the same SKU history.
    *
-   * The dispensary filter intentionally does not require the dispensary
-   * itself to be active — admins listing products by store SKU expect the
-   * same result regardless of operational status. Public callers funnel
-   * through a service that gates on dispensary state before invoking this.
+   * The dispensary filter requires the dispensary itself to be `active` and
+   * not tombstoned (audit L-12): this is the public search surface, so a
+   * paused or deleted store's menu must not be enumerable through it.
    *
    * Pagination is a simple offset/limit. The Phase 4.2 endpoint exposes
    * a max page size of 50 to bound the rank computation cost; an explicit
@@ -275,12 +462,15 @@ export class ProductsRepository extends BaseRepository {
           this.db
             .select({ one: sql`1` })
             .from(dispensaryListings)
+            .innerJoin(dispensaries, eq(dispensaries.id, dispensaryListings.dispensaryId))
             .where(
               and(
                 eq(dispensaryListings.productId, products.id),
                 eq(dispensaryListings.dispensaryId, input.dispensaryId),
                 eq(dispensaryListings.isActive, true),
                 sql`${dispensaryListings.quantityAvailable} > 0`,
+                eq(dispensaries.status, 'active'),
+                isNull(dispensaries.deletedAt),
               ),
             ),
         ),
@@ -369,23 +559,63 @@ export class ProductsRepository extends BaseRepository {
     return row ?? null;
   }
 
+  /**
+   * Vendor update of its own product. For a copy-on-write fork the write is
+   * governed at the data layer (audit L-11):
+   *   - the governed columns are dropped from the patch, so a vendor write can
+   *     never overwrite an admin potency correction that committed after the
+   *     caller validated its request;
+   *   - `isActive: true` is only applied while the source is live, checked
+   *     under a FOR SHARE lock on the source row. That lock conflicts with the
+   *     row lock of an admin takedown (`updateWithForkCascade`), so the
+   *     re-activation either sees the committed takedown and is refused, or
+   *     commits first and is then switched off by the takedown's cascade.
+   *     Lock order is source then fork, the same as the cascade, so the two
+   *     cannot deadlock.
+   */
   async updateForDispensary(
     id: string,
     dispensaryId: string,
     patch: Partial<Omit<NewProduct, 'id' | 'createdAt' | 'createdByDispensaryId'>>,
-  ): Promise<Product | null> {
-    const [row] = await this.db
-      .update(products)
-      .set({ ...patch, updatedAt: new Date() })
-      .where(
-        and(
-          eq(products.id, id),
-          eq(products.createdByDispensaryId, dispensaryId),
-          isNull(products.deletedAt),
-        ),
-      )
-      .returning();
-    return row ?? null;
+  ): Promise<VendorProductUpdateResult> {
+    const owned = and(
+      eq(products.id, id),
+      eq(products.createdByDispensaryId, dispensaryId),
+      isNull(products.deletedAt),
+    );
+    return this.db.transaction(async (tx) => {
+      const [current] = await tx
+        .select({ sourceProductId: products.sourceProductId })
+        .from(products)
+        .where(owned)
+        .limit(1);
+      if (current === undefined) return { kind: 'not_found' } as const;
+
+      let effective = patch;
+      const { sourceProductId } = current;
+      if (sourceProductId !== null) {
+        effective = omitGovernedColumns(patch);
+        if (patch.isActive === true) {
+          const [source] = await tx
+            .select({ isActive: products.isActive, deletedAt: products.deletedAt })
+            .from(products)
+            .where(eq(products.id, sourceProductId))
+            .for('share');
+          if (source === undefined || !source.isActive || source.deletedAt !== null) {
+            return { kind: 'source_withdrawn', sourceProductId } as const;
+          }
+        }
+      }
+
+      const [row] = await tx
+        .update(products)
+        .set({ ...effective, updatedAt: new Date() })
+        .where(owned)
+        .returning();
+      return row === undefined
+        ? ({ kind: 'not_found' } as const)
+        : { kind: 'updated', product: row };
+    });
   }
 
   /** Soft-delete a vendor's own product. Returns true when a row was tombstoned. */
@@ -458,10 +688,14 @@ export class ProductsRepository extends BaseRepository {
    *   3. repoint ONLY the caller's listings onto the copy; other dispensaries'
    *      listings stay on the shared original.
    *
+   * The copy records its lineage in `source_product_id`, so admin governance
+   * on the source (takedown, potency corrections, new COAs) reaches the fork,
+   * and every lab result (COA) of the source is copied onto the fork: the fork
+   * is the same physical SKU, and a product page without its COAs is a
+   * compliance regression (audit L-11).
+   *
    * Returns null when the caller has no listing for the source (never listed, or
-   * a concurrent fork already repointed them). Lab results (COAs) are NOT
-   * copied: they are admin-authored, batch-specific certificates tied to the
-   * original SKU, and the vendor product surface never authors them.
+   * a concurrent fork already repointed them).
    */
   async forkSharedProductForDispensary(input: {
     readonly sourceProductId: string;
@@ -481,11 +715,17 @@ export class ProductsRepository extends BaseRepository {
         .for('update');
       if (lockedListings.length === 0) return null;
 
+      // FOR SHARE serializes the fork against admin governance on the source
+      // (audit L-11): it conflicts with the row lock an admin update or a COA
+      // cascade takes on the source, so either the governance commits first
+      // and this read sees it (a takedown makes the source unforkable, a
+      // correction or COA is copied), or the fork commits first and the
+      // governance cascade, a later statement, sees the committed fork.
       const [source] = await tx
         .select()
         .from(products)
         .where(eq(products.id, input.sourceProductId))
-        .limit(1);
+        .for('share');
       // The source must still be a live shared product. A vendor-owned or
       // tombstoned source is not forkable — the owner path or a 404 applies.
       if (source === undefined) return null;
@@ -512,13 +752,36 @@ export class ProductsRepository extends BaseRepository {
         effectsTags: source.effectsTags,
         flavorTags: source.flavorTags,
         isActive: source.isActive,
-        ...input.patch,
+        // Governed columns always come from the locked source, never the
+        // patch, which may carry a value read before an admin correction.
+        ...omitGovernedColumns(input.patch),
         id: newId(),
         createdByDispensaryId: input.dispensaryId,
+        sourceProductId: source.id,
       } satisfies NewProduct;
 
       const [copy] = await tx.insert(products).values(copyValues).returning();
       if (copy === undefined) throw new RepositoryError('products fork insert returned no row');
+
+      const sourceLabs = await tx
+        .select()
+        .from(productLabResults)
+        .where(eq(productLabResults.productId, source.id));
+      if (sourceLabs.length > 0) {
+        await tx.insert(productLabResults).values(
+          sourceLabs.map((lab) => ({
+            id: newId(),
+            productId: copy.id,
+            batchId: lab.batchId,
+            labName: lab.labName,
+            coaDocumentKey: lab.coaDocumentKey,
+            potencyThc: lab.potencyThc,
+            potencyCbd: lab.potencyCbd,
+            contaminantsPassed: lab.contaminantsPassed,
+            testedAt: lab.testedAt,
+          })),
+        );
+      }
 
       const listingIds = lockedListings.map((l) => l.id);
       await tx
@@ -541,6 +804,11 @@ export class DispensaryListingsRepository extends BaseRepository {
     return row ?? null;
   }
 
+  /**
+   * The ACTIVE listing holding `sku` at this dispensary, if any. Inactive
+   * (deleted) listings have released their SKU (migration 0028), so they are
+   * not a conflict and are not returned.
+   */
   async findByDispensaryAndSku(
     dispensaryId: string,
     sku: string,
@@ -549,7 +817,11 @@ export class DispensaryListingsRepository extends BaseRepository {
       .select()
       .from(dispensaryListings)
       .where(
-        and(eq(dispensaryListings.dispensaryId, dispensaryId), eq(dispensaryListings.sku, sku)),
+        and(
+          eq(dispensaryListings.dispensaryId, dispensaryId),
+          eq(dispensaryListings.sku, sku),
+          eq(dispensaryListings.isActive, true),
+        ),
       )
       .limit(1);
     return row ?? null;
@@ -765,7 +1037,7 @@ export class DispensaryListingsRepository extends BaseRepository {
    * `deleted_at` column on listings because historical orders reference the
    * row by FK (`ON DELETE RESTRICT`); deletion in this context means the
    * listing leaves the public menu surface and the SKU is released for a new
-   * listing to claim. Returns `true` when the row was found and flipped,
+   * listing to claim (the SKU unique index covers active rows only). Returns `true` when the row was found and flipped,
    * `false` when no matching row exists for the dispensary.
    */
   async softDeleteForDispensary(id: string, dispensaryId: string): Promise<boolean> {
@@ -896,6 +1168,49 @@ export class ProductLabResultsRepository extends BaseRepository {
       .returning();
     if (row === undefined) throw new RepositoryError('product_lab_results insert returned no row');
     return row;
+  }
+
+  /**
+   * Append a COA to a product AND to every live fork of it, atomically (audit
+   * L-11): a fork is the same physical SKU, so a new certificate on the source
+   * applies to it too. A fork that already carries the batch is skipped via
+   * the (product_id, batch_id) unique constraint. Returns the source's row.
+   */
+  async createWithForkCascade(input: Omit<NewProductLabResult, 'id'>): Promise<ProductLabResult> {
+    return this.db.transaction(async (tx) => {
+      // Lock the source before the insert so a fork being created
+      // concurrently (which reads the source FOR SHARE and then copies its
+      // COAs) is serialized against this cascade: either the fork copies this
+      // COA, or this cascade's fork lookup sees the committed fork. The lab
+      // insert's FK alone only takes FOR KEY SHARE, which conflicts with
+      // nothing the fork holds. NO KEY UPDATE is enough to conflict with
+      // FOR SHARE without blocking unrelated FK inserts (listings, favorites).
+      await tx
+        .select({ id: products.id })
+        .from(products)
+        .where(eq(products.id, input.productId))
+        .for('no key update');
+      const [row] = await tx
+        .insert(productLabResults)
+        .values({ ...input, id: newId() })
+        .returning();
+      if (row === undefined) {
+        throw new RepositoryError('product_lab_results insert returned no row');
+      }
+      const forks = await tx
+        .select({ id: products.id })
+        .from(products)
+        .where(and(eq(products.sourceProductId, input.productId), isNull(products.deletedAt)));
+      if (forks.length > 0) {
+        await tx
+          .insert(productLabResults)
+          .values(forks.map((fork) => ({ ...input, id: newId(), productId: fork.id })))
+          .onConflictDoNothing({
+            target: [productLabResults.productId, productLabResults.batchId],
+          });
+      }
+      return row;
+    });
   }
 
   async listForProduct(productId: string): Promise<readonly ProductLabResult[]> {

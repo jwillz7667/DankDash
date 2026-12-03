@@ -1,6 +1,8 @@
 /**
  * /v1/admin/products HTTP surface.
  *
+ *   GET   /v1/admin/products              — list across ownership
+ *                                           (vendor-owned and forks too).
  *   POST  /v1/admin/products              — create. Body validated by
  *                                           CreateProductRequestDto.
  *   PATCH /v1/admin/products/:id          — partial update. Empty body
@@ -23,12 +25,14 @@
 import {
   Body,
   Controller,
+  Get,
   HttpCode,
   HttpStatus,
   Param,
   ParseUUIDPipe,
   Patch,
   Post,
+  Query,
   UseGuards,
 } from '@nestjs/common';
 import { RateLimit } from '../../../common/decorators/rate-limit.decorator.js';
@@ -38,7 +42,9 @@ import { AdminProductsService } from './admin-products.service.js';
 import {
   CreateLabResultRequestDto,
   CreateProductRequestDto,
+  ListAdminProductsQueryDto,
   PatchProductRequestDto,
+  type AdminProductListResponse,
 } from './dto/index.js';
 import type { ProductResponse } from '../dto/index.js';
 
@@ -47,6 +53,12 @@ import type { ProductResponse } from '../dto/index.js';
 @Roles('admin', 'superadmin')
 export class AdminProductsController {
   constructor(private readonly admin: AdminProductsService) {}
+
+  @Get()
+  @RateLimit({ name: 'admin-product-list', tracker: 'user', limit: 60, windowMs: 60_000 })
+  list(@Query() query: ListAdminProductsQueryDto): Promise<AdminProductListResponse> {
+    return this.admin.list(query);
+  }
 
   @Post()
   @HttpCode(HttpStatus.CREATED)

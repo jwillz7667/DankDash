@@ -11,9 +11,10 @@
  *                   against the global catalog (a listing for a non-existent
  *                   product would fail at the FK with a generic 500; the
  *                   pre-flight returns a typed 422). Pre-flights
- *                   (dispensaryId, sku) uniqueness so a SKU collision lands
- *                   as 409 matching `dispensary_listings_disp_sku_uq`
- *                   instead of a raw DB error.
+ *                   active (dispensaryId, sku) uniqueness so a SKU collision
+ *                   lands as 409 LISTING_SKU_TAKEN; a concurrent create that
+ *                   loses the race on `dispensary_listings_disp_sku_active_uq`
+ *                   is mapped to the same 409.
  *
  *   patch()       — PATCH /v1/vendor/listings/:id. Empty bodies rejected
  *                   here so the error message can be specific. Cross-checks
@@ -27,7 +28,8 @@
  *                   via `softDeleteForDispensary`. The schema cannot hard
  *                   delete because historical orders FK the row (`ON DELETE
  *                   RESTRICT`); the public menu joins on `isActive = true`
- *                   so deactivation is what the customer sees as removed.
+ *                   so deactivation is what the customer sees as removed,
+ *                   and the SKU is released for a new listing.
  *                   Idempotent: deactivating a row that no longer matches
  *                   (either deleted or belongs to another dispensary) is
  *                   404 so the response cannot distinguish the two.
@@ -52,6 +54,8 @@
  * in-memory fakes.
  */
 import {
+  DISPENSARY_LISTING_ACTIVE_SKU_UNIQUE,
+  isUniqueViolationOn,
   sql,
   type DispensaryListingsRepository,
   type Database,
@@ -64,12 +68,12 @@ import {
 import { ConflictError, NotFoundError, ValidationError } from '@dankdash/types';
 import { Injectable } from '@nestjs/common';
 import {
+  PRODUCT_IMAGE_FAMILIES,
   assertProductCategoryExists,
-  assertProductImageKeysOwned,
   toNewProductColumns,
 } from '../../catalog/vendor/vendor-product-write.js';
 import { CatalogCacheService } from '../../catalog-cache/catalog-cache.service.js';
-import { isImageKeyOwnedBy } from './listing-image-keys.js';
+import { UploadedImageKeysService } from '../../storage/uploaded-image-keys.service.js';
 import type {
   CreateListingRequest,
   CreateMenuItemRequest,
@@ -101,6 +105,8 @@ export class VendorListingsService {
      * (non-transaction-scoped) repo before opening the write transaction.
      */
     private readonly categories: ProductCategoriesRepository,
+    /** Strict key shape + uploaded-object checks for every new image key. */
+    private readonly images: UploadedImageKeysService,
   ) {}
 
   async list(ctx: VendorContext): Promise<ListingListResponse> {
@@ -113,48 +119,52 @@ export class VendorListingsService {
   }
 
   async create(ctx: VendorContext, body: CreateListingRequest): Promise<ListingResponse> {
-    const result = await this.withScope(ctx, async ({ listings, products }) => {
-      const product = await products.findById(body.productId);
-      // A listing may bind to a GLOBAL catalog product (createdByDispensaryId
-      // === null) or to THIS dispensary's own authored product — never to
-      // another tenant's private product. A foreign-owned product is reported
-      // identically to a missing one, so probing can't reveal another store's
-      // catalog.
-      const ownableByCaller =
-        product !== null &&
-        (product.createdByDispensaryId === null ||
-          product.createdByDispensaryId === ctx.dispensaryId);
-      if (product?.deletedAt !== null || !product.isActive || !ownableByCaller) {
-        throw new ValidationError(
-          'productId references a product that does not exist or is not active',
-          { productId: body.productId },
-        );
-      }
-      const dup = await listings.findByDispensaryAndSku(ctx.dispensaryId, body.sku);
-      if (dup !== null) {
-        throw new ConflictError(
-          'LISTING_SKU_TAKEN',
-          'A listing with this SKU already exists for this dispensary',
-          { dispensaryId: ctx.dispensaryId, sku: body.sku },
-        );
-      }
-      if (body.imageKeys !== undefined) {
-        this.assertImageKeysOwned(ctx.dispensaryId, body.imageKeys);
-      }
-      const row = await listings.create({
-        dispensaryId: ctx.dispensaryId,
-        productId: body.productId,
-        sku: body.sku,
-        priceCents: body.priceCents,
-        compareAtPriceCents: body.compareAtPriceCents ?? null,
-        ...(body.quantityAvailable !== undefined
-          ? { quantityAvailable: body.quantityAvailable }
-          : {}),
-        ...(body.imageKeys !== undefined ? { imageKeys: body.imageKeys } : {}),
-        metrcPackageTag: body.metrcPackageTag ?? null,
-      });
-      return projectListing(row);
-    });
+    if (body.imageKeys !== undefined) {
+      await this.assertListingImages(ctx, body.imageKeys, []);
+    }
+    const result = await this.withSkuConflictMapped(
+      ctx,
+      body.sku,
+      async ({ listings, products }) => {
+        const product = await products.findById(body.productId);
+        // A listing may bind to a GLOBAL catalog product (createdByDispensaryId
+        // === null) or to THIS dispensary's own authored product — never to
+        // another tenant's private product. A foreign-owned product is reported
+        // identically to a missing one, so probing can't reveal another store's
+        // catalog.
+        const ownableByCaller =
+          product !== null &&
+          (product.createdByDispensaryId === null ||
+            product.createdByDispensaryId === ctx.dispensaryId);
+        if (product?.deletedAt !== null || !product.isActive || !ownableByCaller) {
+          throw new ValidationError(
+            'productId references a product that does not exist or is not active',
+            { productId: body.productId },
+          );
+        }
+        const dup = await listings.findByDispensaryAndSku(ctx.dispensaryId, body.sku);
+        if (dup !== null) {
+          throw new ConflictError(
+            'LISTING_SKU_TAKEN',
+            'A listing with this SKU already exists for this dispensary',
+            { dispensaryId: ctx.dispensaryId, sku: body.sku },
+          );
+        }
+        const row = await listings.create({
+          dispensaryId: ctx.dispensaryId,
+          productId: body.productId,
+          sku: body.sku,
+          priceCents: body.priceCents,
+          compareAtPriceCents: body.compareAtPriceCents ?? null,
+          ...(body.quantityAvailable !== undefined
+            ? { quantityAvailable: body.quantityAvailable }
+            : {}),
+          ...(body.imageKeys !== undefined ? { imageKeys: body.imageKeys } : {}),
+          metrcPackageTag: body.metrcPackageTag ?? null,
+        });
+        return projectListing(row);
+      },
+    );
     // Invalidate after the tx commits — a write that rolls back leaves the
     // cache untouched, which is correct. The menu projection is the only
     // public surface a listing edit reaches; the feed key is unaffected.
@@ -182,31 +192,40 @@ export class VendorListingsService {
   ): Promise<ListingWithProductResponse> {
     await assertProductCategoryExists(this.categories, body.product.categoryId);
     if (body.product.imageKeys !== undefined) {
-      assertProductImageKeysOwned(ctx.dispensaryId, body.product.imageKeys);
-    }
-    const result = await this.withScope(ctx, async ({ listings, products }) => {
-      const dup = await listings.findByDispensaryAndSku(ctx.dispensaryId, body.listing.sku);
-      if (dup !== null) {
-        throw new ConflictError(
-          'LISTING_SKU_TAKEN',
-          'A listing with this SKU already exists for this dispensary',
-          { dispensaryId: ctx.dispensaryId, sku: body.listing.sku },
-        );
-      }
-      const product = await products.create(toNewProductColumns(ctx.dispensaryId, body.product));
-      const listing = await listings.create({
+      await this.images.assertBindable({
         dispensaryId: ctx.dispensaryId,
-        productId: product.id,
-        sku: body.listing.sku,
-        priceCents: body.listing.priceCents,
-        compareAtPriceCents: body.listing.compareAtPriceCents ?? null,
-        ...(body.listing.quantityAvailable !== undefined
-          ? { quantityAvailable: body.listing.quantityAvailable }
-          : {}),
-        metrcPackageTag: body.listing.metrcPackageTag ?? null,
+        field: 'imageKeys',
+        keys: body.product.imageKeys,
+        families: PRODUCT_IMAGE_FAMILIES,
       });
-      return projectListingWithProduct(listing, product);
-    });
+    }
+    const result = await this.withSkuConflictMapped(
+      ctx,
+      body.listing.sku,
+      async ({ listings, products }) => {
+        const dup = await listings.findByDispensaryAndSku(ctx.dispensaryId, body.listing.sku);
+        if (dup !== null) {
+          throw new ConflictError(
+            'LISTING_SKU_TAKEN',
+            'A listing with this SKU already exists for this dispensary',
+            { dispensaryId: ctx.dispensaryId, sku: body.listing.sku },
+          );
+        }
+        const product = await products.create(toNewProductColumns(ctx.dispensaryId, body.product));
+        const listing = await listings.create({
+          dispensaryId: ctx.dispensaryId,
+          productId: product.id,
+          sku: body.listing.sku,
+          priceCents: body.listing.priceCents,
+          compareAtPriceCents: body.listing.compareAtPriceCents ?? null,
+          ...(body.listing.quantityAvailable !== undefined
+            ? { quantityAvailable: body.listing.quantityAvailable }
+            : {}),
+          metrcPackageTag: body.listing.metrcPackageTag ?? null,
+        });
+        return projectListingWithProduct(listing, product);
+      },
+    );
     await this.cache.invalidateListing(ctx.dispensaryId);
     return result;
   }
@@ -215,7 +234,17 @@ export class VendorListingsService {
     if (Object.keys(body).length === 0) {
       throw new ValidationError('Patch body must include at least one field', { listingId: id });
     }
-    const result = await this.withScope(ctx, async ({ listings }) => {
+    if (body.imageKeys !== undefined) {
+      // Image checks HEAD R2, so they run before the write transaction opens
+      // rather than holding row locks across network calls. The persisted keys
+      // are the baseline: only newly-bound keys are re-verified.
+      const current = await this.withScope(ctx, ({ listings }) =>
+        listings.findByIdForDispensary(id, ctx.dispensaryId),
+      );
+      if (current === null) throw new NotFoundError('Listing', id);
+      await this.assertListingImages(ctx, body.imageKeys, current.imageKeys);
+    }
+    const result = await this.withSkuConflictMapped(ctx, body.sku, async ({ listings }) => {
       const existing = await listings.findByIdForDispensary(id, ctx.dispensaryId);
       if (existing === null) {
         throw new NotFoundError('Listing', id);
@@ -226,22 +255,19 @@ export class VendorListingsService {
       // existing strike price would otherwise slip through.
       this.enforcePriceInvariants(existing, body);
 
-      // Every image key must sit under this dispensary's own R2 prefix —
-      // reject an attempt to point the listing at another tenant's objects
-      // before it reaches the row.
-      if (body.imageKeys !== undefined) {
-        this.assertImageKeysOwned(ctx.dispensaryId, body.imageKeys);
-      }
-
-      // SKU rename also collides with the unique index; pre-flight so
-      // the response is a typed 409 not a raw DB error.
-      if (body.sku !== undefined && body.sku !== existing.sku) {
-        const dup = await listings.findByDispensaryAndSku(ctx.dispensaryId, body.sku);
+      // A SKU rename, or re-activating a deleted listing whose SKU has since
+      // been claimed, collides with the active-SKU unique index. Pre-flight
+      // so the common case is a typed 409; withSkuConflictMapped covers the
+      // race where a concurrent create claims the SKU after this read.
+      const nextSku = body.sku ?? existing.sku;
+      const nextActive = body.isActive ?? existing.isActive;
+      if (nextActive && (nextSku !== existing.sku || !existing.isActive)) {
+        const dup = await listings.findByDispensaryAndSku(ctx.dispensaryId, nextSku);
         if (dup !== null && dup.id !== id) {
           throw new ConflictError(
             'LISTING_SKU_TAKEN',
             'A listing with this SKU already exists for this dispensary',
-            { dispensaryId: ctx.dispensaryId, sku: body.sku },
+            { dispensaryId: ctx.dispensaryId, sku: nextSku },
           );
         }
       }
@@ -342,21 +368,48 @@ export class VendorListingsService {
   }
 
   /**
-   * Defends the cross-tenant boundary on image keys. The DTO already capped
-   * the count and string length; here we reject any key that does not sit
-   * under this dispensary's own R2 prefix, so a vendor cannot bind its public
-   * listing to another tenant's (or the admin catalog's) uploaded objects.
-   * The presign endpoint only ever mints keys under this prefix, so a
-   * legitimate round-trip always passes.
+   * Like {@link withScope}, but a unique violation on the active-SKU index is
+   * reported as the typed 409 the pre-flight would have produced. The index,
+   * not the pre-flight read, is what makes concurrent creates race-safe: two
+   * requests can both pass the read, and exactly one insert commits.
    */
-  private assertImageKeysOwned(dispensaryId: string, keys: readonly string[]): void {
-    const foreign = keys.filter((key) => !isImageKeyOwnedBy(dispensaryId, key));
-    if (foreign.length > 0) {
-      throw new ValidationError('imageKeys must reference objects uploaded under this dispensary', {
-        dispensaryId,
-        foreign,
-      });
+  private async withSkuConflictMapped<T>(
+    ctx: VendorContext,
+    sku: string | undefined,
+    fn: (deps: ScopedRepos) => Promise<T>,
+  ): Promise<T> {
+    try {
+      return await this.withScope(ctx, fn);
+    } catch (err) {
+      if (isUniqueViolationOn(err, DISPENSARY_LISTING_ACTIVE_SKU_UNIQUE)) {
+        throw new ConflictError(
+          'LISTING_SKU_TAKEN',
+          'A listing with this SKU already exists for this dispensary',
+          { dispensaryId: ctx.dispensaryId, ...(sku !== undefined ? { sku } : {}) },
+        );
+      }
+      throw err;
     }
+  }
+
+  /**
+   * Defends the cross-tenant boundary on listing image keys (audit L-10,
+   * L-16): every key not already on the row must be a strict-shape key minted
+   * under this dispensary's `listings/` family, and an uploaded object within
+   * the size ceiling.
+   */
+  private assertListingImages(
+    ctx: VendorContext,
+    keys: readonly string[],
+    baseline: readonly string[],
+  ): Promise<void> {
+    return this.images.assertBindable({
+      dispensaryId: ctx.dispensaryId,
+      field: 'imageKeys',
+      keys,
+      families: ['listings'],
+      baseline,
+    });
   }
 
   private enforcePriceInvariants(existing: DispensaryListing, patch: PatchListingRequest): void {

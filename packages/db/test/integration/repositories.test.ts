@@ -14,6 +14,7 @@ import {
   CartItemsRepository,
   CartsRepository,
   ComplianceChecksRepository,
+  DISPENSARY_LISTING_ACTIVE_SKU_UNIQUE,
   DispatchOffersRepository,
   DispensariesRepository,
   DispensaryListingsRepository,
@@ -32,6 +33,7 @@ import {
   PaymentTransactionsRepository,
   PayoutsRepository,
   ProductCategoriesRepository,
+  ProductLabResultsRepository,
   ProductsRepository,
   PushTokensRepository,
   RefundsRepository,
@@ -40,6 +42,7 @@ import {
   UserIdDocumentsRepository,
   UsersRepository,
   WebhookEventsProcessedRepository,
+  isUniqueViolationOn,
   newId,
   stableUuid,
 } from '../../src/index.js';
@@ -974,6 +977,438 @@ describe('repository coverage', () => {
       expect(winners).toHaveLength(1);
       const winner = winners[0]!;
       expect((await listings.findById(listing.id))?.productId).toBe(winner.product.id);
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // Catalog governance (audit 2026-12-02 L-11, L-12, L-14; migration 0028)
+  // -------------------------------------------------------------------------
+
+  describe('Catalog governance', () => {
+    async function flowerCategoryId(): Promise<string> {
+      const cat = await new ProductCategoriesRepository(getPool().db).findBySlug('flower');
+      if (cat === null) throw new Error('seed missing flower category');
+      return cat.id;
+    }
+
+    async function sharedWithMplsFork(token: string): Promise<{
+      shared: Awaited<ReturnType<ProductsRepository['create']>>;
+      forkId: string;
+    }> {
+      const pool = getPool();
+      const products = new ProductsRepository(pool.db);
+      const listings = new DispensaryListingsRepository(pool.db);
+      const labs = new ProductLabResultsRepository(pool.db);
+      const shared = await products.create({
+        categoryId: await flowerCategoryId(),
+        brand: 'Admin',
+        name: `Gov ${token}`,
+        productType: 'flower',
+        thcMgPerUnit: '700.000',
+        weightGramsPerUnit: '3.500',
+      });
+      await labs.create({
+        productId: shared.id,
+        batchId: `B-${token}`,
+        labName: 'Lab One',
+        potencyThc: '20.000',
+        testedAt: '2026-10-01',
+      });
+      await listings.create({
+        dispensaryId: MPLS,
+        productId: shared.id,
+        sku: `SKU-${newId()}`,
+        priceCents: 4500,
+        quantityAvailable: 5,
+      });
+      await listings.create({
+        dispensaryId: STP,
+        productId: shared.id,
+        sku: `SKU-${newId()}`,
+        priceCents: 4500,
+        quantityAvailable: 5,
+      });
+      const fork = await products.forkSharedProductForDispensary({
+        sourceProductId: shared.id,
+        dispensaryId: MPLS,
+        patch: { name: `Fork ${token}` },
+      });
+      if (fork === null) throw new Error('fork unexpectedly null');
+      return { shared, forkId: fork.product.id };
+    }
+
+    it('records fork lineage and copies the source COAs onto the fork', async () => {
+      const token = `lin${Date.now().toString(36)}`;
+      const { shared, forkId } = await sharedWithMplsFork(token);
+      const pool = getPool();
+      const fork = await new ProductsRepository(pool.db).findById(forkId);
+      expect(fork?.sourceProductId).toBe(shared.id);
+      const forkLabs = await new ProductLabResultsRepository(pool.db).listForProduct(forkId);
+      expect(forkLabs.map((l) => l.batchId)).toEqual([`B-${token}`]);
+      expect(forkLabs[0]?.potencyThc).toBe('20.000');
+    });
+
+    it('cascades admin potency corrections and takedowns to forks, not reactivation', async () => {
+      const token = `cas${Date.now().toString(36)}`;
+      const { shared, forkId } = await sharedWithMplsFork(token);
+      const products = new ProductsRepository(getPool().db);
+
+      const corrected = await products.updateWithForkCascade(shared.id, {
+        thcMgPerUnit: '650.000',
+        name: `Renamed ${token}`,
+      });
+      expect(corrected?.forkIds).toEqual([forkId]);
+      let fork = await products.findById(forkId);
+      expect(fork?.thcMgPerUnit).toBe('650.000');
+      // Non-governed columns stay the vendor's own.
+      expect(fork?.name).toBe(`Fork ${token}`);
+
+      const takedown = await products.updateWithForkCascade(shared.id, { isActive: false });
+      expect(takedown?.forkIds).toEqual([forkId]);
+      fork = await products.findById(forkId);
+      expect(fork?.isActive).toBe(false);
+
+      const reactivated = await products.updateWithForkCascade(shared.id, { isActive: true });
+      expect(reactivated?.forkIds).toEqual([]);
+      fork = await products.findById(forkId);
+      expect(fork?.isActive).toBe(false);
+
+      // A name-only patch touches no fork.
+      const nameOnly = await products.updateWithForkCascade(shared.id, { name: `N ${token}` });
+      expect(nameOnly?.forkIds).toEqual([]);
+      expect(await products.updateWithForkCascade(newId(), { name: 'x' })).toBeNull();
+    });
+
+    it('appends a new source COA to every live fork, skipping batches it already has', async () => {
+      const token = `coa${Date.now().toString(36)}`;
+      const { shared, forkId } = await sharedWithMplsFork(token);
+      const labs = new ProductLabResultsRepository(getPool().db);
+      const created = await labs.createWithForkCascade({
+        productId: shared.id,
+        batchId: `B2-${token}`,
+        labName: 'Lab Two',
+        testedAt: '2026-11-01',
+      });
+      expect(created.productId).toBe(shared.id);
+      const forkBatches = (await labs.listForProduct(forkId)).map((l) => l.batchId).sort();
+      expect(forkBatches).toEqual([`B-${token}`, `B2-${token}`].sort());
+    });
+
+    /** Resolves to 'pending' when `p` has not settled within `ms`. */
+    async function settledWithin(p: Promise<unknown>, ms: number): Promise<'settled' | 'pending'> {
+      const timer = new Promise<'pending'>((resolve) => setTimeout(() => resolve('pending'), ms));
+      return Promise.race([p.then(() => 'settled' as const), timer]);
+    }
+
+    async function sharedListedByMpls(token: string): Promise<string> {
+      const pool = getPool();
+      const shared = await new ProductsRepository(pool.db).create({
+        categoryId: await flowerCategoryId(),
+        brand: 'Admin',
+        name: `Race ${token}`,
+        productType: 'flower',
+        thcMgPerUnit: '700.000',
+        weightGramsPerUnit: '3.500',
+      });
+      await new DispensaryListingsRepository(pool.db).create({
+        dispensaryId: MPLS,
+        productId: shared.id,
+        sku: `SKU-${newId()}`,
+        priceCents: 4500,
+        quantityAvailable: 5,
+      });
+      return shared.id;
+    }
+
+    it('serializes a fork behind an in-flight admin takedown of its source', async () => {
+      const pool = getPool();
+      const products = new ProductsRepository(pool.db);
+      const sharedId = await sharedListedByMpls(`tdn${Date.now().toString(36)}`);
+
+      let fork: ReturnType<ProductsRepository['forkSharedProductForDispensary']> | undefined;
+      await pool.sql.begin(async (admin) => {
+        // The admin takedown has updated the source but not committed yet.
+        await admin`UPDATE products SET is_active = false, updated_at = now() WHERE id = ${sharedId}`;
+        fork = products.forkSharedProductForDispensary({
+          sourceProductId: sharedId,
+          dispensaryId: MPLS,
+          patch: { name: 'Racing fork' },
+        });
+        // A plain read would not wait (MVCC) and would fork the still-live
+        // source; the FOR SHARE read must block on the admin's row lock.
+        expect(await settledWithin(fork, 400)).toBe('pending');
+      });
+      if (fork === undefined) throw new Error('fork was not started');
+      // After the takedown commits the source is no longer forkable.
+      expect(await fork).toBeNull();
+      const forks = await pool.sql<{ id: string }[]>`
+        SELECT id FROM products WHERE source_product_id = ${sharedId} AND is_active`;
+      expect(forks).toHaveLength(0);
+    });
+
+    it('copies an admin potency correction that commits while the fork waits', async () => {
+      const pool = getPool();
+      const products = new ProductsRepository(pool.db);
+      const sharedId = await sharedListedByMpls(`pot${Date.now().toString(36)}`);
+
+      let fork: ReturnType<ProductsRepository['forkSharedProductForDispensary']> | undefined;
+      await pool.sql.begin(async (admin) => {
+        await admin`UPDATE products SET thc_mg_per_unit = 650, updated_at = now() WHERE id = ${sharedId}`;
+        fork = products.forkSharedProductForDispensary({
+          sourceProductId: sharedId,
+          dispensaryId: MPLS,
+          // A stale governed value from the caller's earlier read is ignored.
+          patch: { name: 'Racing fork', thcMgPerUnit: '700.000' },
+        });
+        expect(await settledWithin(fork, 400)).toBe('pending');
+      });
+      if (fork === undefined) throw new Error('fork was not started');
+      const result = await fork;
+      expect(result?.product.thcMgPerUnit).toBe('650.000');
+      expect(result?.product.name).toBe('Racing fork');
+    });
+
+    it('serializes a COA cascade with a fork in flight so the fork carries the COA', async () => {
+      const pool = getPool();
+      const labs = new ProductLabResultsRepository(pool.db);
+      const token = `cfk${Date.now().toString(36)}`;
+      const sharedId = await sharedListedByMpls(token);
+      const forkId = newId();
+
+      let coa: ReturnType<ProductLabResultsRepository['createWithForkCascade']> | undefined;
+      await pool.sql.begin(async (forkTx) => {
+        // The steps of forkSharedProductForDispensary up to its COA copy:
+        // lock the source FOR SHARE, insert the fork, copy the source's labs.
+        await forkTx`SELECT id FROM products WHERE id = ${sharedId} FOR SHARE`;
+        await forkTx`
+          INSERT INTO products (id, category_id, brand, name, product_type, thc_mg_per_unit,
+                                weight_grams_per_unit, created_by_dispensary_id, source_product_id)
+          SELECT ${forkId}, category_id, brand, name, product_type, thc_mg_per_unit,
+                 weight_grams_per_unit, ${MPLS}, id
+          FROM products WHERE id = ${sharedId}`;
+        await forkTx`
+          INSERT INTO product_lab_results (id, product_id, batch_id, lab_name, tested_at)
+          SELECT gen_random_uuid(), ${forkId}, batch_id, lab_name, tested_at
+          FROM product_lab_results WHERE product_id = ${sharedId}`;
+        coa = labs.createWithForkCascade({
+          productId: sharedId,
+          batchId: `B-${token}`,
+          labName: 'Lab Race',
+          testedAt: '2026-11-15',
+        });
+        // Without the source lock the cascade would commit now, before the
+        // fork is visible to it, and the fork would never get this COA.
+        expect(await settledWithin(coa, 400)).toBe('pending');
+      });
+      if (coa === undefined) throw new Error('COA create was not started');
+      await coa;
+      const forkBatches = (await labs.listForProduct(forkId)).map((l) => l.batchId);
+      expect(forkBatches).toEqual([`B-${token}`]);
+    });
+
+    it('keeps governed columns off vendor fork updates and gates re-activation on the source', async () => {
+      const token = `vup${Date.now().toString(36)}`;
+      const { shared, forkId } = await sharedWithMplsFork(token);
+      const pool = getPool();
+      const products = new ProductsRepository(pool.db);
+
+      const renamed = await products.updateForDispensary(forkId, MPLS, {
+        name: `Mine ${token}`,
+        thcMgPerUnit: '999.000',
+        productType: 'edible',
+      });
+      expect(renamed.kind).toBe('updated');
+      if (renamed.kind !== 'updated') throw new Error('unreachable');
+      expect(renamed.product.name).toBe(`Mine ${token}`);
+      expect(renamed.product.thcMgPerUnit).toBe('700.000');
+      expect(renamed.product.productType).toBe('flower');
+
+      expect((await products.updateForDispensary(forkId, STP, { name: 'x' })).kind).toBe(
+        'not_found',
+      );
+
+      await products.updateWithForkCascade(shared.id, { isActive: false });
+      expect(await products.updateForDispensary(forkId, MPLS, { isActive: true })).toEqual({
+        kind: 'source_withdrawn',
+        sourceProductId: shared.id,
+      });
+      expect((await products.findById(forkId))?.isActive).toBe(false);
+
+      await products.updateWithForkCascade(shared.id, { isActive: true });
+      const back = await products.updateForDispensary(forkId, MPLS, { isActive: true });
+      expect(back.kind === 'updated' && back.product.isActive).toBe(true);
+    });
+
+    it('serializes a fork re-activation behind an in-flight takedown of its source', async () => {
+      const token = `rea${Date.now().toString(36)}`;
+      const { shared, forkId } = await sharedWithMplsFork(token);
+      const pool = getPool();
+      const products = new ProductsRepository(pool.db);
+      expect((await products.updateForDispensary(forkId, MPLS, { isActive: false })).kind).toBe(
+        'updated',
+      );
+
+      let reactivate: ReturnType<ProductsRepository['updateForDispensary']> | undefined;
+      await pool.sql.begin(async (admin) => {
+        await admin`UPDATE products SET is_active = false, updated_at = now() WHERE id = ${shared.id}`;
+        reactivate = products.updateForDispensary(forkId, MPLS, { isActive: true });
+        expect(await settledWithin(reactivate, 400)).toBe('pending');
+      });
+      if (reactivate === undefined) throw new Error('re-activation was not started');
+      expect((await reactivate).kind).toBe('source_withdrawn');
+      expect((await products.findById(forkId))?.isActive).toBe(false);
+    });
+
+    it('lists vendor-owned products for admins and the dispensaries listing a product', async () => {
+      const token = `adm${Date.now().toString(36)}`;
+      const { shared, forkId } = await sharedWithMplsFork(token);
+      const products = new ProductsRepository(getPool().db);
+
+      const vendor = await products.listForAdmin({
+        ownership: 'vendor',
+        dispensaryId: MPLS,
+        includeDeleted: false,
+        limit: 200,
+        offset: 0,
+      });
+      expect(vendor.results.some((p) => p.id === forkId)).toBe(true);
+      expect(vendor.results.every((p) => p.createdByDispensaryId === MPLS)).toBe(true);
+      const sharedOnly = await products.listForAdmin({
+        ownership: 'shared',
+        includeDeleted: false,
+        limit: 200,
+        offset: 0,
+      });
+      expect(sharedOnly.results.every((p) => p.createdByDispensaryId === null)).toBe(true);
+      expect(sharedOnly.total).toBeGreaterThan(0);
+
+      expect([...(await products.listDispensaryIdsListing([shared.id]))]).toEqual([STP]);
+      expect([...(await products.listDispensaryIdsListing([shared.id, forkId]))].sort()).toEqual(
+        [MPLS, STP].sort(),
+      );
+      expect(await products.listDispensaryIdsListing([])).toEqual([]);
+    });
+
+    it('applies the global visibility rule to by-id public reads', async () => {
+      const pool = getPool();
+      const products = new ProductsRepository(pool.db);
+      const listings = new DispensaryListingsRepository(pool.db);
+      const token = `vis${Date.now().toString(36)}`;
+      const privateProduct = await products.create({
+        categoryId: await flowerCategoryId(),
+        brand: 'Vendor',
+        name: `Private ${token}`,
+        productType: 'flower',
+        thcMgPerUnit: '500.000',
+        weightGramsPerUnit: '3.500',
+        createdByDispensaryId: MPLS,
+      });
+      expect(await products.findPubliclyVisibleById(privateProduct.id)).toBeNull();
+      expect(await products.findManyPubliclyVisibleByIds([privateProduct.id])).toEqual([]);
+      expect(await products.findManyPubliclyVisibleByIds([])).toEqual([]);
+
+      await listings.create({
+        dispensaryId: MPLS,
+        productId: privateProduct.id,
+        sku: `SKU-${newId()}`,
+        priceCents: 3000,
+        quantityAvailable: 2,
+      });
+      expect((await products.findPubliclyVisibleById(privateProduct.id))?.id).toBe(
+        privateProduct.id,
+      );
+      expect(
+        (await products.findManyPubliclyVisibleByIds([privateProduct.id])).map((p) => p.id),
+      ).toEqual([privateProduct.id]);
+    });
+
+    it('gates dispensary-scoped search on the dispensary being active', async () => {
+      const pool = getPool();
+      const products = new ProductsRepository(pool.db);
+      const listings = new DispensaryListingsRepository(pool.db);
+      const dispensaries = new DispensariesRepository(pool.db);
+      const token = `dsg${Date.now().toString(36)}`;
+      const shared = await products.create({
+        categoryId: await flowerCategoryId(),
+        brand: 'Admin',
+        name: `Scoped ${token}`,
+        productType: 'flower',
+        thcMgPerUnit: '500.000',
+        weightGramsPerUnit: '3.500',
+      });
+      await listings.create({
+        dispensaryId: MG,
+        productId: shared.id,
+        sku: `SKU-${newId()}`,
+        priceCents: 3000,
+        quantityAvailable: 2,
+      });
+      const search = (): ReturnType<ProductsRepository['searchWithFilters']> =>
+        products.searchWithFilters({ query: token, dispensaryId: MG, limit: 10, offset: 0 });
+
+      const before = await dispensaries.findById(MG);
+      expect(before?.status).toBe('active');
+      expect((await search()).results.map((p) => p.id)).toEqual([shared.id]);
+      try {
+        await dispensaries.updateStatus(MG, 'paused');
+        const paused = await search();
+        expect(paused.results).toEqual([]);
+        expect(paused.total).toBe(0);
+      } finally {
+        await dispensaries.updateStatus(MG, 'active');
+      }
+    });
+
+    it('releases a deleted listing SKU and lets the unique index arbitrate create races', async () => {
+      const pool = getPool();
+      const listings = new DispensaryListingsRepository(pool.db);
+      const products = new ProductsRepository(pool.db);
+      const shared = await products.create({
+        categoryId: await flowerCategoryId(),
+        brand: 'Admin',
+        name: `Sku ${Date.now().toString(36)}`,
+        productType: 'flower',
+        thcMgPerUnit: '500.000',
+        weightGramsPerUnit: '3.500',
+      });
+      const sku = `REUSE-${newId()}`;
+      const first = await listings.create({
+        dispensaryId: MPLS,
+        productId: shared.id,
+        sku,
+        priceCents: 3000,
+      });
+      expect(await listings.softDeleteForDispensary(first.id, MPLS)).toBe(true);
+      expect(await listings.findByDispensaryAndSku(MPLS, sku)).toBeNull();
+
+      const second = await listings.create({
+        dispensaryId: MPLS,
+        productId: shared.id,
+        sku,
+        priceCents: 3100,
+      });
+      expect((await listings.findByDispensaryAndSku(MPLS, sku))?.id).toBe(second.id);
+
+      // Reactivating the deleted twin collides on the partial index.
+      const reactivate = listings.updateForDispensary(first.id, MPLS, { isActive: true });
+      await expect(reactivate).rejects.toSatisfy((err: unknown) =>
+        isUniqueViolationOn(err, DISPENSARY_LISTING_ACTIVE_SKU_UNIQUE),
+      );
+
+      // Two concurrent creates of a fresh SKU: exactly one wins, the loser is a
+      // 23505 on the active-SKU index (no pre-flight can make this race-safe).
+      const raced = `RACE-${newId()}`;
+      const results = await Promise.allSettled(
+        [3200, 3300].map((priceCents) =>
+          listings.create({ dispensaryId: MPLS, productId: shared.id, sku: raced, priceCents }),
+        ),
+      );
+      expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+      const rejected = results.find((r) => r.status === 'rejected');
+      expect(
+        rejected?.status === 'rejected' &&
+          isUniqueViolationOn(rejected.reason, DISPENSARY_LISTING_ACTIVE_SKU_UNIQUE),
+      ).toBe(true);
     });
   });
 

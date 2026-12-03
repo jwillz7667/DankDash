@@ -11,12 +11,19 @@
  *   - GET/PATCH against a tombstoned or non-existent dispensary surface
  *     as NotFoundError (the JWT user could still have a session even
  *     after the platform admin tombstones their store).
+ *   - Brand image keys must be strict-shape uploads of this dispensary within
+ *     the size ceiling; the persisted key is the baseline (audit L-10, L-16).
+ *   - Every successful PATCH drops the cached feed and menu (audit L-12).
  */
 import { NotFoundError, ValidationError } from '@dankdash/types';
 import type { Dispensary } from '@dankdash/db';
 import { describe, expect, it } from 'vitest';
-import { dispensaryBrandImagePrefix } from './brand-image-keys.js';
+import { CatalogCacheService } from '../../catalog-cache/catalog-cache.service.js';
+import { MAX_IMAGE_BYTES } from '../../storage/dispensary-image-keys.js';
+import { InMemoryImageStore } from '../../storage/in-memory-image-store.js';
+import { UploadedImageKeysService } from '../../storage/uploaded-image-keys.service.js';
 import { VendorSettingsService, type SettingsRepoFactory } from './vendor-settings.service.js';
+import type { CatalogCacheStore } from '../../catalog-cache/catalog-cache-store.js';
 import type { PatchVendorSettingsRequest } from './dto/index.js';
 import type { VendorContext } from '../../listings/vendor/vendor-context.types.js';
 
@@ -107,9 +114,39 @@ class FakeDispensariesRepo {
   };
 }
 
+const OBJ_A = '019a1b2c-3d4e-7f00-8abc-0123456789a1';
+const OBJ_B = '019a1b2c-3d4e-7f00-8abc-0123456789a2';
+
+function brandKey(objectId: string, ext: 'jpg' | 'png'): string {
+  return `dispensaries/${CTX.dispensaryId}/brand/${objectId}.${ext}`;
+}
+
+class RecordingCacheStore implements CatalogCacheStore {
+  public deleted: string[] = [];
+  get(): Promise<unknown> {
+    return Promise.resolve(null);
+  }
+  set(): Promise<void> {
+    return Promise.resolve();
+  }
+  del(keys: readonly string[]): Promise<void> {
+    this.deleted.push(...keys);
+    return Promise.resolve();
+  }
+}
+
+let lastStorage = new InMemoryImageStore();
+let lastCache = new RecordingCacheStore();
+
 function makeService(repo: FakeDispensariesRepo): VendorSettingsService {
   const factory: SettingsRepoFactory = () => repo as unknown as ReturnType<SettingsRepoFactory>;
-  return new VendorSettingsService(factory);
+  lastStorage = new InMemoryImageStore();
+  lastCache = new RecordingCacheStore();
+  return new VendorSettingsService(
+    factory,
+    new UploadedImageKeysService(lastStorage.asR2Storage()),
+    new CatalogCacheService(lastCache),
+  );
 }
 
 describe('VendorSettingsService.get', () => {
@@ -257,8 +294,10 @@ describe('VendorSettingsService.patch', () => {
   it('accepts a hero/logo key owned by the caller dispensary', async () => {
     const repo = new FakeDispensariesRepo(makeDispensary());
     const svc = makeService(repo);
-    const heroImageKey = `${dispensaryBrandImagePrefix(CTX.dispensaryId)}018f-hero.jpg`;
-    const logoImageKey = `${dispensaryBrandImagePrefix(CTX.dispensaryId)}018f-logo.png`;
+    const heroImageKey = brandKey(OBJ_A, 'jpg');
+    const logoImageKey = brandKey(OBJ_B, 'png');
+    lastStorage.put(heroImageKey, 1000, 'image/jpeg');
+    lastStorage.put(logoImageKey, 1000, 'image/png');
 
     await svc.patch(CTX, { heroImageKey, logoImageKey });
 
@@ -291,5 +330,58 @@ describe('VendorSettingsService.patch', () => {
       ValidationError,
     );
     expect(repo.updates).toHaveLength(0);
+  });
+
+  it('rejects a percent-encoded traversal key under the caller prefix', async () => {
+    const repo = new FakeDispensariesRepo(makeDispensary());
+    const svc = makeService(repo);
+    const sneaky = `dispensaries/${CTX.dispensaryId}/%2e%2e/01935f3d-0000-7000-8000-0000000000ff/brand/${OBJ_A}.jpg`;
+
+    await expect(svc.patch(CTX, { heroImageKey: sneaky })).rejects.toBeInstanceOf(ValidationError);
+    expect(repo.updates).toHaveLength(0);
+  });
+
+  it('rejects and deletes an oversized hero upload', async () => {
+    const repo = new FakeDispensariesRepo(makeDispensary());
+    const svc = makeService(repo);
+    const heroImageKey = brandKey(OBJ_A, 'jpg');
+    lastStorage.put(heroImageKey, MAX_IMAGE_BYTES + 1, 'image/jpeg');
+
+    await expect(svc.patch(CTX, { heroImageKey })).rejects.toBeInstanceOf(ValidationError);
+    expect(lastStorage.deleted).toEqual([heroImageKey]);
+    expect(repo.updates).toHaveLength(0);
+  });
+
+  it('accepts the persisted legacy key re-sent unchanged', async () => {
+    const repo = new FakeDispensariesRepo(makeDispensary());
+    const svc = makeService(repo);
+
+    await svc.patch(CTX, { heroImageKey: 'brands/north-star/hero.png' });
+
+    expect(repo.updates[0]?.patch).toEqual({ heroImageKey: 'brands/north-star/hero.png' });
+  });
+});
+
+describe('VendorSettingsService.patch — catalog cache (audit L-12)', () => {
+  it('drops the feed and the dispensary menu after hours / isAcceptingOrders edits', async () => {
+    const repo = new FakeDispensariesRepo(makeDispensary());
+    const svc = makeService(repo);
+
+    await svc.patch(CTX, { isAcceptingOrders: false });
+
+    expect(lastCache.deleted).toEqual([
+      'v1:dispensary-feed',
+      `v1:dispensary-menu:${CTX.dispensaryId}`,
+    ]);
+  });
+
+  it('leaves the cache alone when the patch fails', async () => {
+    const repo = new FakeDispensariesRepo(null);
+    const svc = makeService(repo);
+
+    await expect(svc.patch(CTX, { isAcceptingOrders: false })).rejects.toBeInstanceOf(
+      NotFoundError,
+    );
+    expect(lastCache.deleted).toEqual([]);
   });
 });

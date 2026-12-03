@@ -14,18 +14,28 @@
  *   - patch() refuses a product_type change on a sold product, in place or
  *     via fork (409 PRODUCT_TYPE_LOCKED).
  *   - remove() 404s when nothing was tombstoned (not owned).
+ *   - forks keep the source's governed columns, cannot be re-activated once
+ *     the source is taken down, and every write drops the cached menus of the
+ *     stores listing the product (audit L-11, L-12).
+ *   - new image keys must be strict-shape uploads within the size ceiling
+ *     (audit L-10, L-16).
  * Repos are faked — pure unit tests, no DB.
  */
 import { ConflictError, NotFoundError, ValidationError } from '@dankdash/types';
 import { describe, expect, it } from 'vitest';
+import { CatalogCacheService } from '../../catalog-cache/catalog-cache.service.js';
+import { MAX_IMAGE_BYTES } from '../../storage/dispensary-image-keys.js';
+import { InMemoryImageStore } from '../../storage/in-memory-image-store.js';
+import { UploadedImageKeysService } from '../../storage/uploaded-image-keys.service.js';
 import { VendorProductsService } from './vendor-products.service.js';
-import { dispensaryProductImagePrefix } from './vendor-product-image-keys.js';
+import type { CatalogCacheStore } from '../../catalog-cache/catalog-cache-store.js';
 import type {
   NewProduct,
   Product,
   ProductCategoriesRepository,
   ProductCategory,
   ProductsRepository,
+  VendorProductUpdateResult,
 } from '@dankdash/db';
 import type { CreateVendorProductRequest } from './dto/vendor-product.dto.js';
 import type { VendorContext } from '../../listings/vendor/vendor-context.types.js';
@@ -34,6 +44,12 @@ const DISP = '01935f3d-0000-7000-8000-0000000000d1';
 const OTHER_DISP = '01935f3d-0000-7000-8000-0000000000d2';
 const CATEGORY_ID = '01935f3d-0000-7000-8000-000000000010';
 const PRODUCT_ID = '01935f3d-0000-7000-8000-000000000001';
+const OBJ_A = '019a1b2c-3d4e-7f00-8abc-0123456789a1';
+const OBJ_B = '019a1b2c-3d4e-7f00-8abc-0123456789a2';
+
+function productKey(dispensaryId: string, objectId: string): string {
+  return `dispensaries/${dispensaryId}/products/${objectId}.jpg`;
+}
 
 const CTX: VendorContext = {
   dispensaryId: DISP,
@@ -60,6 +76,7 @@ function makeProduct(overrides: Partial<Product> = {}): Product {
     imageKeys: [],
     searchVector: null,
     createdByDispensaryId: DISP,
+    sourceProductId: null,
     effectsTags: [],
     flavorTags: [],
     isActive: true,
@@ -95,6 +112,8 @@ class FakeProductsRepo implements Pick<
   | 'findSharedListedByDispensary'
   | 'forkSharedProductForDispensary'
   | 'hasSales'
+  | 'findById'
+  | 'listDispensaryIdsListing'
 > {
   public rows: Product[] = [];
   public soldIds = new Set<string>();
@@ -118,6 +137,18 @@ class FakeProductsRepo implements Pick<
 
   seedListing(id: string, dispensaryId: string, productId: string): void {
     this.listings.push({ id, dispensaryId, productId });
+  }
+
+  findById(id: string): Promise<Product | null> {
+    return Promise.resolve(this.rows.find((r) => r.id === id) ?? null);
+  }
+
+  listDispensaryIdsListing(productIds: readonly string[]): Promise<readonly string[]> {
+    return Promise.resolve([
+      ...new Set(
+        this.listings.filter((l) => productIds.includes(l.productId)).map((l) => l.dispensaryId),
+      ),
+    ]);
   }
 
   create(input: Omit<NewProduct, 'id'> & { id?: string }): Promise<Product> {
@@ -154,15 +185,24 @@ class FakeProductsRepo implements Pick<
     id: string,
     dispensaryId: string,
     patch: Partial<NewProduct>,
-  ): Promise<Product | null> {
+  ): Promise<VendorProductUpdateResult> {
     this.updateCalls.push({ id, dispensaryId, patch });
     const idx = this.rows.findIndex(
       (r) => r.id === id && r.createdByDispensaryId === dispensaryId && r.deletedAt === null,
     );
-    if (idx === -1) return Promise.resolve(null);
-    const next = { ...this.rows[idx], ...(patch as Partial<Product>) } as Product;
+    const current = this.rows[idx];
+    if (current === undefined) return Promise.resolve({ kind: 'not_found' });
+    // Mirrors the repository's source check for a fork re-activation.
+    const { sourceProductId } = current;
+    if (sourceProductId !== null && patch.isActive === true) {
+      const source = this.rows.find((r) => r.id === sourceProductId);
+      if (source === undefined || !source.isActive || source.deletedAt !== null) {
+        return Promise.resolve({ kind: 'source_withdrawn', sourceProductId });
+      }
+    }
+    const next = { ...current, ...(patch as Partial<Product>) } as Product;
     this.rows[idx] = next;
-    return Promise.resolve(next);
+    return Promise.resolve({ kind: 'updated', product: next });
   }
 
   softDeleteForDispensary(id: string, dispensaryId: string): Promise<boolean> {
@@ -206,6 +246,7 @@ class FakeProductsRepo implements Pick<
       ...(input.patch as Partial<Product>),
       id: `${source.id}-fork`,
       createdByDispensaryId: input.dispensaryId,
+      sourceProductId: source.id,
     });
     this.rows.push(copy);
     for (const l of callerListings) l.productId = copy.id;
@@ -228,16 +269,39 @@ class FakeCategoriesRepo implements Pick<ProductCategoriesRepository, 'findById'
   }
 }
 
+class RecordingCacheStore implements CatalogCacheStore {
+  public deleted: string[] = [];
+  get(): Promise<unknown> {
+    return Promise.resolve(null);
+  }
+  set(): Promise<void> {
+    return Promise.resolve();
+  }
+  del(keys: readonly string[]): Promise<void> {
+    this.deleted.push(...keys);
+    return Promise.resolve();
+  }
+  menusDropped(): string[] {
+    return this.deleted.map((k) => k.split(':').at(-1) ?? '').sort();
+  }
+}
+
 function makeService(categories = new Set([CATEGORY_ID])): {
   svc: VendorProductsService;
   products: FakeProductsRepo;
+  storage: InMemoryImageStore;
+  cache: RecordingCacheStore;
 } {
   const products = new FakeProductsRepo();
+  const storage = new InMemoryImageStore();
+  const cache = new RecordingCacheStore();
   const svc = new VendorProductsService(
     products as unknown as ProductsRepository,
     new FakeCategoriesRepo(categories) as unknown as ProductCategoriesRepository,
+    new UploadedImageKeysService(storage.asR2Storage()),
+    new CatalogCacheService(cache),
   );
-  return { svc, products };
+  return { svc, products, storage, cache };
 }
 
 describe('VendorProductsService.get', () => {
@@ -318,11 +382,31 @@ describe('VendorProductsService.create', () => {
     );
   });
 
-  it('accepts an imageKey under the dispensary prefix', async () => {
-    const { svc } = makeService();
-    const owned = `${dispensaryProductImagePrefix(DISP)}018f.jpg`;
+  it('accepts an uploaded imageKey minted under the dispensary prefix', async () => {
+    const { svc, storage } = makeService();
+    const owned = productKey(DISP, OBJ_A);
+    storage.put(owned, 1024, 'image/jpeg');
     const res = await svc.create(CTX, makeCreateBody({ imageKeys: [owned] }));
     expect(res.imageKeys).toContain(owned);
+  });
+
+  it('rejects a percent-encoded traversal key under its own prefix', async () => {
+    const { svc } = makeService();
+    const sneaky = `dispensaries/${DISP}/products/%2e%2e/%2e%2e/${OTHER_DISP}/products/${OBJ_A}.jpg`;
+    await expect(svc.create(CTX, makeCreateBody({ imageKeys: [sneaky] }))).rejects.toBeInstanceOf(
+      ValidationError,
+    );
+  });
+
+  it('rejects and deletes an oversized upload', async () => {
+    const { svc, storage, products } = makeService();
+    const owned = productKey(DISP, OBJ_A);
+    storage.put(owned, MAX_IMAGE_BYTES + 1, 'image/jpeg');
+    await expect(svc.create(CTX, makeCreateBody({ imageKeys: [owned] }))).rejects.toBeInstanceOf(
+      ValidationError,
+    );
+    expect(storage.deleted).toEqual([owned]);
+    expect(products.createCalls).toHaveLength(0);
   });
 });
 
@@ -543,12 +627,13 @@ describe('VendorProductsService.patch — copy-on-write fork of a shared product
   });
 
   it('carries inherited foreign imageKeys from the shared source onto the fork', async () => {
-    const { svc, products } = makeService();
+    const { svc, products, storage } = makeService();
     const inherited = `dispensaries/${OTHER_DISP}/products/seed.jpg`;
     products.seed(makeProduct({ createdByDispensaryId: null, imageKeys: [inherited] }));
     products.seedListing(LISTING_A, DISP, PRODUCT_ID);
 
-    const owned = `${dispensaryProductImagePrefix(DISP)}new.jpg`;
+    const owned = productKey(DISP, OBJ_B);
+    storage.put(owned, 2048, 'image/jpeg');
     const res = await svc.patch(CTX, PRODUCT_ID, { imageKeys: [inherited, owned] });
 
     expect(res.imageKeys).toEqual([inherited, owned]);
@@ -580,5 +665,123 @@ describe('VendorProductsService.remove', () => {
     products.seed(makeProduct({ createdByDispensaryId: DISP }));
     await svc.remove(CTX, PRODUCT_ID);
     expect(products.rows[0]?.deletedAt).not.toBeNull();
+  });
+});
+
+describe('VendorProductsService — fork governance (audit L-11)', () => {
+  const LISTING_A = '01935f3d-0000-7000-8000-0000000000e1';
+  const SOURCE_ID = '01935f3d-0000-7000-8000-0000000000f1';
+
+  it('rejects a fork-and-patch that changes a governed potency column', async () => {
+    const { svc, products } = makeService();
+    products.seed(makeProduct({ createdByDispensaryId: null }));
+    products.seedListing(LISTING_A, DISP, PRODUCT_ID);
+
+    await expect(svc.patch(CTX, PRODUCT_ID, { thcMgPerUnit: '900.000' })).rejects.toMatchObject({
+      details: { governedColumns: ['thcMgPerUnit'] },
+    });
+    expect(products.forkCalls).toHaveLength(0);
+  });
+
+  it('accepts a governed column re-sent with an equal decimal value', async () => {
+    const { svc, products } = makeService();
+    products.seed(makeProduct({ createdByDispensaryId: null, thcMgPerUnit: '700.000' }));
+    products.seedListing(LISTING_A, DISP, PRODUCT_ID);
+
+    const res = await svc.patch(CTX, PRODUCT_ID, { thcMgPerUnit: '700', name: 'Mine' });
+
+    expect(res.name).toBe('Mine');
+    // The governed value is copied from the source, not the request.
+    expect(res.thcMgPerUnit).toBe('700.000');
+    expect(products.forkCalls[0]?.patch).toEqual({ name: 'Mine' });
+  });
+
+  it('never writes governed columns on an owned fork, even when unchanged', async () => {
+    const { svc, products } = makeService();
+    products.seed(makeProduct({ id: SOURCE_ID, createdByDispensaryId: null }));
+    products.seed(makeProduct({ sourceProductId: SOURCE_ID }));
+
+    await svc.patch(CTX, PRODUCT_ID, {
+      thcMgPerUnit: '700.000',
+      productType: 'flower',
+      weightGramsPerUnit: '3.5',
+      name: 'Renamed',
+    });
+
+    expect(products.updateCalls).toHaveLength(1);
+    expect(products.updateCalls[0]?.patch).toEqual({ name: 'Renamed' });
+  });
+
+  it('rejects changing productType on an owned fork', async () => {
+    const { svc, products } = makeService();
+    products.seed(makeProduct({ sourceProductId: SOURCE_ID }));
+
+    await expect(svc.patch(CTX, PRODUCT_ID, { productType: 'edible' })).rejects.toBeInstanceOf(
+      ValidationError,
+    );
+    expect(products.updateCalls).toHaveLength(0);
+  });
+
+  it('lets an owned non-fork product edit its own potency', async () => {
+    const { svc, products } = makeService();
+    products.seed(makeProduct());
+    await svc.patch(CTX, PRODUCT_ID, { thcMgPerUnit: '650.000' });
+    expect(products.updateCalls).toHaveLength(1);
+  });
+
+  it('refuses to re-activate a fork whose source was taken down', async () => {
+    const { svc, products } = makeService();
+    products.seed(makeProduct({ id: SOURCE_ID, createdByDispensaryId: null, isActive: false }));
+    products.seed(makeProduct({ sourceProductId: SOURCE_ID, isActive: false }));
+
+    await expect(svc.patch(CTX, PRODUCT_ID, { isActive: true })).rejects.toThrow(
+      /withdrawn from the shared catalog/u,
+    );
+  });
+
+  it('re-activates a fork whose source is live', async () => {
+    const { svc, products } = makeService();
+    products.seed(makeProduct({ id: SOURCE_ID, createdByDispensaryId: null }));
+    products.seed(makeProduct({ sourceProductId: SOURCE_ID, isActive: false }));
+
+    const res = await svc.patch(CTX, PRODUCT_ID, { isActive: true });
+
+    expect(res.id).toBe(PRODUCT_ID);
+  });
+});
+
+describe('VendorProductsService — menu cache invalidation (audit L-12)', () => {
+  const LISTING_A = '01935f3d-0000-7000-8000-0000000000e1';
+
+  it('drops the menus of every store listing an owned product on patch', async () => {
+    const { svc, products, cache } = makeService();
+    products.seed(makeProduct());
+    products.seedListing(LISTING_A, DISP, PRODUCT_ID);
+
+    await svc.patch(CTX, PRODUCT_ID, { name: 'Renamed' });
+
+    expect(cache.menusDropped()).toEqual([DISP]);
+  });
+
+  it('drops the caller menu after a fork', async () => {
+    const { svc, products, cache } = makeService();
+    products.seed(makeProduct({ createdByDispensaryId: null }));
+    products.seedListing(LISTING_A, DISP, PRODUCT_ID);
+
+    await svc.patch(CTX, PRODUCT_ID, { name: 'Mine' });
+
+    expect(cache.menusDropped()).toEqual([DISP]);
+  });
+
+  it('drops listing menus on remove, and nothing when the remove 404s', async () => {
+    const { svc, products, cache } = makeService();
+    products.seed(makeProduct());
+    products.seedListing(LISTING_A, DISP, PRODUCT_ID);
+
+    await svc.remove(CTX, PRODUCT_ID);
+    expect(cache.menusDropped()).toEqual([DISP]);
+
+    await expect(svc.remove(CTX, PRODUCT_ID)).rejects.toBeInstanceOf(NotFoundError);
+    expect(cache.menusDropped()).toEqual([DISP]);
   });
 });

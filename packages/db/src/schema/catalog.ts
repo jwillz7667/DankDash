@@ -11,6 +11,7 @@ import {
   text,
   timestamp,
   unique,
+  uniqueIndex,
   uuid,
 } from 'drizzle-orm/pg-core';
 import { tsvector } from './custom-types.js';
@@ -67,6 +68,12 @@ export const products = pgTable(
     createdByDispensaryId: uuid('created_by_dispensary_id').references(() => dispensaries.id, {
       onDelete: 'restrict',
     }),
+    // Copy-on-write lineage (migration 0028): the shared catalog product this
+    // vendor-owned fork was copied from. Admin takedowns, potency corrections
+    // and new COAs on the source cascade to every row that names it here.
+    sourceProductId: uuid('source_product_id').references((): AnyPgColumn => products.id, {
+      onDelete: 'restrict',
+    }),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
     deletedAt: timestamp('deleted_at', { withTimezone: true, mode: 'date' }),
@@ -107,6 +114,13 @@ export const products = pgTable(
     index('products_type_idx')
       .on(table.productType)
       .where(sql`${table.isActive} = true`),
+    check(
+      'products_fork_owner_ck',
+      sql`${table.sourceProductId} IS NULL OR ${table.createdByDispensaryId} IS NOT NULL`,
+    ),
+    index('products_source_idx')
+      .on(table.sourceProductId)
+      .where(sql`${table.sourceProductId} IS NOT NULL`),
     // GIN(search_vector) index emitted from raw migration SQL.
   ],
 );
@@ -142,7 +156,10 @@ export const dispensaryListings = pgTable(
     updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
   },
   (table) => [
-    unique('dispensary_listings_disp_sku_uq').on(table.dispensaryId, table.sku),
+    // Partial: a deleted (inactive) listing releases its SKU (migration 0028).
+    uniqueIndex('dispensary_listings_disp_sku_active_uq')
+      .on(table.dispensaryId, table.sku)
+      .where(sql`${table.isActive}`),
     check('dispensary_listings_price_positive', sql`${table.priceCents} > 0`),
     check('dispensary_listings_qty_nonnegative', sql`${table.quantityAvailable} >= 0`),
     index('dispensary_listings_dispensary_active_idx')

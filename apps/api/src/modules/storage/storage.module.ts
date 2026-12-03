@@ -3,9 +3,10 @@
  * presigned uploads and (eventually) presigned downloads for restricted
  * assets.
  *
- * Like the Veriff client, only the I/O surface lives here; callers that mint
- * tenant-scoped object keys (e.g. VendorListingUploadsService) own the key
- * layout and validation. Centralizing the adapter keeps credential plumbing
+ * Like the Veriff client, the I/O surface lives here, together with the
+ * vendor image key layout (`dispensary-image-keys.ts`) and the mint/bind
+ * gate every vendor image surface shares (`UploadedImageKeysService`), so the
+ * listing, product and brand uploaders cannot drift apart. Centralizing the adapter keeps credential plumbing
  * in one place and lets a future provider swap touch one module.
  *
  * `R2_PUBLIC_BASE_URL` is optional in the validated env (a bucket may be
@@ -23,6 +24,7 @@ import { R2Storage, type R2Config } from '@dankdash/storage';
 import { ConfigError } from '@dankdash/types';
 import { Module, type FactoryProvider } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { UploadedImageKeysService } from './uploaded-image-keys.service.js';
 
 export const PRIVATE_R2_STORAGE = Symbol.for('PRIVATE_R2_STORAGE');
 
@@ -66,7 +68,7 @@ const privateR2StorageProvider: FactoryProvider<R2Storage | null> = {
 };
 
 @Module({
-  providers: [r2StorageProvider, privateR2StorageProvider],
-  exports: [R2Storage, PRIVATE_R2_STORAGE],
+  providers: [r2StorageProvider, privateR2StorageProvider, UploadedImageKeysService],
+  exports: [R2Storage, PRIVATE_R2_STORAGE, UploadedImageKeysService],
 })
 export class StorageModule {}

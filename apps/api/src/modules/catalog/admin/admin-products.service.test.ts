@@ -21,8 +21,10 @@ import assert from 'node:assert/strict';
 import { MN_BEVERAGE_LIMITS } from '@dankdash/compliance';
 import { ConflictError, NotFoundError, RepositoryError, ValidationError } from '@dankdash/types';
 import { describe, expect, it } from 'vitest';
+import { CatalogCacheService } from '../../catalog-cache/catalog-cache.service.js';
 import { AdminProductsService } from './admin-products.service.js';
 import type { CreateProductRequest } from './dto/index.js';
+import type { CatalogCacheStore } from '../../catalog-cache/catalog-cache-store.js';
 import type {
   NewProduct,
   NewProductLabResult,
@@ -67,6 +69,7 @@ function makeProduct(overrides: Partial<Product> = {}): Product {
     imageKeys: [],
     searchVector: null,
     createdByDispensaryId: null,
+    sourceProductId: null,
     effectsTags: [],
     flavorTags: [],
     isActive: true,
@@ -108,13 +111,36 @@ function makeCreateBody(overrides: Partial<CreateProductRequest> = {}): CreatePr
 
 class FakeProductsRepo implements Pick<
   ProductsRepository,
-  'findById' | 'create' | 'update' | 'hasSales'
+  | 'findById'
+  | 'create'
+  | 'hasSales'
+  | 'updateWithForkCascade'
+  | 'listDispensaryIdsListing'
+  | 'listForAdmin'
 > {
   public rows = new Map<string, Product>();
   public soldIds = new Set<string>();
   public createCalls: (Omit<NewProduct, 'id'> & { id?: string })[] = [];
   public updateCalls: { id: string; patch: Partial<NewProduct> }[] = [];
   public nextCreated: Product = makeProduct();
+  /** Fork ids the next cascade reports, and the listing dispensaries per product. */
+  public forkIds: string[] = [];
+  public listingDispensaries = new Map<string, string[]>();
+  public listForAdminCalls: Parameters<ProductsRepository['listForAdmin']>[0][] = [];
+
+  listDispensaryIdsListing(productIds: readonly string[]): Promise<readonly string[]> {
+    return Promise.resolve([
+      ...new Set(productIds.flatMap((id) => this.listingDispensaries.get(id) ?? [])),
+    ]);
+  }
+
+  listForAdmin(
+    input: Parameters<ProductsRepository['listForAdmin']>[0],
+  ): Promise<{ readonly results: readonly Product[]; readonly total: number }> {
+    this.listForAdminCalls.push(input);
+    const rows = [...this.rows.values()];
+    return Promise.resolve({ results: rows, total: rows.length });
+  }
 
   seed(p: Product): void {
     this.rows.set(p.id, p);
@@ -152,7 +178,10 @@ class FakeProductsRepo implements Pick<
     return Promise.resolve(row);
   }
 
-  update(id: string, patch: Partial<NewProduct>): Promise<Product | null> {
+  updateWithForkCascade(
+    id: string,
+    patch: Partial<NewProduct>,
+  ): Promise<{ readonly product: Product; readonly forkIds: readonly string[] } | null> {
     this.updateCalls.push({ id, patch });
     const existing = this.rows.get(id);
     if (existing === undefined) return Promise.resolve(null);
@@ -162,7 +191,7 @@ class FakeProductsRepo implements Pick<
       updatedAt: new Date('2026-05-18T19:00:00.000Z'),
     };
     this.rows.set(id, next);
-    return Promise.resolve(next);
+    return Promise.resolve({ product: next, forkIds: this.forkIds });
   }
 }
 
@@ -180,7 +209,7 @@ class FakeCategoriesRepo implements Pick<ProductCategoriesRepository, 'findById'
 
 class FakeLabResultsRepo implements Pick<
   ProductLabResultsRepository,
-  'findByProductIdAndBatchId' | 'create' | 'listForProduct'
+  'findByProductIdAndBatchId' | 'createWithForkCascade' | 'listForProduct'
 > {
   public rows: ProductLabResult[] = [];
   public createCalls: (Omit<NewProductLabResult, 'id'> & { id?: string })[] = [];
@@ -195,7 +224,9 @@ class FakeLabResultsRepo implements Pick<
     );
   }
 
-  create(input: Omit<NewProductLabResult, 'id'> & { id?: string }): Promise<ProductLabResult> {
+  createWithForkCascade(
+    input: Omit<NewProductLabResult, 'id'> & { id?: string },
+  ): Promise<ProductLabResult> {
     this.createCalls.push(input);
     const row: ProductLabResult = {
       id: input.id ?? '01935f3d-0000-7000-8000-0000000000dd',
@@ -223,6 +254,21 @@ interface Rig {
   readonly products: FakeProductsRepo;
   readonly categories: FakeCategoriesRepo;
   readonly labs: FakeLabResultsRepo;
+  readonly cache: RecordingCacheStore;
+}
+
+class RecordingCacheStore implements CatalogCacheStore {
+  public deleted: string[] = [];
+  get(): Promise<unknown> {
+    return Promise.resolve(null);
+  }
+  set(): Promise<void> {
+    return Promise.resolve();
+  }
+  del(keys: readonly string[]): Promise<void> {
+    this.deleted.push(...keys);
+    return Promise.resolve();
+  }
 }
 
 function makeRig(): Rig {
@@ -230,12 +276,14 @@ function makeRig(): Rig {
   const categories = new FakeCategoriesRepo();
   const labs = new FakeLabResultsRepo();
   categories.seed(makeCategory());
+  const cache = new RecordingCacheStore();
   const service = new AdminProductsService(
     products as unknown as ProductsRepository,
     categories as unknown as ProductCategoriesRepository,
     labs as unknown as ProductLabResultsRepository,
+    new CatalogCacheService(cache),
   );
-  return { service, products, categories, labs };
+  return { service, products, categories, labs, cache };
 }
 
 describe('AdminProductsService.create', () => {
@@ -602,5 +650,83 @@ describe('AdminProductsService.createLabResult', () => {
         testedAt: '2026-05-02',
       }),
     ).rejects.toBeInstanceOf(RepositoryError);
+  });
+});
+
+describe('AdminProductsService — fork governance and cache (audit L-11, L-12)', () => {
+  const FORK_ID = '01935f3d-0000-7000-8000-0000000000f9';
+  const STORE_A = '01935f3d-0000-7000-8000-0000000000a1';
+  const STORE_B = '01935f3d-0000-7000-8000-0000000000b1';
+
+  it('cascades through the repo and drops the menus of stores listing the product or a fork', async () => {
+    const rig = makeRig();
+    rig.products.seed(makeProduct());
+    rig.products.forkIds = [FORK_ID];
+    rig.products.listingDispensaries.set(PRODUCT_ID, [STORE_A]);
+    rig.products.listingDispensaries.set(FORK_ID, [STORE_B]);
+
+    await rig.service.patch(PRODUCT_ID, { isActive: false });
+
+    expect(rig.products.updateCalls[0]?.patch).toEqual({ isActive: false });
+    expect(rig.cache.deleted.sort()).toEqual(
+      [`v1:dispensary-menu:${STORE_A}`, `v1:dispensary-menu:${STORE_B}`].sort(),
+    );
+  });
+
+  it('does not touch the cache when the patch is rejected', async () => {
+    const rig = makeRig();
+    await expect(rig.service.patch('ghost', { brand: 'X' })).rejects.toBeInstanceOf(NotFoundError);
+    expect(rig.cache.deleted).toEqual([]);
+  });
+
+  it('appends lab results through the fork-cascading repo method', async () => {
+    const rig = makeRig();
+    rig.products.seed(makeProduct());
+
+    await rig.service.createLabResult(PRODUCT_ID, {
+      batchId: 'OCM-BATCH-900',
+      labName: 'Lab',
+      testedAt: '2026-05-02',
+    });
+
+    expect(rig.labs.createCalls).toHaveLength(1);
+    expect(rig.labs.createCalls[0]?.batchId).toBe('OCM-BATCH-900');
+  });
+
+  it('lists products across ownership with owner, lineage and state', async () => {
+    const rig = makeRig();
+    rig.products.seed(
+      makeProduct({
+        id: FORK_ID,
+        createdByDispensaryId: STORE_A,
+        sourceProductId: PRODUCT_ID,
+        isActive: false,
+      }),
+    );
+
+    const res = await rig.service.list({
+      ownership: 'vendor',
+      dispensaryId: STORE_A,
+      includeDeleted: false,
+      limit: 50,
+      offset: 0,
+    });
+
+    expect(rig.products.listForAdminCalls[0]).toEqual({
+      ownership: 'vendor',
+      dispensaryId: STORE_A,
+      includeDeleted: false,
+      limit: 50,
+      offset: 0,
+    });
+    expect(res.page).toEqual({ limit: 50, offset: 0, total: 1 });
+    expect(res.products[0]).toMatchObject({
+      id: FORK_ID,
+      createdByDispensaryId: STORE_A,
+      sourceProductId: PRODUCT_ID,
+      isActive: false,
+      deletedAt: null,
+    });
+    expect(res.products[0]).not.toHaveProperty('labResults');
   });
 });

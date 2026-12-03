@@ -247,10 +247,20 @@ CREATE TABLE products (
   search_vector          tsvector,
   effects_tags           text[] NOT NULL DEFAULT ARRAY[]::text[],  -- "uplifting", "relaxing"
   flavor_tags            text[] NOT NULL DEFAULT ARRAY[]::text[],
+  -- NULL = shared admin catalog row; set = vendor-owned (migration 0015).
+  created_by_dispensary_id uuid REFERENCES dispensaries(id) ON DELETE RESTRICT,
+  -- Copy-on-write fork lineage: the shared product a vendor fork was copied
+  -- from. Admin takedowns, potency corrections and new COAs on the source
+  -- cascade to its forks (migration 0028, audit L-11).
+  source_product_id      uuid REFERENCES products(id) ON DELETE RESTRICT,
   is_active              boolean NOT NULL DEFAULT true,
   created_at             timestamptz NOT NULL DEFAULT NOW(),
   updated_at             timestamptz NOT NULL DEFAULT NOW(),
   deleted_at             timestamptz,
+  -- Only a vendor-owned row can be a fork.
+  CONSTRAINT products_fork_owner_ck CHECK (
+    source_product_id IS NULL OR created_by_dispensary_id IS NOT NULL
+  ),
   CONSTRAINT products_thc_nonnegative CHECK (thc_mg_per_unit >= 0),
   CONSTRAINT products_cbd_nonnegative CHECK (cbd_mg_per_unit >= 0),
   CONSTRAINT products_weight_nonnegative CHECK (weight_grams_per_unit >= 0),
@@ -265,6 +275,10 @@ CREATE TABLE products (
 CREATE INDEX products_search_idx ON products USING GIN (search_vector);
 CREATE INDEX products_category_idx ON products (category_id) WHERE is_active = true;
 CREATE INDEX products_type_idx ON products (product_type) WHERE is_active = true;
+CREATE INDEX products_owner_idx ON products (created_by_dispensary_id)
+  WHERE created_by_dispensary_id IS NOT NULL AND deleted_at IS NULL;
+CREATE INDEX products_source_idx ON products (source_product_id)
+  WHERE source_product_id IS NOT NULL;
 CREATE TRIGGER products_updated_at BEFORE UPDATE ON products
   FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 
@@ -295,7 +309,6 @@ CREATE TABLE dispensary_listings (
   is_active               boolean NOT NULL DEFAULT true,
   created_at              timestamptz NOT NULL DEFAULT NOW(),
   updated_at              timestamptz NOT NULL DEFAULT NOW(),
-  UNIQUE (dispensary_id, sku),
   CONSTRAINT dispensary_listings_price_positive CHECK (price_cents > 0),
   CONSTRAINT dispensary_listings_qty_nonnegative CHECK (quantity_available >= 0)
 );
@@ -303,6 +316,11 @@ CREATE INDEX dispensary_listings_dispensary_active_idx
   ON dispensary_listings (dispensary_id, is_active)
   WHERE quantity_available > 0;
 CREATE INDEX dispensary_listings_product_idx ON dispensary_listings (product_id);
+-- A SKU is claimed only by an active listing: deleting a listing (is_active
+-- off; orders FK the row) releases its SKU for reuse (migration 0028, audit
+-- L-14). Also the race-safe guard for concurrent creates.
+CREATE UNIQUE INDEX dispensary_listings_disp_sku_active_uq
+  ON dispensary_listings (dispensary_id, sku) WHERE is_active;
 CREATE TRIGGER dispensary_listings_updated_at BEFORE UPDATE ON dispensary_listings
   FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 

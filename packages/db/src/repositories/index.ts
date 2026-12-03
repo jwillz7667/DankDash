@@ -17,10 +17,16 @@ export {
   type PgErrorFields,
 } from './pg-errors.js';
 export {
+  DISPENSARY_LISTING_ACTIVE_SKU_UNIQUE,
   DispensaryListingsRepository,
+  GOVERNED_PRODUCT_COLUMNS,
   ProductCategoriesRepository,
   ProductLabResultsRepository,
   ProductsRepository,
+  omitGovernedColumns,
+  type AdminProductOwnership,
+  type GovernedProductColumn,
+  type VendorProductUpdateResult,
 } from './catalog.repo.js';
 export {
   AgeVerificationsRepository,

@@ -199,6 +199,7 @@ function makeProduct(overrides: Partial<Product> = {}): Product {
     imageKeys: [],
     searchVector: null,
     createdByDispensaryId: null,
+    sourceProductId: null,
     effectsTags: [],
     flavorTags: [],
     isActive: true,

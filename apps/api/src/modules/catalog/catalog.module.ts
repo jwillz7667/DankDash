@@ -28,6 +28,7 @@ import {
 import { Module, type FactoryProvider } from '@nestjs/common';
 import { DRIZZLE_DB } from '../../infrastructure/drizzle.module.js';
 import { AuthModule } from '../auth/auth.module.js';
+import { CatalogCacheService } from '../catalog-cache/catalog-cache.service.js';
 import { AdminCategoriesController } from './admin/admin-categories.controller.js';
 import { AdminCategoriesService } from './admin/admin-categories.service.js';
 import { AdminProductsController } from './admin/admin-products.controller.js';
@@ -58,8 +59,7 @@ const labResultsRepoProvider: FactoryProvider<ProductLabResultsRepository> = {
 const listingsRepoProvider: FactoryProvider<DispensaryListingsRepository> = {
   provide: DispensaryListingsRepository,
   inject: [DRIZZLE_DB],
-  useFactory: (db: Database): DispensaryListingsRepository =>
-    new DispensaryListingsRepository(db),
+  useFactory: (db: Database): DispensaryListingsRepository => new DispensaryListingsRepository(db),
 };
 
 const categoriesServiceProvider: FactoryProvider<CategoriesService> = {
@@ -88,12 +88,18 @@ const adminCategoriesServiceProvider: FactoryProvider<AdminCategoriesService> = 
 
 const adminProductsServiceProvider: FactoryProvider<AdminProductsService> = {
   provide: AdminProductsService,
-  inject: [ProductsRepository, ProductCategoriesRepository, ProductLabResultsRepository],
+  inject: [
+    ProductsRepository,
+    ProductCategoriesRepository,
+    ProductLabResultsRepository,
+    CatalogCacheService,
+  ],
   useFactory: (
     products: ProductsRepository,
     categories: ProductCategoriesRepository,
     labResults: ProductLabResultsRepository,
-  ): AdminProductsService => new AdminProductsService(products, categories, labResults),
+    cache: CatalogCacheService,
+  ): AdminProductsService => new AdminProductsService(products, categories, labResults, cache),
 };
 
 @Module({

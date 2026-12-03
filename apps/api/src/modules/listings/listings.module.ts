@@ -39,6 +39,7 @@ import { AuthModule } from '../auth/auth.module.js';
 import { CatalogCacheService } from '../catalog-cache/catalog-cache.service.js';
 import { DispensariesModule } from '../dispensaries/dispensaries.module.js';
 import { StorageModule } from '../storage/storage.module.js';
+import { UploadedImageKeysService } from '../storage/uploaded-image-keys.service.js';
 import { VendorContextGuard } from './vendor/vendor-context.guard.js';
 import { VendorListingUploadsController } from './vendor/vendor-listing-uploads.controller.js';
 import { VendorListingUploadsService } from './vendor/vendor-listing-uploads.service.js';
@@ -47,8 +48,12 @@ import { VendorListingsService, type ScopedRepos } from './vendor/vendor-listing
 
 const vendorListingsServiceProvider: FactoryProvider<VendorListingsService> = {
   provide: VendorListingsService,
-  inject: [DRIZZLE_DB, CatalogCacheService],
-  useFactory: (db: Database, cache: CatalogCacheService): VendorListingsService =>
+  inject: [DRIZZLE_DB, CatalogCacheService, UploadedImageKeysService],
+  useFactory: (
+    db: Database,
+    cache: CatalogCacheService,
+    images: UploadedImageKeysService,
+  ): VendorListingsService =>
     new VendorListingsService(
       db,
       (scopedDb): ScopedRepos => ({
@@ -59,6 +64,7 @@ const vendorListingsServiceProvider: FactoryProvider<VendorListingsService> = {
       // Category rows are global — the combined create-with-product path reads
       // them with a plain (non-tx-scoped) repo before opening the transaction.
       new ProductCategoriesRepository(db),
+      images,
     ),
 };
 

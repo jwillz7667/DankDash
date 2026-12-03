@@ -15,9 +15,19 @@
  *     here: reads/updates/deletes return null and surface as 404, never
  *     distinguishing "missing" from "not yours". A vendor can therefore never
  *     mutate the shared global catalog.
- *   - IMAGES. Every imageKey must sit under the dispensary's own R2 prefix
- *     (isProductImageKeyOwnedBy), mirroring listing-image validation — a forged
+ *   - IMAGES. Every NEW imageKey must be a strict-shape key minted under the
+ *     dispensary's own prefix and an uploaded object within the size ceiling
+ *     (UploadedImageKeysService), mirroring listing-image validation; a forged
  *     key for another store's objects is a 422.
+ *   - GOVERNANCE. A fork (copy of a shared catalog product) keeps the source's
+ *     potency and product type; admin corrections and takedowns cascade to it,
+ *     so a vendor can neither diverge those columns nor re-activate a fork
+ *     whose source was taken down (audit L-11). A diverging value is a 422
+ *     here; the governed columns are then dropped from the write itself, and
+ *     the re-activation check runs under a lock on the source in the
+ *     repository, so neither can race a concurrent admin correction.
+ *   - CACHE. Every write drops the cached menus of the dispensaries listing the
+ *     product, so the public menu never serves the pre-edit row (audit L-12).
  *   - COMPLIANCE. The create schema runs the full catalog admission rules
  *     (../product-admission.ts, from @dankdash/compliance): capped types must
  *     carry a positive weight / THC amount, beverages stay within the
@@ -31,11 +41,14 @@
 import {
   ProductCategoriesRepository,
   ProductsRepository,
+  omitGovernedColumns,
   type NewProduct,
   type Product,
 } from '@dankdash/db';
 import { NotFoundError, ValidationError } from '@dankdash/types';
 import { Injectable } from '@nestjs/common';
+import { CatalogCacheService } from '../../catalog-cache/catalog-cache.service.js';
+import { UploadedImageKeysService } from '../../storage/uploaded-image-keys.service.js';
 import {
   assertPatchedProductAdmissible,
   assertProductAdmissible,
@@ -43,9 +56,9 @@ import {
   mergeAdmissionFields,
 } from '../product-admission.js';
 import {
+  PRODUCT_IMAGE_FAMILIES,
+  assertGovernedColumnsUnchanged,
   assertProductCategoryExists,
-  assertProductImageKeysAllowed,
-  assertProductImageKeysOwned,
   toNewProductColumns,
 } from './vendor-product-write.js';
 import type {
@@ -60,6 +73,8 @@ export class VendorProductsService {
   constructor(
     private readonly products: ProductsRepository,
     private readonly categories: ProductCategoriesRepository,
+    private readonly images: UploadedImageKeysService,
+    private readonly cache: CatalogCacheService,
   ) {}
 
   async list(ctx: VendorContext): Promise<readonly VendorProductResponse[]> {
@@ -97,8 +112,14 @@ export class VendorProductsService {
   ): Promise<VendorProductResponse> {
     await assertProductCategoryExists(this.categories, body.categoryId);
     if (body.imageKeys !== undefined) {
-      assertProductImageKeysOwned(ctx.dispensaryId, body.imageKeys);
+      await this.images.assertBindable({
+        dispensaryId: ctx.dispensaryId,
+        field: 'imageKeys',
+        keys: body.imageKeys,
+        families: PRODUCT_IMAGE_FAMILIES,
+      });
     }
+    // A new product has no listings yet, so no cached menu can contain it.
     const row = await this.products.create(toNewProductColumns(ctx.dispensaryId, body));
     return projectProduct(row, false);
   }
@@ -143,18 +164,36 @@ export class VendorProductsService {
     }
     assertPatchedProductAdmissible(existing, body);
     await assertProductTypeChangeAllowed(this.products, existing, body.productType);
+    const isFork = existing.sourceProductId !== null;
+    // Validated against the row read above; the write below never carries the
+    // governed columns of a fork (see ProductsRepository.updateForDispensary).
+    if (isFork) assertGovernedColumnsUnchanged(existing, body);
     if (body.imageKeys !== undefined) {
       // Baseline = the persisted row, so a product forked earlier can retain the
-      // inherited catalog photos while any new key stays under this prefix.
-      assertProductImageKeysAllowed(ctx.dispensaryId, body.imageKeys, existing.imageKeys);
+      // inherited catalog photos while any new key must be this store's upload.
+      await this.images.assertBindable({
+        dispensaryId: ctx.dispensaryId,
+        field: 'imageKeys',
+        keys: body.imageKeys,
+        families: PRODUCT_IMAGE_FAMILIES,
+        baseline: existing.imageKeys,
+      });
     }
-    const updated = await this.products.updateForDispensary(
+    const patch = buildProductPatch(body);
+    const result = await this.products.updateForDispensary(
       existing.id,
       ctx.dispensaryId,
-      buildProductPatch(body),
+      isFork ? omitGovernedColumns(patch) : patch,
     );
-    if (updated === null) throw new NotFoundError('Product', existing.id);
-    return projectProduct(updated, false);
+    if (result.kind === 'not_found') throw new NotFoundError('Product', existing.id);
+    if (result.kind === 'source_withdrawn') {
+      throw new ValidationError(
+        'This product was withdrawn from the shared catalog and cannot be re-activated',
+        { productId: existing.id, sourceProductId: result.sourceProductId },
+      );
+    }
+    await this.invalidateMenusListing(existing.id);
+    return projectProduct(result.product, false);
   }
 
   private async forkAndPatch(
@@ -172,26 +211,45 @@ export class VendorProductsService {
     // exactly like an in-place one (also a DB trigger on the repoint).
     assertProductAdmissible(mergeAdmissionFields(source, body), source.id);
     await assertProductTypeChangeAllowed(this.products, source, body.productType);
+    // A fork keeps the source's potency and product type (audit L-11).
+    assertGovernedColumnsUnchanged(source, body);
     if (body.imageKeys !== undefined) {
       // Baseline = the shared source's photos, so the vendor keeps the catalog
-      // imagery it inherits while any newly-uploaded key stays under its prefix.
-      assertProductImageKeysAllowed(ctx.dispensaryId, body.imageKeys, source.imageKeys);
+      // imagery it inherits while any newly-uploaded key must be its own upload.
+      await this.images.assertBindable({
+        dispensaryId: ctx.dispensaryId,
+        field: 'imageKeys',
+        keys: body.imageKeys,
+        families: PRODUCT_IMAGE_FAMILIES,
+        baseline: source.imageKeys,
+      });
     }
+    // Governed columns are validated above but never written: the fork copies
+    // them from the source row it locks, so an admin correction committed
+    // after our read of `source` still lands on the fork.
     const result = await this.products.forkSharedProductForDispensary({
       sourceProductId: source.id,
       dispensaryId: ctx.dispensaryId,
-      patch: buildProductPatch(body),
+      patch: omitGovernedColumns(buildProductPatch(body)),
     });
     // null = the caller's listings were repointed by a concurrent fork between
     // the reachability read and the row lock; surface as 404 like any product
     // the caller no longer reaches.
     if (result === null) throw new NotFoundError('Product', source.id);
+    // Only the caller's listings were repointed; other stores still list the
+    // shared original, whose row is unchanged.
+    await this.cache.invalidateMenus([ctx.dispensaryId]);
     return projectProduct(result.product, false);
   }
 
   async remove(ctx: VendorContext, id: string): Promise<void> {
     const deleted = await this.products.softDeleteForDispensary(id, ctx.dispensaryId);
     if (!deleted) throw new NotFoundError('Product', id);
+    await this.invalidateMenusListing(id);
+  }
+
+  private async invalidateMenusListing(productId: string): Promise<void> {
+    await this.cache.invalidateMenus(await this.products.listDispensaryIdsListing([productId]));
   }
 }
 

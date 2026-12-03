@@ -230,6 +230,29 @@ describe('CatalogCacheService.invalidateListing', () => {
   });
 });
 
+describe('CatalogCacheService.invalidateMenus', () => {
+  it('drops every named menu key once, and never the feed', async () => {
+    const store = new CountingStore();
+    const svc = new CatalogCacheService(store);
+    const other = '01935f3d-0000-7000-8000-0000000000ff';
+
+    await svc.invalidateMenus([DISP_ID, other, DISP_ID]);
+
+    expect(store.delCalls).toEqual([
+      [`${CACHE_VERSION}:dispensary-menu:${DISP_ID}`, `${CACHE_VERSION}:dispensary-menu:${other}`],
+    ]);
+  });
+
+  it('is a no-op for an empty set', async () => {
+    const store = new CountingStore();
+    const svc = new CatalogCacheService(store);
+
+    await svc.invalidateMenus([]);
+
+    expect(store.delCalls).toEqual([]);
+  });
+});
+
 describe('CatalogCacheService — cache key versioning', () => {
   it('prefixes feed keys with the current CACHE_VERSION namespace', async () => {
     const store = new CountingStore();

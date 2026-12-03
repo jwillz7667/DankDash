@@ -28,6 +28,7 @@ export {
   type StatusOptions,
 } from './migrate.js';
 export * from './repositories/index.js';
+export { isUniqueViolationOn } from './pg-errors.js';
 export {
   isDefinitivePayoutRejection,
   isDefinitiveProviderRejection,

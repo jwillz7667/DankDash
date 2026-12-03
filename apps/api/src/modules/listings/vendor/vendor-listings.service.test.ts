@@ -23,16 +23,24 @@
  *               (never `dispensaryId`, which is fixed by URL).
  *   - delete()  returns 404 when softDeleteForDispensary reports
  *               no row matched (missing or cross-vendor).
+ *   - create()/patch() map a unique violation on the active-SKU index to
+ *               409 LISTING_SKU_TAKEN (race-safe), and patch pre-flights a
+ *               re-activation whose SKU was claimed meanwhile (audit L-14).
+ *   - image keys must be strict-shape, uploaded, size-checked keys in the
+ *               dispensary's `listings/` family (audit L-10, L-16).
  *
  * The `withScope` GUC plumbing is covered separately by the integration
  * tests in Phase 4.8; here we fake `db.transaction` so the unit test
  * exercises the business logic without a Postgres connection.
  */
 import assert from 'node:assert/strict';
-import { NotFoundError, ValidationError } from '@dankdash/types';
+import { ConflictError, NotFoundError, ValidationError } from '@dankdash/types';
 import { describe, expect, it } from 'vitest';
 import { MemoryCatalogCacheStore } from '../../catalog-cache/catalog-cache-store.js';
 import { CatalogCacheService } from '../../catalog-cache/catalog-cache.service.js';
+import { MAX_IMAGE_BYTES } from '../../storage/dispensary-image-keys.js';
+import { InMemoryImageStore } from '../../storage/in-memory-image-store.js';
+import { UploadedImageKeysService } from '../../storage/uploaded-image-keys.service.js';
 import {
   VendorListingsService,
   type ScopedRepos,
@@ -58,6 +66,19 @@ const USER_ID = '01935f3d-0000-7000-8000-000000000001';
 const STAFF_ID = '01935f3d-0000-7000-8000-000000000050';
 const PRODUCT_ID = '01935f3d-0000-7000-8000-000000000020';
 const LISTING_ID = '01935f3d-0000-7000-8000-000000000030';
+const OBJ_A = '019a1b2c-3d4e-7f00-8abc-0123456789a1';
+const OBJ_B = '019a1b2c-3d4e-7f00-8abc-0123456789a2';
+
+function listingKey(dispensaryId: string, objectId: string, ext = 'jpg'): string {
+  return `dispensaries/${dispensaryId}/listings/${objectId}.${ext}`;
+}
+
+/** A Drizzle-wrapped postgres unique violation on the active-SKU index. */
+function skuIndexViolation(): Error {
+  return Object.assign(new Error('Failed query'), {
+    cause: { code: '23505', constraint_name: 'dispensary_listings_disp_sku_active_uq' },
+  });
+}
 const OTHER_LISTING_ID = '01935f3d-0000-7000-8000-000000000031';
 const CATEGORY_ID = '01935f3d-0000-7000-8000-000000000040';
 const NEW_PRODUCT_ID = '01935f3d-0000-7000-8000-0000000000bb';
@@ -87,6 +108,7 @@ function makeProduct(overrides: Partial<Product> = {}): Product {
     imageKeys: [],
     searchVector: null,
     createdByDispensaryId: null,
+    sourceProductId: null,
     effectsTags: [],
     flavorTags: [],
     isActive: true,
@@ -139,6 +161,14 @@ class FakeListingsRepo implements Pick<
   public syncCalls: string[] = [];
   public stampNow: Date = new Date('2026-05-20T12:00:00.000Z');
   public productsByListing = new Map<string, Product>();
+  /** When set, the next write throws it (simulates the DB unique index). */
+  public nextWriteError: Error | null = null;
+
+  private takeWriteError(): Error | null {
+    const err = this.nextWriteError;
+    this.nextWriteError = null;
+    return err;
+  }
 
   seed(row: DispensaryListing): void {
     this.rows.set(row.id, row);
@@ -179,13 +209,15 @@ class FakeListingsRepo implements Pick<
 
   findByDispensaryAndSku(dispensaryId: string, sku: string): Promise<DispensaryListing | null> {
     const row = [...this.rows.values()].find(
-      (r) => r.dispensaryId === dispensaryId && r.sku === sku,
+      (r) => r.dispensaryId === dispensaryId && r.sku === sku && r.isActive,
     );
     return Promise.resolve(row ?? null);
   }
 
   create(input: Omit<NewDispensaryListing, 'id'> & { id?: string }): Promise<DispensaryListing> {
     this.createCalls.push(input);
+    const writeError = this.takeWriteError();
+    if (writeError !== null) return Promise.reject(writeError);
     const row: DispensaryListing = {
       id: input.id ?? '01935f3d-0000-7000-8000-0000000000aa',
       dispensaryId: input.dispensaryId,
@@ -211,6 +243,8 @@ class FakeListingsRepo implements Pick<
     patch: Partial<Omit<NewDispensaryListing, 'id' | 'createdAt' | 'dispensaryId'>>,
   ): Promise<DispensaryListing | null> {
     this.updateCalls.push({ id, dispensaryId, patch });
+    const writeError = this.takeWriteError();
+    if (writeError !== null) return Promise.reject(writeError);
     const existing = this.rows.get(id);
     if (existing?.dispensaryId !== dispensaryId) {
       return Promise.resolve(null);
@@ -280,6 +314,7 @@ class FakeProductsRepo implements Pick<ProductsRepository, 'findById' | 'create'
       imageKeys: input.imageKeys ?? [],
       searchVector: null,
       createdByDispensaryId: input.createdByDispensaryId ?? null,
+      sourceProductId: null,
       effectsTags: input.effectsTags ?? [],
       flavorTags: input.flavorTags ?? [],
       isActive: true,
@@ -323,6 +358,7 @@ interface Rig {
   readonly listings: FakeListingsRepo;
   readonly products: FakeProductsRepo;
   readonly categories: FakeCategoriesRepo;
+  readonly storage: InMemoryImageStore;
 }
 
 function makeRig(): Rig {
@@ -343,13 +379,15 @@ function makeRig(): Rig {
     products: products as unknown as ProductsRepository,
   });
   const cache = new CatalogCacheService(new MemoryCatalogCacheStore());
+  const storage = new InMemoryImageStore();
   const service = new VendorListingsService(
     fakeDb,
     reposFor,
     cache,
     categories as unknown as ProductCategoriesRepository,
+    new UploadedImageKeysService(storage.asR2Storage()),
   );
-  return { service, listings, products, categories };
+  return { service, listings, products, categories, storage };
 }
 
 describe('VendorListingsService.list', () => {
@@ -504,7 +542,8 @@ describe('VendorListingsService.create', () => {
   it('forwards imageKeys owned by the dispensary on create', async () => {
     const rig = makeRig();
     rig.products.seed(makeProduct());
-    const keys = [`dispensaries/${DISPENSARY_ID}/listings/a.jpg`];
+    const keys = [listingKey(DISPENSARY_ID, OBJ_A)];
+    rig.storage.put(keys[0]!, 1000, 'image/jpeg');
 
     const res = await rig.service.create(CTX, {
       productId: PRODUCT_ID,
@@ -526,10 +565,76 @@ describe('VendorListingsService.create', () => {
         productId: PRODUCT_ID,
         sku: 'NS-PE-3.5G',
         priceCents: 4500,
-        imageKeys: [`dispensaries/${OTHER_DISPENSARY_ID}/listings/stolen.jpg`],
+        imageKeys: [listingKey(OTHER_DISPENSARY_ID, OBJ_A)],
       }),
     ).rejects.toBeInstanceOf(ValidationError);
     expect(rig.listings.createCalls).toEqual([]);
+  });
+
+  it('rejects create with a backslash traversal key under its own prefix', async () => {
+    const rig = makeRig();
+    rig.products.seed(makeProduct());
+
+    await expect(
+      rig.service.create(CTX, {
+        productId: PRODUCT_ID,
+        sku: 'NS-PE-3.5G',
+        priceCents: 4500,
+        imageKeys: [
+          `dispensaries/${DISPENSARY_ID}/listings/..\\..\\${OTHER_DISPENSARY_ID}\\listings\\${OBJ_A}.jpg`,
+        ],
+      }),
+    ).rejects.toBeInstanceOf(ValidationError);
+  });
+
+  it('rejects create with a key that was never uploaded', async () => {
+    const rig = makeRig();
+    rig.products.seed(makeProduct());
+
+    await expect(
+      rig.service.create(CTX, {
+        productId: PRODUCT_ID,
+        sku: 'NS-PE-3.5G',
+        priceCents: 4500,
+        imageKeys: [listingKey(DISPENSARY_ID, OBJ_A)],
+      }),
+    ).rejects.toThrow(/never uploaded/u);
+    expect(rig.listings.createCalls).toEqual([]);
+  });
+
+  it('maps a unique violation from a concurrent create to 409 LISTING_SKU_TAKEN', async () => {
+    const rig = makeRig();
+    rig.products.seed(makeProduct());
+    rig.listings.nextWriteError = skuIndexViolation();
+
+    await expect(
+      rig.service.create(CTX, { productId: PRODUCT_ID, sku: 'RACE', priceCents: 4500 }),
+    ).rejects.toMatchObject({ code: 'LISTING_SKU_TAKEN', details: { sku: 'RACE' } });
+  });
+
+  it('does not map unrelated write errors', async () => {
+    const rig = makeRig();
+    rig.products.seed(makeProduct());
+    const boom = Object.assign(new Error('Failed query'), { cause: { code: '23503' } });
+    rig.listings.nextWriteError = boom;
+
+    await expect(
+      rig.service.create(CTX, { productId: PRODUCT_ID, sku: 'X', priceCents: 4500 }),
+    ).rejects.toBe(boom);
+  });
+
+  it('lets a new listing reuse the SKU of a deleted (inactive) listing', async () => {
+    const rig = makeRig();
+    rig.products.seed(makeProduct());
+    rig.listings.seed(makeListing({ sku: 'REUSE', isActive: false }));
+
+    const res = await rig.service.create(CTX, {
+      productId: PRODUCT_ID,
+      sku: 'REUSE',
+      priceCents: 4500,
+    });
+
+    expect(res.sku).toBe('REUSE');
   });
 
   it('throws ValidationError when the product does not exist', async () => {
@@ -851,7 +956,8 @@ describe('VendorListingsService.patch', () => {
   it('forwards owned imageKeys on patch and reflects them on the projection', async () => {
     const rig = makeRig();
     rig.listings.seed(makeListing());
-    const keys = [`dispensaries/${DISPENSARY_ID}/listings/new.webp`];
+    const keys = [listingKey(DISPENSARY_ID, OBJ_B, 'webp')];
+    rig.storage.put(keys[0]!, 2000, 'image/webp');
 
     const res = await rig.service.patch(CTX, LISTING_ID, { imageKeys: keys });
 
@@ -875,10 +981,57 @@ describe('VendorListingsService.patch', () => {
 
     await expect(
       rig.service.patch(CTX, LISTING_ID, {
-        imageKeys: [`dispensaries/${OTHER_DISPENSARY_ID}/listings/stolen.jpg`],
+        imageKeys: [listingKey(OTHER_DISPENSARY_ID, OBJ_A)],
       }),
     ).rejects.toBeInstanceOf(ValidationError);
     expect(rig.listings.updateCalls).toEqual([]);
+  });
+
+  it('keeps already-bound keys without re-checking them and size-checks new ones', async () => {
+    const rig = makeRig();
+    const legacy = `dispensaries/${DISPENSARY_ID}/listings/x.jpg`;
+    rig.listings.seed(makeListing({ imageKeys: [legacy] }));
+    const fresh = listingKey(DISPENSARY_ID, OBJ_A);
+    rig.storage.put(fresh, MAX_IMAGE_BYTES + 1, 'image/jpeg');
+
+    await expect(
+      rig.service.patch(CTX, LISTING_ID, { imageKeys: [legacy, fresh] }),
+    ).rejects.toThrow(/larger than/u);
+    expect(rig.storage.deleted).toEqual([fresh]);
+
+    rig.storage.put(fresh, 1000, 'image/jpeg');
+    const res = await rig.service.patch(CTX, LISTING_ID, { imageKeys: [legacy, fresh] });
+    expect(res.imageKeys).toEqual([legacy, fresh]);
+  });
+
+  it('404s an image patch on a listing the caller does not own', async () => {
+    const rig = makeRig();
+    rig.listings.seed(makeListing({ dispensaryId: OTHER_DISPENSARY_ID }));
+
+    await expect(rig.service.patch(CTX, LISTING_ID, { imageKeys: [] })).rejects.toBeInstanceOf(
+      NotFoundError,
+    );
+  });
+
+  it('pre-flights re-activation when the SKU was claimed by a newer listing', async () => {
+    const rig = makeRig();
+    rig.listings.seed(makeListing({ sku: 'TAKEN', isActive: false }));
+    rig.listings.seed(makeListing({ id: OTHER_LISTING_ID, sku: 'TAKEN', isActive: true }));
+
+    await expect(rig.service.patch(CTX, LISTING_ID, { isActive: true })).rejects.toBeInstanceOf(
+      ConflictError,
+    );
+    expect(rig.listings.updateCalls).toEqual([]);
+  });
+
+  it('maps a racing unique violation on patch to 409 LISTING_SKU_TAKEN', async () => {
+    const rig = makeRig();
+    rig.listings.seed(makeListing({ isActive: false }));
+    rig.listings.nextWriteError = skuIndexViolation();
+
+    await expect(rig.service.patch(CTX, LISTING_ID, { isActive: true })).rejects.toMatchObject({
+      code: 'LISTING_SKU_TAKEN',
+    });
   });
 });
 

@@ -27,9 +27,11 @@
  */
 import { DispensariesRepository, type Dispensary } from '@dankdash/db';
 import { type DispensaryHours as HoursSchedule } from '@dankdash/dispensaries';
-import { NotFoundError, ValidationError } from '@dankdash/types';
+import { NotFoundError } from '@dankdash/types';
 import { Injectable } from '@nestjs/common';
-import { isBrandImageKeyOwnedBy } from './brand-image-keys.js';
+import { CatalogCacheService } from '../../catalog-cache/catalog-cache.service.js';
+import { IMAGE_KEY_FAMILIES } from '../../storage/dispensary-image-keys.js';
+import { UploadedImageKeysService } from '../../storage/uploaded-image-keys.service.js';
 import type { PatchVendorSettingsRequest, VendorSettingsResponse } from './dto/index.js';
 import type { VendorContext } from '../../listings/vendor/vendor-context.types.js';
 
@@ -39,7 +41,11 @@ export type SettingsRepoFactory = () => DispensariesRepository;
 
 @Injectable()
 export class VendorSettingsService {
-  constructor(private readonly repoFor: SettingsRepoFactory) {}
+  constructor(
+    private readonly repoFor: SettingsRepoFactory,
+    private readonly images: UploadedImageKeysService,
+    private readonly cache: CatalogCacheService,
+  ) {}
 
   async get(ctx: VendorContext): Promise<VendorSettingsResponse> {
     const repo = this.repoFor();
@@ -61,13 +67,15 @@ export class VendorSettingsService {
     }
 
     // Re-validate brand image keys server-side. The presigned-upload minter
-    // only ever produces keys under this dispensary's own prefix, but the
-    // PATCH is a separate request — without this check a forged body could
-    // bind the storefront to another tenant's (or the admin catalog's)
-    // object, and the consumer app would render it. `null` clears the asset
-    // and is always allowed.
-    this.assertBrandImageKeyOwned(ctx.dispensaryId, 'heroImageKey', body.heroImageKey);
-    this.assertBrandImageKeyOwned(ctx.dispensaryId, 'logoImageKey', body.logoImageKey);
+    // only ever produces strict-shape keys under this dispensary's own prefix,
+    // but the PATCH is a separate request: without this check a forged body
+    // could bind the storefront to another tenant's object (or an oversized
+    // upload), and the consumer app would render it. `null` clears the asset
+    // and is always allowed; the currently persisted key is the baseline, so
+    // re-sending it unchanged (including a legacy admin-provisioned key) is
+    // not re-checked.
+    await this.assertBrandImageKey(ctx, 'heroImageKey', body.heroImageKey, row.heroImageKey);
+    await this.assertBrandImageKey(ctx, 'logoImageKey', body.logoImageKey, row.logoImageKey);
 
     // Map the patch payload onto the column-name shape `repo.update`
     // expects. `hours` lives in the `hoursJson` column.
@@ -84,27 +92,32 @@ export class VendorSettingsService {
 
     const updated = await repo.update(ctx.dispensaryId, patch);
     if (updated === null) throw new NotFoundError('Dispensary', ctx.dispensaryId);
+    // Hours, isAcceptingOrders and the brand fields are all projected by the
+    // cached discovery feed and menu (audit L-12); drop both after the write.
+    await this.cache.invalidateDispensary(ctx.dispensaryId);
     return project(updated);
   }
 
   /**
-   * Reject a brand image key that is not owned by this dispensary. `undefined`
-   * (field absent from the patch) and `null` (explicit clear) both pass — only
-   * a non-empty key pointing outside the tenant's prefix is a 422.
+   * Reject a brand image key that is not a strict-shape upload of this
+   * dispensary (any family: a storefront may reuse its own listing or product
+   * photos) or whose uploaded object is missing or oversized. `undefined`
+   * (field absent) and `null` (explicit clear) both pass.
    */
-  private assertBrandImageKeyOwned(
-    dispensaryId: string,
+  private async assertBrandImageKey(
+    ctx: VendorContext,
     field: 'heroImageKey' | 'logoImageKey',
     key: string | null | undefined,
-  ): void {
+    current: string | null,
+  ): Promise<void> {
     if (key === undefined || key === null) return;
-    if (!isBrandImageKeyOwnedBy(dispensaryId, key)) {
-      throw new ValidationError(`${field} must reference an object uploaded under this dispensary`, {
-        dispensaryId,
-        field,
-        key,
-      });
-    }
+    await this.images.assertBindable({
+      dispensaryId: ctx.dispensaryId,
+      field,
+      keys: [key],
+      families: IMAGE_KEY_FAMILIES,
+      baseline: current === null ? [] : [current],
+    });
   }
 }
 

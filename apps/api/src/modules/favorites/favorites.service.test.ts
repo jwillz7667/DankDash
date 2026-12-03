@@ -115,6 +115,7 @@ function makeProduct(overrides: Partial<Product> = {}): Product {
     imageKeys: ['products/sunny-side/sour-tangie/01.jpg'],
     searchVector: null,
     createdByDispensaryId: null,
+    sourceProductId: null,
     effectsTags: ['uplifting'],
     flavorTags: ['citrus'],
     isActive: true,
@@ -198,14 +199,29 @@ class FakeProductsRepo {
   seed(row: Product): void {
     this.rows.set(row.id, row);
   }
-  findById(id: string): Promise<Product | null> {
-    return Promise.resolve(this.rows.get(id) ?? null);
+
+  /** Vendor-owned products that have a buyable listing somewhere. */
+  public readonly buyable = new Set<string>();
+
+  /** Mirrors the repository's public visibility rule (global browse). */
+  private isPubliclyVisible(row: Product): boolean {
+    return (
+      row.isActive &&
+      row.deletedAt === null &&
+      (row.createdByDispensaryId === null || this.buyable.has(row.id))
+    );
   }
-  findManyByIds(ids: readonly string[]): Promise<readonly Product[]> {
+
+  findPubliclyVisibleById(id: string): Promise<Product | null> {
+    const row = this.rows.get(id);
+    return Promise.resolve(row !== undefined && this.isPubliclyVisible(row) ? row : null);
+  }
+
+  findManyPubliclyVisibleByIds(ids: readonly string[]): Promise<readonly Product[]> {
     return Promise.resolve(
       ids.flatMap((id) => {
         const row = this.rows.get(id);
-        return row === undefined ? [] : [row];
+        return row !== undefined && this.isPubliclyVisible(row) ? [row] : [];
       }),
     );
   }
@@ -286,6 +302,15 @@ describe('FavoritesService.addProduct', () => {
     const rig = makeRig();
     rig.products.seed(makeProduct({ isActive: false }));
     await expect(rig.service.addProduct(USER_ID, PRODUCT_ID)).rejects.toBeInstanceOf(NotFoundError);
+  });
+
+  it('404s a vendor-private product the global browse cannot show (audit L-12)', async () => {
+    const rig = makeRig();
+    rig.products.seed(
+      makeProduct({ createdByDispensaryId: '01935f3d-0000-7000-8000-0000000000d1' }),
+    );
+    await expect(rig.service.addProduct(USER_ID, PRODUCT_ID)).rejects.toBeInstanceOf(NotFoundError);
+    expect(rig.favorites.added).toEqual([]);
   });
 });
 

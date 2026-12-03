@@ -164,6 +164,13 @@
       "breakpoints": true
     },
     {
+      "idx": 28,
+      "version": "7",
+      "when": 1764633600028,
+      "tag": "0028_catalog_governance",
+      "breakpoints": true
+    },
+    {
       "idx": 29,
       "version": "7",
       "when": 1751500000029,
