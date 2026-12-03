@@ -3,6 +3,7 @@ import Foundation
 import ComposableArchitecture
 import DankDashDomain
 import DankDashNetwork
+import DankDashStorage
 @testable import DankDashFeatures
 
 @MainActor
@@ -568,6 +569,139 @@ final class DriverRootFeatureTests: XCTestCase {
       socketTeardowns, 1,
       "Driver realtime socket must be torn down on sign-out — its reconnect replays the old JWT."
     )
+  }
+
+  /// M-22 / H-21: onboarding is a plain `Scope`, so resetting its state
+  /// used to cancel nothing. The pending-review poll kept calling
+  /// `GET /v1/driver/me` (and could hand `.onboardingComplete` to the next
+  /// session), and a document save that was still copying wrote the ID
+  /// image after the sign-out wipe. Both now stop, and a copy that could
+  /// not be interrupted is deleted once it lands.
+  func test_signOutTapped_cancelsOnboardingPollAndInFlightDocumentSave() async throws {
+    let fileManager = FileManager.default
+    let root = fileManager.temporaryDirectory
+      .appendingPathComponent("driver-root-\(UUID().uuidString)", isDirectory: true)
+    try fileManager.createDirectory(at: root, withIntermediateDirectories: true)
+    addTeardownBlock { try FileManager.default.removeItem(at: root) }
+    let source = root.appendingPathComponent("license.jpg")
+    let bytes = Data(repeating: 0xD8, count: 1_024)
+    try bytes.write(to: source)
+    let staging = root.appendingPathComponent("staging", isDirectory: true)
+    let realDocuments = DocumentDraftStoreClient.live(store: DocumentDraftStore(directory: staging))
+
+    let clock = TestClock()
+    let pendingDriver = Self.passedDriver(backgroundCheckPassedAt: nil)
+    let clearedDriver = Self.passedDriver()
+    let sessionEnded = LockIsolated(false)
+    let getMeCalls = LockIsolated(0)
+    let uploads = LockIsolated(0)
+    let saveGate = LockIsolated<CheckedContinuation<Void, Never>?>(nil)
+    let (saveStarted, saveStartedContinuation) = AsyncStream<Void>.makeStream()
+    let (saveFinished, saveFinishedContinuation) = AsyncStream<Void>.makeStream()
+    let (teardownDone, teardownDoneContinuation) = AsyncStream<Void>.makeStream()
+
+    let store = TestStore(
+      initialState: DriverRootFeature.State(
+        screen: .onboarding,
+        signedInUser: Self.user(),
+        driver: pendingDriver,
+        onboarding: DriverOnboardingFeature.State(driver: pendingDriver)
+      )
+    ) {
+      DriverRootFeature()
+    } withDependencies: {
+      Self.disableDependencies(&$0)
+      $0.continuousClock = clock
+      $0.uuid = .incrementing
+      $0.driverAppAPIClient = DriverAppAPIClient(
+        getMe: {
+          getMeCalls.withValue { $0 += 1 }
+          // An admin clears the check right after sign-out: a surviving
+          // poll would route the signed-out app to the shift home.
+          return sessionEnded.value ? clearedDriver : pendingDriver
+        },
+        getCurrentRoute: { throw DriverAPIError.unimplemented("getCurrentRoute") },
+        getEarnings: { _ in throw DriverAPIError.unimplemented("getEarnings") },
+        getShifts: { throw DriverAPIError.unimplemented("getShifts") }
+      )
+      $0.documentDraftStoreClient = DocumentDraftStoreClient(
+        saveDocument: { draftId, documentId, slot, url, mimeType, capturedAt, size in
+          // A file copy does not observe cancellation: hold it until the
+          // sign-out wipe is done, then let it write.
+          await withCheckedContinuation { continuation in
+            saveGate.setValue(continuation)
+            saveStartedContinuation.yield()
+          }
+          let stored = try await realDocuments.saveDocument(draftId, documentId, slot, url, mimeType, capturedAt, size)
+          saveFinishedContinuation.yield()
+          return stored
+        },
+        removeDocument: realDocuments.removeDocument,
+        clear: realDocuments.clear,
+        clearAll: realDocuments.clearAll
+      )
+      $0.driverDocumentUploadClient = DriverDocumentUploadClient { _, _, _, _ in
+        uploads.withValue { $0 += 1 }
+        return "driver-applications/u1/license/k.jpg"
+      }
+      $0.driverApplicationDraftStoreClient = DriverApplicationDraftStoreClient(
+        read: { nil },
+        write: { _ in },
+        clear: {}
+      )
+      $0.backgroundLocationClient.endUpdates = {}
+      $0.driverRealtimeClient.disconnect = {}
+      $0.driverSessionStoreClient.clear = {}
+      $0.sessionClient = SessionClient(
+        didSignIn: {},
+        signOut: { teardownDoneContinuation.yield() },
+        discardLocalSession: {},
+        invalidations: { AsyncStream { $0.finish() } }
+      )
+    }
+    store.exhaustivity = .off
+
+    await store.send(.onboarding(.onAppear))
+    await store.receive(\.onboarding.pendingPollResponse.success)
+    await store.send(.onboarding(.documentPicked(
+      slot: .driversLicense,
+      document: PickedDocument(
+        url: source,
+        mimeType: "image/jpeg",
+        sizeBytes: bytes.count,
+        capturedAt: Date(timeIntervalSince1970: 1_700_000_000)
+      )
+    )))
+    var started = saveStarted.makeAsyncIterator()
+    _ = await started.next()
+
+    let pollsBeforeSignOut = getMeCalls.value
+    sessionEnded.setValue(true)
+    await store.send(.signOutTapped)
+    var teardown = teardownDone.makeAsyncIterator()
+    _ = await teardown.next()
+
+    // The copy lands after the wipe.
+    saveGate.value?.resume()
+    var finished = saveFinished.makeAsyncIterator()
+    _ = await finished.next()
+    var leftovers = Self.regularFiles(under: staging)
+    for _ in 0..<100 where !leftovers.isEmpty {
+      try await Task.sleep(for: .milliseconds(20))
+      leftovers = Self.regularFiles(under: staging)
+    }
+
+    // Three poll intervals pass with nobody signed in.
+    await clock.advance(by: .seconds(90))
+    await store.finish()
+
+    XCTAssertEqual(leftovers, [], "no ID image outlives the session")
+    XCTAssertEqual(getMeCalls.value, pollsBeforeSignOut, "the pending-review poll stopped at sign-out")
+    XCTAssertEqual(uploads.value, 0, "nothing is uploaded after sign-out")
+    XCTAssertEqual(store.state.screen, .auth)
+    XCTAssertNil(store.state.driver)
+    XCTAssertTrue(store.state.onboarding.draft.documents.isEmpty)
+    XCTAssertEqual(store.state.onboarding.step, .welcome)
   }
 
   // MARK: - Deep link
@@ -1209,6 +1343,22 @@ final class DriverRootFeatureTests: XCTestCase {
       createdAt: Date(timeIntervalSince1970: 1_700_000_000),
       updatedAt: Date(timeIntervalSince1970: 1_700_000_000)
     )
+  }
+
+  /// Names of the regular files anywhere under `directory`.
+  nonisolated private static func regularFiles(under directory: URL) -> [String] {
+    let fileManager = FileManager.default
+    guard let enumerator = fileManager.enumerator(at: directory, includingPropertiesForKeys: nil) else {
+      return []
+    }
+    var names: [String] = []
+    while let url = enumerator.nextObject() as? URL {
+      var isDirectory: ObjCBool = false
+      if fileManager.fileExists(atPath: url.path, isDirectory: &isDirectory), !isDirectory.boolValue {
+        names.append(url.lastPathComponent)
+      }
+    }
+    return names
   }
 
   nonisolated private static func user() -> UserSummaryDTO {

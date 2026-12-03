@@ -591,9 +591,12 @@ public struct DriverRootFeature: Sendable {
   /// Stops everything a signed-in driver session runs, in order:
   ///
   ///   1. cancel every shift effect (location stream, heartbeat, offer
-  ///      and dispatch streams, board polling, battery observer) — the
-  ///      shift is a plain `Scope`, so resetting its state cancels none
-  ///      of them — and the root's driver load;
+  ///      and dispatch streams, board polling, battery observer), every
+  ///      onboarding effect (pending-review poll, picker, document save,
+  ///      upload, draft writes) and the root's driver load. Both children
+  ///      are plain `Scope`s, so resetting their state cancels none of
+  ///      them, and a surviving onboarding effect could write an ID image
+  ///      after step 4 or hand the next user `.onboardingComplete`;
   ///   2. stop CoreLocation and drop the `/driver` socket;
   ///   3. end the server shift if one was open (needs a live session, so
   ///      it runs before the sign-out);
@@ -602,7 +605,8 @@ public struct DriverRootFeature: Sendable {
   ///   5. on a voluntary sign-out, retire the push registration, revoke
   ///      the server session and clear the keychain.
   private func sessionTeardown(endShiftAt: Coordinate?, revokeServerSession: Bool) -> Effect<Action> {
-    let cancellations = DriverShiftFeature.CancelID.allCases.map { Effect<Action>.cancel(id: $0) }
+    let cancellations: [Effect<Action>] = DriverShiftFeature.CancelID.allCases.map { Effect<Action>.cancel(id: $0) }
+      + DriverOnboardingFeature.CancelID.allCases.map { Effect<Action>.cancel(id: $0) }
     return .merge(
       .merge(cancellations),
       .cancel(id: CancelID.loadDriver),

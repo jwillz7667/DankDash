@@ -238,6 +238,7 @@ public struct DriverOnboardingFeature: Sendable {
           let stored = await draftStore.read()
           await send(.draftHydrated(stored))
         }
+        .cancellable(id: CancelID.hydration, cancelInFlight: true)
 
       case .draftHydrated(let hydrated):
         guard var stored = hydrated else { return .none }
@@ -269,12 +270,9 @@ public struct DriverOnboardingFeature: Sendable {
             for slot in unfinished {
               await removeLocalDocument(draftId: draftId, slot: slot)
             }
-            do {
-              try await draftStore.write(draft)
-            } catch {
-              onboardingLog.error("Draft rewrite failed: \(String(describing: type(of: error)), privacy: .public)")
-            }
+            await persistDraft(draft)
           }
+          .cancellable(id: CancelID.persistence)
         // Resume at the furthest step the draft data supports.
         if stored.documents.count == DocumentSlot.allCases.count {
           state.step = .review
@@ -325,8 +323,9 @@ public struct DriverOnboardingFeature: Sendable {
         state.draft.updatedAt = now
         state.step = .documents
         return .run { [draft = state.draft] _ in
-          try? await draftStore.write(draft)
+          await persistDraft(draft)
         }
+        .cancellable(id: CancelID.persistence)
 
       case .documentsContinueTapped:
         guard state.documentsCompleted else {
@@ -350,6 +349,7 @@ public struct DriverOnboardingFeature: Sendable {
             await send(.documentPickFailed(slot: slot, error: PickerErrorBox(error)))
           }
         }
+        .cancellable(id: CancelID.pick)
 
       case let .documentPicked(slot, picked):
         let draftId = state.draft.id
@@ -369,6 +369,13 @@ public struct DriverOnboardingFeature: Sendable {
               captured,
               size
             )
+            // The copy is not cancellable. If the session ended while it
+            // ran, the sign-out wipe may already be done: delete this
+            // draft's folder so no ID image outlives the session.
+            guard !Task.isCancelled else {
+              await clearLocalDraftFolder(draftId)
+              return
+            }
             let doc = DraftDocument(
               id: documentId,
               slot: slot,
@@ -382,6 +389,7 @@ public struct DriverOnboardingFeature: Sendable {
             await send(.documentSaveFailed(slot: slot, error: DraftErrorBox(error)))
           }
         }
+        .cancellable(id: CancelID.saveDocument)
 
       case let .documentPickFailed(slot, box):
         switch box.kind {
@@ -414,6 +422,7 @@ public struct DriverOnboardingFeature: Sendable {
             await send(.documentUploadFailed(slot: slot, documentId: documentId, error: UploadErrorBox(error)))
           }
         }
+        .cancellable(id: CancelID.upload)
 
       case let .documentSaveFailed(slot, box):
         state.slotUploadStates[slot] = .failed(reason: box.userFacingMessage())
@@ -428,12 +437,9 @@ public struct DriverOnboardingFeature: Sendable {
         // The server has the file: the device copy has no further use.
         return .run { [draft = state.draft] _ in
           await removeLocalDocument(draftId: draft.id, slot: slot)
-          do {
-            try await draftStore.write(draft)
-          } catch {
-            onboardingLog.error("Draft write failed: \(String(describing: type(of: error)), privacy: .public)")
-          }
+          await persistDraft(draft)
         }
+        .cancellable(id: CancelID.persistence)
 
       case let .documentUploadFailed(slot, documentId, box):
         guard state.draft.documents[slot]?.id == documentId else { return .none }
@@ -444,6 +450,7 @@ public struct DriverOnboardingFeature: Sendable {
         return .run { _ in
           await removeLocalDocument(draftId: draftId, slot: slot)
         }
+        .cancellable(id: CancelID.persistence)
 
       case .documentRemoveTapped(let slot):
         state.draft.documents.removeValue(forKey: slot)
@@ -451,9 +458,10 @@ public struct DriverOnboardingFeature: Sendable {
         state.slotUploadStates[slot] = .idle
         let draftId = state.draft.id
         return .run { [draft = state.draft] _ in
-          try? await documentStore.removeDocument(draftId, slot)
-          try? await draftStore.write(draft)
+          await removeLocalDocument(draftId: draftId, slot: slot)
+          await persistDraft(draft)
         }
+        .cancellable(id: CancelID.persistence)
 
       case .backTapped:
         switch state.step {
@@ -477,6 +485,7 @@ public struct DriverOnboardingFeature: Sendable {
             await send(.submissionResponse(.failure(SubmissionErrorBox(error))))
           }
         }
+        .cancellable(id: CancelID.submission, cancelInFlight: true)
 
       case .submissionResponse(.success(let submission)):
         state.isSubmittingDraft = false
@@ -486,15 +495,12 @@ public struct DriverOnboardingFeature: Sendable {
         let draftId = state.draft.id
         return .merge(
           .run { _ in
-            try? await draftStore.clear()
+            await clearPersistedDraft()
             // Belt and braces: uploads already deleted each file, but the
             // draft's staging folder goes too.
-            do {
-              try await documentStore.clear(draftId)
-            } catch {
-              onboardingLog.error("Clearing staged documents failed: \(String(describing: type(of: error)), privacy: .public)")
-            }
-          },
+            await clearLocalDraftFolder(draftId)
+          }
+          .cancellable(id: CancelID.persistence),
           pollingEffect()
         )
 
@@ -522,6 +528,7 @@ public struct DriverOnboardingFeature: Sendable {
             await send(.pendingPollResponse(.failure(PollErrorBox(error))))
           }
         }
+        .cancellable(id: CancelID.pollRequest, cancelInFlight: true)
 
       case .pendingPollResponse(.success(let driver)):
         state.driver = driver
@@ -543,7 +550,10 @@ public struct DriverOnboardingFeature: Sendable {
         return .none
 
       case .delegate(.onboardingComplete):
-        return .cancel(id: PollCancelID.poll)
+        return .merge(
+          .cancel(id: CancelID.poll),
+          .cancel(id: CancelID.pollRequest)
+        )
       }
     }
   }
@@ -558,6 +568,40 @@ public struct DriverOnboardingFeature: Sendable {
     }
   }
 
+  /// Deletes one draft's whole staging folder.
+  private func clearLocalDraftFolder(_ draftId: UUID) async {
+    do {
+      try await documentStore.clear(draftId)
+    } catch {
+      onboardingLog.error("Clearing staged documents failed: \(String(describing: type(of: error)), privacy: .public)")
+    }
+  }
+
+  /// Persists the application draft, which carries the license number
+  /// (Restricted). A write that was already running when sign-out
+  /// cancelled the effect is undone, so it cannot land after the
+  /// sign-out wipe and leave the draft on disk.
+  private func persistDraft(_ draft: DriverApplicationDraft) async {
+    guard !Task.isCancelled else { return }
+    do {
+      try await draftStore.write(draft)
+    } catch {
+      onboardingLog.error("Draft write failed: \(String(describing: type(of: error)), privacy: .public)")
+      return
+    }
+    if Task.isCancelled {
+      await clearPersistedDraft()
+    }
+  }
+
+  private func clearPersistedDraft() async {
+    do {
+      try await draftStore.clear()
+    } catch {
+      onboardingLog.error("Clearing the application draft failed: \(String(describing: type(of: error)), privacy: .public)")
+    }
+  }
+
   /// 30-second polling loop that fires the same `pendingPollTriggered`
   /// action over and over while the user stays on the pending screen.
   /// Cancellable so a delegate-driven exit (or a navigation away) tears
@@ -568,11 +612,30 @@ public struct DriverOnboardingFeature: Sendable {
         await send(.pendingPollTriggered)
       }
     }
-    .cancellable(id: PollCancelID.poll, cancelInFlight: true)
+    .cancellable(id: CancelID.poll, cancelInFlight: true)
   }
 
-  public enum PollCancelID: Hashable, Sendable {
+  /// Every long-lived or disk-touching effect this feature starts. The
+  /// feature is mounted with a plain `Scope`, so resetting its state on
+  /// sign-out cancels nothing: ``DriverRootFeature`` cancels all of these
+  /// before it wipes the staged documents and the application draft.
+  public enum CancelID: Hashable, Sendable, CaseIterable {
+    /// The 30s pending-review loop.
     case poll
+    /// One `GET /v1/driver/me` from the pending screen.
+    case pollRequest
+    /// The draft read on appear.
+    case hydration
+    /// The document / photo picker.
+    case pick
+    /// Copying a picked document into the staging folder.
+    case saveDocument
+    /// Presign plus storage PUT.
+    case upload
+    /// Draft writes and staged-file deletes.
+    case persistence
+    /// `POST /v1/driver/applications`.
+    case submission
   }
 }
 
