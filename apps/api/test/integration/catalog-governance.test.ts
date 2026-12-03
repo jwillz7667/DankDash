@@ -28,6 +28,13 @@ const MPLS = SEED_IDS.dispensary.mpls;
 const STP = SEED_IDS.dispensary.stp;
 const NL = SEED_IDS.product.northernLights7g;
 
+/** Thrown out of a held transaction to roll it back while requests wait on it. */
+class HolderRollback extends Error {
+  constructor(readonly pending: Promise<Awaited<ReturnType<NestFastifyApplication['inject']>>[]>) {
+    super('roll back the SKU holder');
+  }
+}
+
 interface MenuBody {
   readonly items: readonly {
     readonly listingId: string;
@@ -312,6 +319,48 @@ describe('catalog governance', () => {
       });
       expect(reactivate.statusCode).toBe(409);
       expect(reactivate.json<{ error: { code: string } }>().error.code).toBe('LISTING_SKU_TAKEN');
+    });
+
+    it('maps the active-SKU unique violation of a create race to 409 LISTING_SKU_TAKEN', async () => {
+      const sku = `RACE-${newId()}`;
+      const create = (priceCents: number): ReturnType<NestFastifyApplication['inject']> =>
+        app.inject({
+          method: 'POST',
+          url: '/v1/vendor/listings',
+          headers: ownerHeaders,
+          payload: { productId: NL, sku, priceCents, quantityAvailable: 3 },
+        });
+
+      let raced: Awaited<ReturnType<typeof create>>[] = [];
+      // An uncommitted holder of the SKU lets both requests pass the SKU
+      // pre-flight (it cannot see the row) and park on the unique index. When
+      // the holder rolls back, one request inserts and the other gets the
+      // 23505, so the response comes from the constraint mapping, not the
+      // pre-flight.
+      await getPool()
+        .sql.begin(async (holder) => {
+          await holder`
+            INSERT INTO dispensary_listings (id, dispensary_id, product_id, sku, price_cents)
+            VALUES (${newId()}, ${MPLS}, ${NL}, ${sku}, 100)`;
+          const pending = Promise.all([create(5000), create(5100)]);
+          await new Promise((resolve) => setTimeout(resolve, 400));
+          const done = await Promise.race([
+            pending.then(() => true),
+            new Promise<false>((resolve) => setTimeout(() => resolve(false), 0)),
+          ]);
+          expect(done).toBe(false);
+          // Roll back the holder while both creates are parked.
+          throw new HolderRollback(pending);
+        })
+        .catch(async (err: unknown) => {
+          if (!(err instanceof HolderRollback)) throw err;
+          raced = await err.pending;
+        });
+
+      const statuses = raced.map((r) => r.statusCode).sort();
+      expect(statuses).toEqual([201, 409]);
+      const conflict = raced.find((r) => r.statusCode === 409);
+      expect(conflict?.json<{ error: { code: string } }>().error.code).toBe('LISTING_SKU_TAKEN');
     });
   });
 });
