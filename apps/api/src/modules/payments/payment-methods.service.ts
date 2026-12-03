@@ -1063,6 +1063,12 @@ type SettlementMode = 'distribute' | 'clearing_only_failed_order' | 'clearing_on
  * Zero-amount legs are omitted (the `ledger_one_side_only` CHECK); a negative
  * platform leg (platform-funded promo larger than the fee) is a debit.
  */
+/** Order states in which the assigned driver has earned the delivery fee and tip. */
+const DRIVER_EARNED_ORDER_STATUSES: ReadonlySet<Order['status']> = new Set([
+  'delivered',
+  'disputed',
+]);
+
 function buildSettlementEntries(
   order: Order,
   amountCents: number,
@@ -1139,11 +1145,15 @@ function buildSettlementEntries(
   );
   credit('cannabis_tax', null, dist.cannabisTaxCents, 'cannabis tax');
   credit('sales_tax', null, dist.salesTaxCents, 'sales tax');
+  // The driver leg is earned on delivery (C-2). Before that the assigned
+  // driver can still drop the order, so the credit is held (accountRef null)
+  // and assignHeldDriverEarnings moves it to whoever delivers.
+  const driverRef = DRIVER_EARNED_ORDER_STATUSES.has(order.status) ? order.driverId : null;
   credit(
     'driver',
-    order.driverId,
+    driverRef,
     dist.driverPayoutCents,
-    order.driverId === null ? 'driver payout (held until delivery)' : 'driver payout',
+    driverRef === null ? 'driver payout (held until delivery)' : 'driver payout',
   );
   return entries;
 }

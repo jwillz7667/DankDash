@@ -1500,7 +1500,7 @@ describe('PaymentMethodsService.applyWebhook — payment.settled distribution', 
   it('writes a balanced 8-leg ledger transaction for a fully-formed order', async () => {
     const { service, txRepo, ordersRepo, ledgerRepo } = build();
     txRepo.rows.push(makePaymentTransaction({ status: 'authorized' }));
-    ordersRepo.rows.push(makeOrder());
+    ordersRepo.rows.push(makeOrder({ status: 'delivered' }));
 
     await service.applyWebhook({
       type: 'payment.settled',
@@ -1741,10 +1741,36 @@ describe('PaymentMethodsService.applyWebhook — payment.settled distribution', 
     }
   });
 
-  it('credits driver with delivery_fee + tip and uses driverId as accountRef', async () => {
+  it.each(['delivered', 'disputed'] as const)(
+    'credits driver with delivery_fee + tip and uses driverId as accountRef once the order is %s',
+    async (status) => {
+      const { service, txRepo, ordersRepo, ledgerRepo } = build();
+      txRepo.rows.push(makePaymentTransaction({ status: 'authorized' }));
+      ordersRepo.rows.push(makeOrder({ status }));
+
+      await service.applyWebhook({
+        type: 'payment.settled',
+        eventId: `evt_dist_3_${status}`,
+        objectId: AEROPAY_PAYMENT_ID,
+        occurredAt: WEBHOOK_OCCURRED_AT,
+        raw: {},
+      });
+
+      const driverLeg = (ledgerRepo.recordTransactionCalls[0] ?? []).find(
+        (e) => e.accountType === 'driver',
+      );
+      expect(driverLeg?.creditCents).toBe(
+        SAMPLE_ORDER_DELIVERY_FEE_CENTS + SAMPLE_ORDER_DRIVER_TIP_CENTS,
+      );
+      expect(driverLeg?.accountRef).toBe(DRIVER_ID);
+      expect(driverLeg?.description).toBe('Order DD-ABC123 driver payout');
+    },
+  );
+
+  it('holds the driver credit (accountRef=null) while an assigned driver has not delivered yet', async () => {
     const { service, txRepo, ordersRepo, ledgerRepo } = build();
     txRepo.rows.push(makePaymentTransaction({ status: 'authorized' }));
-    ordersRepo.rows.push(makeOrder());
+    ordersRepo.rows.push(makeOrder({ status: 'en_route_dropoff', driverId: DRIVER_ID }));
 
     await service.applyWebhook({
       type: 'payment.settled',
@@ -1761,7 +1787,8 @@ describe('PaymentMethodsService.applyWebhook — payment.settled distribution', 
     expect(driverLeg?.creditCents).toBe(
       SAMPLE_ORDER_DELIVERY_FEE_CENTS + SAMPLE_ORDER_DRIVER_TIP_CENTS,
     );
-    expect(driverLeg?.accountRef).toBe(DRIVER_ID);
+    expect(driverLeg?.accountRef).toBeNull();
+    expect(driverLeg?.description).toBe('Order DD-ABC123 driver payout (held until delivery)');
   });
 
   it('parks the driver credit with accountRef=null when the order has no driver assigned', async () => {
