@@ -174,6 +174,7 @@ describe('dispatchDragAction', () => {
       fetch: vi.fn(),
       accept: vi.fn(async () => tr('accepted')),
       reject: vi.fn(async () => tr('rejected')),
+      cancel: vi.fn(async () => tr('canceled')),
       markPrepped: vi.fn(async () => tr('prepping')),
       markReady: vi.fn(async () => tr('ready_for_pickup')),
       markHandoff: vi.fn(async () => tr('picked_up')),

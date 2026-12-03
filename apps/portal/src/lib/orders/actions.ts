@@ -25,9 +25,10 @@
  * async functions. Helpers and error types live in `actions-errors.ts`.
  */
 import { parseActionInput, vendorActionClient } from '../actions/guard.js';
-import { IdSchema, ReasonSchema } from '../actions/schemas.js';
+import { CancelReasonSchema, IdSchema, ReasonSchema } from '../actions/schemas.js';
 import {
   acceptVendorOrder,
+  cancelVendorOrder,
   getVendorOrder,
   listVendorQueue,
   markVendorOrderHandoff,
@@ -74,6 +75,17 @@ export async function rejectVendorOrderAction(
     await authedClient(),
     parseActionInput(IdSchema, orderId, 'orderId'),
     parseActionInput(ReasonSchema, reason, 'reason'),
+  );
+}
+
+export async function cancelVendorOrderAction(
+  orderId: string,
+  reason: string,
+): Promise<TransitionResponse> {
+  return cancelVendorOrder(
+    await authedClient(),
+    parseActionInput(IdSchema, orderId, 'orderId'),
+    parseActionInput(CancelReasonSchema, reason, 'reason'),
   );
 }
 

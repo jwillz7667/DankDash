@@ -1,9 +1,10 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type {
-  OrderStatus,
-  TransitionResponse,
-  VendorOrderDetail,
+import {
+  VENDOR_CANCELABLE_STATUSES,
+  type OrderStatus,
+  type TransitionResponse,
+  type VendorOrderDetail,
 } from '../../lib/api/vendor-orders.js';
 import type { VendorOrderActions } from '../../lib/orders/order-actions.js';
 import { OrderDetailDrawer } from './order-detail-drawer.js';
@@ -64,6 +65,7 @@ function buildActions(overrides: Partial<VendorOrderActions> = {}): VendorOrderA
     fetch: vi.fn(async () => detail()),
     accept: vi.fn(async () => transitionResponse('accepted')),
     reject: vi.fn(async () => transitionResponse('rejected')),
+    cancel: vi.fn(async () => transitionResponse('canceled')),
     markPrepped: vi.fn(async () => transitionResponse('prepping')),
     markReady: vi.fn(async () => transitionResponse('ready_for_pickup')),
     markHandoff: vi.fn(async () => transitionResponse('picked_up')),
@@ -293,12 +295,26 @@ describe('OrderDetailDrawer', () => {
       expect(screen.queryByTestId('order-detail-action-handoff')).toBeNull();
     });
 
-    it('accepted → Start Prepping + Reject', async () => {
+    it('accepted → Start Prepping + Cancel order (reject is placed-only)', async () => {
       await renderForStatus('accepted');
       expect(screen.getByTestId('order-detail-action-prepped')).toBeInTheDocument();
-      expect(screen.getByTestId('order-detail-action-reject')).toBeInTheDocument();
+      expect(screen.getByTestId('order-detail-action-cancel')).toBeInTheDocument();
+      expect(screen.queryByTestId('order-detail-action-reject')).toBeNull();
       expect(screen.queryByTestId('order-detail-action-accept')).toBeNull();
     });
+
+    it.each(VENDOR_CANCELABLE_STATUSES)('%s → offers Cancel order', async (status) => {
+      await renderForStatus(status);
+      expect(screen.getByTestId('order-detail-action-cancel')).toBeInTheDocument();
+    });
+
+    it.each(['placed', 'driver_assigned', 'en_route_pickup', 'canceled'] as const)(
+      '%s → no Cancel order',
+      async (status) => {
+        await renderForStatus(status);
+        expect(screen.queryByTestId('order-detail-action-cancel')).toBeNull();
+      },
+    );
 
     it('prepping → Mark Ready', async () => {
       await renderForStatus('prepping');
@@ -317,8 +333,9 @@ describe('OrderDetailDrawer', () => {
       expect(screen.getByTestId('order-detail-action-handoff')).toBeInTheDocument();
     });
 
-    it('ready_for_pickup → no actions (waiting on dispatch)', async () => {
+    it('ready_for_pickup → only Cancel order (waiting on dispatch)', async () => {
       await renderForStatus('ready_for_pickup');
+      expect(screen.getByTestId('order-detail-action-cancel')).toBeInTheDocument();
       expect(screen.queryByTestId('order-detail-action-accept')).toBeNull();
       expect(screen.queryByTestId('order-detail-action-reject')).toBeNull();
       expect(screen.queryByTestId('order-detail-action-prepped')).toBeNull();
@@ -501,6 +518,103 @@ describe('OrderDetailDrawer', () => {
         expect(screen.queryByTestId('order-detail-reject-reason')).toBeNull();
       });
       expect(screen.getByTestId('order-detail-action-reject')).toBeInTheDocument();
+    });
+  });
+
+  describe('cancel reason flow (STORE_CANCEL)', () => {
+    function renderAccepted(onTransition = vi.fn()): VendorOrderActions {
+      const actions = buildActions({ fetch: vi.fn(async () => detail({ status: 'accepted' })) });
+      render(
+        <OrderDetailDrawer
+          orderId={ORDER_ID}
+          onClose={vi.fn()}
+          onTransition={onTransition}
+          actions={actions}
+          now={NOW}
+        />,
+      );
+      return actions;
+    }
+
+    it('requires a reason, caps it at 280 characters, and keeps submit disabled while empty', async () => {
+      const actions = renderAccepted();
+      await screen.findByText('#A1B2');
+
+      fireEvent.click(screen.getByTestId('order-detail-action-cancel'));
+      const textarea = await screen.findByTestId('order-detail-cancel-reason');
+      expect(textarea).toHaveAttribute('maxLength', '280');
+      expect(screen.getByTestId('order-detail-cancel-submit')).toBeDisabled();
+      fireEvent.change(textarea, { target: { value: '   ' } });
+      expect(screen.getByTestId('order-detail-cancel-submit')).toBeDisabled();
+      expect(actions.cancel).not.toHaveBeenCalled();
+    });
+
+    it('calls actions.cancel with the trimmed reason and folds the canceled status', async () => {
+      const onTransition = vi.fn();
+      const actions = renderAccepted(onTransition);
+      await screen.findByText('#A1B2');
+
+      fireEvent.click(screen.getByTestId('order-detail-action-cancel'));
+      fireEvent.change(await screen.findByTestId('order-detail-cancel-reason'), {
+        target: { value: '  Item damaged during prep  ' },
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('order-detail-cancel-submit'));
+      });
+
+      expect(actions.cancel).toHaveBeenCalledWith(ORDER_ID, 'Item damaged during prep');
+      expect(actions.reject).not.toHaveBeenCalled();
+      expect(onTransition).toHaveBeenCalledWith(expect.objectContaining({ status: 'canceled' }));
+      await waitFor(() => {
+        expect(screen.getByTestId('order-detail-status')).toHaveTextContent('Canceled');
+      });
+    });
+
+    it('Keep order dismisses the form without canceling', async () => {
+      const actions = renderAccepted();
+      await screen.findByText('#A1B2');
+
+      fireEvent.click(screen.getByTestId('order-detail-action-cancel'));
+      await screen.findByTestId('order-detail-cancel-reason');
+      fireEvent.click(screen.getByText('Keep order'));
+      await waitFor(() => {
+        expect(screen.queryByTestId('order-detail-cancel-reason')).toBeNull();
+      });
+      expect(screen.getByTestId('order-detail-action-cancel')).toBeInTheDocument();
+      expect(actions.cancel).not.toHaveBeenCalled();
+    });
+
+    it('surfaces an API refusal and keeps the order open', async () => {
+      const actions = buildActions({
+        fetch: vi.fn(async () => detail({ status: 'prepping' })),
+        cancel: vi.fn(async () => {
+          throw new Error('Order can no longer be canceled');
+        }),
+      });
+      const onTransition = vi.fn();
+      render(
+        <OrderDetailDrawer
+          orderId={ORDER_ID}
+          onClose={vi.fn()}
+          onTransition={onTransition}
+          actions={actions}
+          now={NOW}
+        />,
+      );
+      await screen.findByText('#A1B2');
+
+      fireEvent.click(screen.getByTestId('order-detail-action-cancel'));
+      fireEvent.change(await screen.findByTestId('order-detail-cancel-reason'), {
+        target: { value: 'Out of stock' },
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('order-detail-cancel-submit'));
+      });
+
+      expect(await screen.findByTestId('order-detail-action-error')).toHaveTextContent(
+        'Order can no longer be canceled',
+      );
+      expect(onTransition).not.toHaveBeenCalled();
     });
   });
 

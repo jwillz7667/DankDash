@@ -11,6 +11,7 @@ import { listVendorQueue, type VendorQueueOrderSummary } from '../../../lib/api/
 import { loadPublicEnv } from '../../../lib/env.js';
 import {
   acceptVendorOrderAction,
+  cancelVendorOrderAction,
   fetchVendorOrderAction,
   listActiveVendorQueueAction,
   markVendorOrderHandoffAction,
@@ -70,6 +71,7 @@ export default async function OrdersPage(): Promise<ReactNode> {
     fetch: fetchVendorOrderAction,
     accept: acceptVendorOrderAction,
     reject: rejectVendorOrderAction,
+    cancel: cancelVendorOrderAction,
     markPrepped: markVendorOrderPreppedAction,
     markReady: markVendorOrderReadyAction,
     markHandoff: markVendorOrderHandoffAction,

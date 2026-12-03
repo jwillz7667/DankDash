@@ -257,6 +257,40 @@ export async function rejectVendorOrder(
 }
 
 /**
+ * Statuses from which the vendor may cancel an order it already accepted
+ * (`STORE_CANCEL`). Mirrors the server state machine; a `placed` order is
+ * rejected instead, and from `driver_assigned` on the order is the
+ * driver's.
+ */
+export const VENDOR_CANCELABLE_STATUSES: readonly OrderStatus[] = [
+  'accepted',
+  'prepping',
+  'ready_for_pickup',
+  'awaiting_driver',
+];
+
+/** Longest cancel reason the portal sends (shown to the customer). */
+export const VENDOR_CANCEL_REASON_MAX = 280;
+
+/**
+ * POST /v1/vendor/orders/:id/cancel — fires `STORE_CANCEL` for an order
+ * the store already accepted (see {@link VENDOR_CANCELABLE_STATUSES}).
+ * The reason is required. The API expires live dispatch offers, records
+ * the reason and restocks the order in the same transaction, then answers
+ * 200 with the canonical status (`canceled`). No undo.
+ */
+export async function cancelVendorOrder(
+  client: ApiClient,
+  orderId: string,
+  reason: string,
+): Promise<TransitionResponse> {
+  return client.request<TransitionResponse>(orderActionPath(orderId, 'cancel'), {
+    method: 'POST',
+    body: { reason },
+  });
+}
+
+/**
  * POST /v1/vendor/orders/:id/prepped — fires `VENDOR_PREPPING`
  * (`accepted` → `prepping`). The endpoint is named "prepped" by
  * convention (the action the staff member just completed: "I've started

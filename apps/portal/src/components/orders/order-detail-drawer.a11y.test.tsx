@@ -69,6 +69,7 @@ function buildActions(
     fetch: fetchOverride ?? vi.fn(async () => detail),
     accept: vi.fn(async () => transition(detail.id, 'accepted')),
     reject: vi.fn(async () => transition(detail.id, 'rejected')),
+    cancel: vi.fn(async () => transition(detail.id, 'canceled')),
     markPrepped: vi.fn(async () => transition(detail.id, 'prepping')),
     markReady: vi.fn(async () => transition(detail.id, 'ready_for_pickup')),
     markHandoff: vi.fn(async () => transition(detail.id, 'picked_up')),

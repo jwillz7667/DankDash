@@ -34,6 +34,7 @@
 import { AlertTriangle, Ban, Check, ChefHat, Loader2, PackageCheck, Truck, X } from 'lucide-react';
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import {
+  VENDOR_CANCEL_REASON_MAX,
   type OrderStatus,
   type TransitionResponse,
   type VendorOrderDetail,
@@ -58,7 +59,44 @@ type LoadState =
   | { readonly kind: 'loaded'; readonly detail: VendorOrderDetail }
   | { readonly kind: 'error'; readonly message: string };
 
-type ActionKey = 'accept' | 'reject' | 'markPrepped' | 'markReady' | 'markHandoff';
+type ActionKey = 'accept' | 'reject' | 'cancel' | 'markPrepped' | 'markReady' | 'markHandoff';
+
+/** The two transitions that need a typed reason before they fire. */
+type ReasonAction = 'reject' | 'cancel';
+
+interface ReasonDialogCopy {
+  readonly label: string;
+  readonly placeholder: string;
+  readonly maxLength: number;
+  readonly dismissLabel: string;
+  readonly submitLabel: string;
+  readonly pendingLabel: string;
+}
+
+/**
+ * Reject (`placed` only, 1–500 chars, API `ReasonSchema`) and cancel
+ * (STORE_CANCEL from `accepted` through `awaiting_driver`, 1–280 chars)
+ * share one reason form. Test ids are `order-detail-<action>-reason` and
+ * `order-detail-<action>-submit`.
+ */
+const REASON_DIALOG: Readonly<Record<ReasonAction, ReasonDialogCopy>> = {
+  reject: {
+    label: 'Reason for rejection',
+    placeholder: 'e.g. Out of stock on the requested SKU',
+    maxLength: 500,
+    dismissLabel: 'Cancel',
+    submitLabel: 'Reject order',
+    pendingLabel: 'Rejecting…',
+  },
+  cancel: {
+    label: 'Reason for cancellation',
+    placeholder: 'e.g. Item damaged during prep',
+    maxLength: VENDOR_CANCEL_REASON_MAX,
+    dismissLabel: 'Keep order',
+    submitLabel: 'Cancel order',
+    pendingLabel: 'Canceling…',
+  },
+};
 
 export function OrderDetailDrawer({
   orderId,
@@ -69,8 +107,8 @@ export function OrderDetailDrawer({
 }: OrderDetailDrawerProps): ReactNode {
   const [load, setLoad] = useState<LoadState>({ kind: 'idle' });
   const [pending, setPending] = useState<ActionKey | null>(null);
-  const [rejectOpen, setRejectOpen] = useState<boolean>(false);
-  const [rejectReason, setRejectReason] = useState<string>('');
+  const [reasonDialog, setReasonDialog] = useState<ReasonAction | null>(null);
+  const [reason, setReason] = useState<string>('');
   const [actionError, setActionError] = useState<string | null>(null);
 
   // Keep the active order id in a ref-free closure: we re-fetch
@@ -79,8 +117,8 @@ export function OrderDetailDrawer({
   useEffect(() => {
     if (orderId === null) {
       setLoad({ kind: 'idle' });
-      setRejectOpen(false);
-      setRejectReason('');
+      setReasonDialog(null);
+      setReason('');
       setActionError(null);
       setPending(null);
       return;
@@ -88,8 +126,8 @@ export function OrderDetailDrawer({
 
     let aborted = false;
     setLoad({ kind: 'loading' });
-    setRejectOpen(false);
-    setRejectReason('');
+    setReasonDialog(null);
+    setReason('');
     setActionError(null);
     setPending(null);
 
@@ -150,8 +188,8 @@ export function OrderDetailDrawer({
               }
             : prev,
         );
-        setRejectOpen(false);
-        setRejectReason('');
+        setReasonDialog(null);
+        setReason('');
       } catch (error) {
         setActionError(extractMessage(error));
       } finally {
@@ -212,18 +250,19 @@ export function OrderDetailDrawer({
           <DrawerFooter
             detail={load.detail}
             pending={pending}
-            rejectOpen={rejectOpen}
-            rejectReason={rejectReason}
+            reasonDialog={reasonDialog}
+            reason={reason}
             actionError={actionError}
-            onRejectOpen={(): void => {
-              setRejectOpen(true);
+            onReasonOpen={(action): void => {
+              setReasonDialog(action);
+              setReason('');
               setActionError(null);
             }}
-            onRejectCancel={(): void => {
-              setRejectOpen(false);
-              setRejectReason('');
+            onReasonDismiss={(): void => {
+              setReasonDialog(null);
+              setReason('');
             }}
-            onRejectReasonChange={setRejectReason}
+            onReasonChange={setReason}
             onAccept={(): Promise<void> =>
               runAction('accept', () => actions.accept(load.detail.id))
             }
@@ -236,8 +275,12 @@ export function OrderDetailDrawer({
             onMarkHandoff={(): Promise<void> =>
               runAction('markHandoff', () => actions.markHandoff(load.detail.id))
             }
-            onRejectSubmit={(): Promise<void> =>
-              runAction('reject', () => actions.reject(load.detail.id, rejectReason.trim()))
+            onReasonSubmit={(action): Promise<void> =>
+              runAction(action, () =>
+                action === 'reject'
+                  ? actions.reject(load.detail.id, reason.trim())
+                  : actions.cancel(load.detail.id, reason.trim()),
+              )
             }
           />
         )}
@@ -389,38 +432,36 @@ function DrawerErrorState({
 interface DrawerFooterProps {
   readonly detail: VendorOrderDetail;
   readonly pending: ActionKey | null;
-  readonly rejectOpen: boolean;
-  readonly rejectReason: string;
+  readonly reasonDialog: ReasonAction | null;
+  readonly reason: string;
   readonly actionError: string | null;
   readonly onAccept: () => Promise<void> | void;
   readonly onMarkPrepped: () => Promise<void> | void;
   readonly onMarkReady: () => Promise<void> | void;
   readonly onMarkHandoff: () => Promise<void> | void;
-  readonly onRejectOpen: () => void;
-  readonly onRejectCancel: () => void;
-  readonly onRejectReasonChange: (next: string) => void;
-  readonly onRejectSubmit: () => Promise<void> | void;
+  readonly onReasonOpen: (action: ReasonAction) => void;
+  readonly onReasonDismiss: () => void;
+  readonly onReasonChange: (next: string) => void;
+  readonly onReasonSubmit: (action: ReasonAction) => Promise<void> | void;
 }
 
 function DrawerFooter({
   detail,
   pending,
-  rejectOpen,
-  rejectReason,
+  reasonDialog,
+  reason,
   actionError,
   onAccept,
   onMarkPrepped,
   onMarkReady,
   onMarkHandoff,
-  onRejectOpen,
-  onRejectCancel,
-  onRejectReasonChange,
-  onRejectSubmit,
+  onReasonOpen,
+  onReasonDismiss,
+  onReasonChange,
+  onReasonSubmit,
 }: DrawerFooterProps): ReactNode {
-  const trimmedLength = rejectReason.trim().length;
-  const rejectReasonValid = trimmedLength >= 1 && trimmedLength <= 500;
   const acceptable = AVAILABLE_ACTIONS[detail.status];
-  if (acceptable.length === 0 && !rejectOpen) {
+  if (acceptable.length === 0 && reasonDialog === null) {
     return null;
   }
   return (
@@ -434,44 +475,15 @@ function DrawerFooter({
           {actionError}
         </p>
       )}
-      {rejectOpen ? (
-        <div className="space-y-3">
-          <label
-            htmlFor="order-detail-reject-reason"
-            className="block text-xs font-semibold uppercase tracking-wider text-secondary"
-          >
-            Reason for rejection
-          </label>
-          <textarea
-            id="order-detail-reject-reason"
-            data-testid="order-detail-reject-reason"
-            value={rejectReason}
-            onChange={(event): void => {
-              onRejectReasonChange(event.target.value);
-            }}
-            rows={3}
-            maxLength={500}
-            placeholder="e.g. Out of stock on the requested SKU"
-            className="w-full rounded-lg border border-outline bg-surface p-3 text-sm text-foreground shadow-sm focus:border-moss-500 focus:outline-none focus:ring-2 focus:ring-moss-100"
-          />
-          <div className="flex justify-end gap-2">
-            <Button variant="ghost" size="sm" onClick={onRejectCancel} disabled={pending !== null}>
-              Cancel
-            </Button>
-            <Button
-              variant="danger"
-              size="sm"
-              onClick={(): void => {
-                void onRejectSubmit();
-              }}
-              disabled={!rejectReasonValid || pending !== null}
-              data-testid="order-detail-reject-submit"
-            >
-              <Ban aria-hidden="true" className="h-4 w-4" />
-              {pending === 'reject' ? 'Rejecting…' : 'Reject order'}
-            </Button>
-          </div>
-        </div>
+      {reasonDialog !== null ? (
+        <ReasonForm
+          action={reasonDialog}
+          reason={reason}
+          pending={pending}
+          onChange={onReasonChange}
+          onDismiss={onReasonDismiss}
+          onSubmit={onReasonSubmit}
+        />
       ) : (
         <div className="flex flex-wrap gap-2">
           {acceptable.map((action) => (
@@ -483,12 +495,72 @@ function DrawerFooter({
               onMarkPrepped={onMarkPrepped}
               onMarkReady={onMarkReady}
               onMarkHandoff={onMarkHandoff}
-              onRejectOpen={onRejectOpen}
+              onReasonOpen={onReasonOpen}
             />
           ))}
         </div>
       )}
     </footer>
+  );
+}
+
+function ReasonForm({
+  action,
+  reason,
+  pending,
+  onChange,
+  onDismiss,
+  onSubmit,
+}: {
+  readonly action: ReasonAction;
+  readonly reason: string;
+  readonly pending: ActionKey | null;
+  readonly onChange: (next: string) => void;
+  readonly onDismiss: () => void;
+  readonly onSubmit: (action: ReasonAction) => Promise<void> | void;
+}): ReactNode {
+  const copy = REASON_DIALOG[action];
+  const trimmedLength = reason.trim().length;
+  const valid = trimmedLength >= 1 && trimmedLength <= copy.maxLength;
+  const inputId = `order-detail-${action}-reason`;
+  return (
+    <div className="space-y-3">
+      <label
+        htmlFor={inputId}
+        className="block text-xs font-semibold uppercase tracking-wider text-secondary"
+      >
+        {copy.label}
+      </label>
+      <textarea
+        id={inputId}
+        data-testid={inputId}
+        value={reason}
+        onChange={(event): void => {
+          onChange(event.target.value);
+        }}
+        rows={3}
+        maxLength={copy.maxLength}
+        placeholder={copy.placeholder}
+        className="w-full rounded-lg border border-outline bg-surface p-3 text-sm text-foreground shadow-sm focus:border-moss-500 focus:outline-none focus:ring-2 focus:ring-moss-100"
+      />
+      <div className="flex justify-end gap-2">
+        <Button variant="ghost" size="sm" onClick={onDismiss} disabled={pending !== null}>
+          {copy.dismissLabel}
+        </Button>
+        <Button
+          variant="danger"
+          size="sm"
+          onClick={(): void => {
+            void onSubmit(action);
+          }}
+          disabled={!valid || pending !== null}
+          data-testid={`order-detail-${action}-submit`}
+        >
+          <Ban aria-hidden="true" className="h-4 w-4" />
+          {pending === action ? copy.pendingLabel : copy.submitLabel}
+        </Button>
+      </div>
+    </div>
   );
 }
 
@@ -499,7 +571,7 @@ interface ActionButtonProps {
   readonly onMarkPrepped: () => Promise<void> | void;
   readonly onMarkReady: () => Promise<void> | void;
   readonly onMarkHandoff: () => Promise<void> | void;
-  readonly onRejectOpen: () => void;
+  readonly onReasonOpen: (action: ReasonAction) => void;
 }
 
 function ActionButton({
@@ -509,7 +581,7 @@ function ActionButton({
   onMarkPrepped,
   onMarkReady,
   onMarkHandoff,
-  onRejectOpen,
+  onReasonOpen,
 }: ActionButtonProps): ReactNode {
   const isPending = pending === action;
   const disabled = pending !== null;
@@ -534,12 +606,29 @@ function ActionButton({
         <Button
           variant="danger"
           size="sm"
-          onClick={onRejectOpen}
+          onClick={(): void => {
+            onReasonOpen('reject');
+          }}
           disabled={disabled}
           data-testid="order-detail-action-reject"
         >
           <Ban aria-hidden="true" className="h-4 w-4" />
           Reject
+        </Button>
+      );
+    case 'cancel':
+      return (
+        <Button
+          variant="danger"
+          size="sm"
+          onClick={(): void => {
+            onReasonOpen('cancel');
+          }}
+          disabled={disabled}
+          data-testid="order-detail-action-cancel"
+        >
+          <Ban aria-hidden="true" className="h-4 w-4" />
+          Cancel order
         </Button>
       );
     case 'markPrepped':
@@ -623,7 +712,8 @@ const TIMELINE_FIELDS: ReadonlyArray<{
 /**
  * Which actions are valid from each status. Mirrors the server-side
  * state machine — `placed` accepts or rejects, `accepted` starts
- * prepping or rejects, and so on. States that exist on the queue
+ * prepping or cancels (VENDOR_REJECT is only legal from `placed`; once
+ * accepted the store cancels with STORE_CANCEL), and so on. States that exist on the queue
  * surface but have no vendor-side action (waiting on dispatch or
  * driver) deliberately map to an empty array; the drawer renders no
  * footer for them.
@@ -631,11 +721,11 @@ const TIMELINE_FIELDS: ReadonlyArray<{
 const AVAILABLE_ACTIONS: Readonly<Record<OrderStatus, readonly ActionKey[]>> = {
   placed: ['accept', 'reject'],
   payment_failed: [],
-  accepted: ['markPrepped', 'reject'],
+  accepted: ['markPrepped', 'cancel'],
   rejected: [],
-  prepping: ['markReady'],
-  ready_for_pickup: [],
-  awaiting_driver: [],
+  prepping: ['markReady', 'cancel'],
+  ready_for_pickup: ['cancel'],
+  awaiting_driver: ['cancel'],
   dispatch_failed: [],
   // Handoff is only legal once the driver has confirmed they're headed
   // in (en_route_pickup) — the state machine has no driver_assigned →

@@ -151,6 +151,7 @@ function buildActions(overrides: Partial<VendorOrderActions> = {}): VendorOrderA
     fetch: vi.fn(async () => orderDetail()),
     accept: vi.fn(async () => transition('a', 'accepted')),
     reject: vi.fn(async () => transition('a', 'rejected')),
+    cancel: vi.fn(async () => transition('a', 'canceled')),
     markPrepped: vi.fn(async () => transition('a', 'prepping')),
     markReady: vi.fn(async () => transition('a', 'ready_for_pickup')),
     markHandoff: vi.fn(async () => transition('a', 'picked_up')),

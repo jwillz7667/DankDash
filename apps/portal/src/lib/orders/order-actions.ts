@@ -26,8 +26,13 @@ export interface VendorOrderActions {
   readonly fetch: (orderId: string) => Promise<VendorOrderDetail>;
   /** `placed` → `accepted`. */
   readonly accept: (orderId: string) => Promise<TransitionResponse>;
-  /** Any pre-prep state → `rejected`. Requires a reason (1–500 chars). */
+  /** `placed` → `rejected`. Requires a reason (1–500 chars). */
   readonly reject: (orderId: string, reason: string) => Promise<TransitionResponse>;
+  /**
+   * `accepted` / `prepping` / `ready_for_pickup` / `awaiting_driver` →
+   * `canceled` (STORE_CANCEL). Requires a reason (1–280 chars).
+   */
+  readonly cancel: (orderId: string, reason: string) => Promise<TransitionResponse>;
   /** `accepted` → `prepping`. */
   readonly markPrepped: (orderId: string) => Promise<TransitionResponse>;
   /** `prepping` → `ready_for_pickup`. */

@@ -7,6 +7,7 @@ import {
   markVendorOrderHandoff,
   markVendorOrderPrepped,
   markVendorOrderReady,
+  cancelVendorOrder,
   rejectVendorOrder,
   type TransitionResponse,
   type VendorOrderDetail,
@@ -187,6 +188,18 @@ describe('vendor order transition actions', () => {
     expect(captured[0]?.url).toBe(`https://api.test/v1/vendor/orders/${ORDER_ID}/reject`);
     expect(captured[0]?.headers['Content-Type']).toBe('application/json');
     expect(captured[0]?.body).toBe('{"reason":"Out of the SKU"}');
+  });
+
+  it('cancelVendorOrder POSTs to /:id/cancel with a JSON {reason} body (STORE_CANCEL)', async () => {
+    const fixture = transitionFixture('canceled');
+    const { client, captured } = newClient(() => buildResponse(200, fixture));
+
+    const result = await cancelVendorOrder(client, ORDER_ID, 'Item damaged during prep');
+
+    expect(result).toEqual(fixture);
+    expect(captured[0]?.method).toBe('POST');
+    expect(captured[0]?.url).toBe(`https://api.test/v1/vendor/orders/${ORDER_ID}/cancel`);
+    expect(captured[0]?.body).toBe('{"reason":"Item damaged during prep"}');
   });
 
   it('markVendorOrderPrepped POSTs to /:id/prepped with no body', async () => {

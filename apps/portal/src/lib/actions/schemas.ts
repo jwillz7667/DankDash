@@ -20,6 +20,7 @@ import {
 } from '../api/image-uploads.js';
 import { type ResolveDisputeInput } from '../api/vendor-disputes.js';
 import { type CreateMenuItemInput, type PatchVendorListingInput } from '../api/vendor-listings.js';
+import { VENDOR_CANCEL_REASON_MAX } from '../api/vendor-orders.js';
 import {
   type CreateVendorProductInput,
   type PatchVendorProductInput,
@@ -44,6 +45,9 @@ const ImageKeys = z.array(ImageKey).max(20);
 const Tag = z.string().trim().min(1).max(100);
 
 export const ReasonSchema = z.string().trim().min(1).max(500);
+
+/** Vendor cancel reason for an accepted order: required, 1–280 chars. */
+export const CancelReasonSchema = z.string().trim().min(1).max(VENDOR_CANCEL_REASON_MAX);
 
 export const ImageContentTypeSchema: z.ZodType<UploadableImageType> =
   z.enum(UPLOADABLE_IMAGE_TYPES);
