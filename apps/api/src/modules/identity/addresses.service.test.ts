@@ -30,6 +30,7 @@ import { FakeGeocodingService } from '../geocoding/fake-geocoding.service.js';
 import { AddressesService, type AddressesScopedRepos } from './addresses.service.js';
 import type { GeocodeResult, GeocodingService } from '../geocoding/geocoding.types.js';
 import type {
+  AddressVerificationStamp,
   CreateUserAddressInput,
   Database,
   UpdateUserAddressPatch,
@@ -75,6 +76,10 @@ class FakeUserAddressesRepo implements Pick<
   public listResponse: readonly UserAddress[] = [];
   public createResponse: UserAddress = makeAddress();
   public updateResponse: UserAddress | null = makeAddress();
+  /** Consumed first, one per call, to simulate conditional-write misses. */
+  public updateResults: (UserAddress | null)[] = [];
+  /** Runs after each `update` call (lets a test land a concurrent edit). */
+  public onUpdate: () => void = () => undefined;
   /** id → row. `findById` consults this first so post-mutation refreshes
    * return the row produced by the most recent setter. */
   public byId = new Map<string, UserAddress>();
@@ -83,7 +88,7 @@ class FakeUserAddressesRepo implements Pick<
   public updateCalls: {
     id: string;
     patch: UpdateUserAddressPatch;
-    verification: { readonly validatedAt: Date } | undefined;
+    verification: AddressVerificationStamp | undefined;
   }[] = [];
   public setDefaultCalls: { userId: string; addressId: string }[] = [];
   public softDeleteCalls: string[] = [];
@@ -105,9 +110,15 @@ class FakeUserAddressesRepo implements Pick<
   update = (
     id: string,
     patch: UpdateUserAddressPatch,
-    verification?: { readonly validatedAt: Date },
+    verification?: AddressVerificationStamp,
   ): Promise<UserAddress | null> => {
     this.updateCalls.push({ id, patch, verification });
+    if (this.updateResults.length > 0) {
+      const next = this.updateResults.shift() ?? null;
+      this.onUpdate();
+      if (next !== null) this.byId.set(id, next);
+      return Promise.resolve(next);
+    }
     if (this.updateResponse !== null) this.byId.set(id, this.updateResponse);
     return Promise.resolve(this.updateResponse);
   };
@@ -576,7 +587,52 @@ describe('AddressesService server-side geocoding (H-2)', () => {
       type: 'Point',
       coordinates: [-93.2712, 44.9712],
     });
-    expect(repo.updateCalls[0]?.verification).toEqual({ validatedAt: NOW });
+    expect(repo.updateCalls[0]?.verification).toEqual({
+      validatedAt: NOW,
+      ifUnchanged: expect.objectContaining({ line1: '100 Nicollet Mall', city: 'Minneapolis' }),
+    });
+  });
+
+  it('re-reads and re-geocodes the new merge when a concurrent edit wins the race', async () => {
+    const geocoder = new FakeGeocodingService();
+    const { service, repo } = makeService(geocoder);
+    repo.byId.set(ADDRESS_ID, makeAddress({ isValidated: true, validatedAt: NOW }));
+    // First conditional write loses: a concurrent PATCH changed the street.
+    repo.updateResults = [null];
+    repo.onUpdate = () => {
+      repo.byId.set(
+        ADDRESS_ID,
+        makeAddress({ line1: '300 Nicollet Mall', isValidated: false, validatedAt: null }),
+      );
+    };
+
+    await service.update(USER_ID, ADDRESS_ID, { city: 'Minneapolis', postalCode: '55402' });
+
+    expect(geocoder.calls.map((c) => c.line1)).toEqual(['100 Nicollet Mall', '300 Nicollet Mall']);
+    expect(repo.updateCalls).toHaveLength(2);
+    expect(repo.updateCalls[1]?.verification?.ifUnchanged.line1).toBe('300 Nicollet Mall');
+  });
+
+  it('gives up with 409 after repeated lost races and never stamps an unverified merge', async () => {
+    const { service, repo } = makeService();
+    repo.byId.set(ADDRESS_ID, makeAddress({ isValidated: true, validatedAt: NOW }));
+    repo.updateResults = [null, null, null];
+
+    await expect(
+      service.update(USER_ID, ADDRESS_ID, { line1: '200 Nicollet Mall' }),
+    ).rejects.toMatchObject({ code: 'ADDRESS_CONCURRENT_UPDATE', statusCode: 409 });
+    expect(repo.updateCalls).toHaveLength(3);
+  });
+
+  it('404s when an unverified edit matches nothing (row deleted concurrently)', async () => {
+    const { service, repo } = makeService();
+    repo.byId.set(ADDRESS_ID, makeAddress({ isValidated: true, validatedAt: NOW }));
+    repo.updateResults = [null];
+
+    await expect(service.update(USER_ID, ADDRESS_ID, { label: 'Work' })).rejects.toBeInstanceOf(
+      NotFoundError,
+    );
+    expect(repo.updateCalls).toHaveLength(1);
   });
 
   it('rejects a PATCH that moves the street out of state', async () => {
@@ -596,7 +652,10 @@ describe('AddressesService server-side geocoding (H-2)', () => {
 
     await service.update(USER_ID, ADDRESS_ID, { label: 'Home' });
 
-    expect(repo.updateCalls[0]?.verification).toEqual({ validatedAt: NOW });
+    expect(repo.updateCalls[0]?.verification).toEqual({
+      validatedAt: NOW,
+      ifUnchanged: expect.objectContaining({ line1: '100 Nicollet Mall' }),
+    });
     expect(repo.updateCalls[0]?.patch.region).toBe('MN');
   });
 

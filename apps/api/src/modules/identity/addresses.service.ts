@@ -42,7 +42,7 @@
  * not validated.
  */
 import { type Database, type UserAddress, type UserAddressesRepository } from '@dankdash/db';
-import { NotFoundError } from '@dankdash/types';
+import { ConflictError, NotFoundError } from '@dankdash/types';
 import { Injectable } from '@nestjs/common';
 import {
   verifyDeliveryAddress,
@@ -56,6 +56,13 @@ import type {
   PatchAddressRequestDto,
   UserAddressResponse,
 } from './dto/index.js';
+
+/**
+ * Verified PATCH attempts before giving up with 409. Each lost race means a
+ * concurrent edit of the same address landed in between; three in a row is
+ * a client hammering one row.
+ */
+const MAX_VERIFIED_UPDATE_ATTEMPTS = 3;
 
 export interface AddressesScopedRepos {
   readonly userAddresses: UserAddressesRepository;
@@ -129,14 +136,6 @@ export class AddressesService {
     patch: PatchAddressRequestDto,
   ): Promise<UserAddressResponse> {
     const repos = this.reposFor(this.db).userAddresses;
-    // Pre-flight ownership check. RLS already guards reads, but doing this
-    // explicitly lets us return 404 (instead of relying on a no-rows-updated
-    // signal that could mask a genuine repo failure). The same row shape as
-    // a missing record means a cross-user probe cannot distinguish the two.
-    const existing = await repos.findById(id);
-    if (existing?.userId !== userId || existing.deletedAt !== null) {
-      throw new NotFoundError('UserAddress', id);
-    }
 
     const touchesLocation =
       patch.line1 !== undefined ||
@@ -151,16 +150,28 @@ export class AddressesService {
       patch.line2 !== undefined ||
       patch.deliveryInstructions !== undefined;
 
-    // Re-verify whenever the location could have changed, and also on any
-    // field edit of a row that was never validated (legacy rows saved before
-    // server-side geocoding): that is how such a row becomes usable at
-    // checkout again. The merged address is what gets geocoded.
-    const verified =
-      hasFieldEdits && (touchesLocation || !existing.isValidated)
-        ? await this.verifyMerged(existing, patch)
-        : null;
+    // A verified write is conditional on the geocoded fields being unchanged
+    // since we read them, so two concurrent PATCHes (one editing the street,
+    // one the city) cannot combine into an address nobody geocoded. On a
+    // lost race, re-read, re-geocode the new merge and try again.
+    for (let attempt = 1; ; attempt += 1) {
+      // Pre-flight ownership check. RLS already guards reads, but doing this
+      // explicitly lets us return 404 (instead of relying on a no-rows-updated
+      // signal that could mask a genuine repo failure). The same row shape as
+      // a missing record means a cross-user probe cannot distinguish the two.
+      const existing = await repos.findById(id);
+      if (existing?.userId !== userId || existing.deletedAt !== null) {
+        throw new NotFoundError('UserAddress', id);
+      }
+      if (!hasFieldEdits) break;
 
-    if (hasFieldEdits) {
+      // Re-verify whenever the location could have changed, and also on any
+      // field edit of a row that was never validated (legacy rows saved
+      // before server-side geocoding): that is how such a row becomes usable
+      // at checkout again. The merged address is what gets geocoded.
+      const verified =
+        touchesLocation || !existing.isValidated ? await this.verifyMerged(existing, patch) : null;
+
       const updated = await repos.update(
         id,
         {
@@ -180,10 +191,18 @@ export class AddressesService {
               }
             : {}),
         },
-        verified !== null ? { validatedAt: this.clock() } : undefined,
+        verified !== null ? { validatedAt: this.clock(), ifUnchanged: existing } : undefined,
       );
-      if (updated === null) {
-        throw new NotFoundError('UserAddress', id);
+      if (updated !== null) break;
+      // Unverified write that matched nothing: the row is gone (deleted
+      // concurrently). A verified one may simply have lost the race.
+      if (verified === null) throw new NotFoundError('UserAddress', id);
+      if (attempt >= MAX_VERIFIED_UPDATE_ATTEMPTS) {
+        throw new ConflictError(
+          'ADDRESS_CONCURRENT_UPDATE',
+          'This address was changed by another request. Reload it and try again.',
+          { addressId: id },
+        );
       }
     }
 

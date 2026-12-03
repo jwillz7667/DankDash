@@ -355,14 +355,36 @@ describe('checkout hardening (migration 0036)', () => {
       expect(moved?.isValidated).toBe(false);
       expect(moved?.validatedAt).toBeNull();
 
+      if (moved === null) throw new TypeError('address vanished');
       const validatedAt = new Date('2026-12-02T12:00:00.000Z');
       const verified = await addresses.update(
         ADDR_ALICE,
         { location: { type: 'Point', coordinates: [-93.27, 44.97] } },
-        { validatedAt },
+        { validatedAt, ifUnchanged: moved },
       );
       expect(verified?.isValidated).toBe(true);
       expect(verified?.validatedAt?.toISOString()).toBe(validatedAt.toISOString());
+    });
+
+    it('refuses a verified update once a concurrent edit changed a geocoded field', async () => {
+      const addresses = new UserAddressesRepository(getPool().db);
+      const before = await addresses.findById(ADDR_ALICE);
+      if (before === null) throw new TypeError('seeded address missing');
+
+      // Request A geocoded "<before> with a new city"; meanwhile request B
+      // changed the street. A's stamp must not land on B's street.
+      await addresses.update(ADDR_ALICE, { line1: '9 Concurrent Ave' });
+      const stale = await addresses.update(
+        ADDR_ALICE,
+        { city: 'Saint Paul', location: { type: 'Point', coordinates: [-93.09, 44.95] } },
+        { validatedAt: new Date(), ifUnchanged: before },
+      );
+      expect(stale).toBeNull();
+
+      const after = await addresses.findById(ADDR_ALICE);
+      expect(after?.line1).toBe('9 Concurrent Ave');
+      expect(after?.city).toBe(before.city);
+      expect(after?.isValidated).toBe(false);
     });
   });
 

@@ -50,7 +50,9 @@ export {
   type StaffWithUserRow,
 } from './dispensaries.repo.js';
 export {
+  type AddressVerificationStamp,
   type CreateUserAddressInput,
+  type GeocodedAddressFields,
   PasswordResetTokensRepository,
   type RotateSessionInput,
   SessionsRepository,
