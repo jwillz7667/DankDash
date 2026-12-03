@@ -48,8 +48,8 @@ Three clients against one modular-monolith backend:
               │                     │                          │
         ┌─────▼──────┐    ┌─────────▼────────┐    ┌────────────▼────┐
         │ Postgres 16│    │ Redis (cache,    │    │ Cloudflare R2   │
-        │ + PostGIS  │    │ BullMQ, Socket.io│    │ (images, ID     │
-        │ Railway    │    │ adapter) Railway │    │ scans, COAs)    │
+        │ + PostGIS  │    │ Socket.io adapter│    │ (images, ID     │
+        │ Railway    │    │ streams) Railway │    │ scans, COAs)    │
         └────────────┘    └──────────────────┘    └─────────────────┘
 ```
 
@@ -65,7 +65,7 @@ Per `CLAUDE-CODE-PHASES.md` Phase 0, the backend/portal/driver-web code will be 
 apps/
   api/                # NestJS (Fastify adapter)
   realtime/           # Socket.io
-  workers/            # BullMQ
+  workers/            # node-cron scheduled jobs (no BullMQ; it is not a dependency)
   portal/             # Next.js 15 vendor portal — deploys to Vercel
   checkout-web/       # Next.js consumer checkout (Apple workaround)
 packages/
@@ -116,7 +116,12 @@ These come from `CLAUDE-CODE-PHASES.md` and `compliance.service.ts`. They are no
 **Order lifecycle** — see `DankDash-Technical-Spec.md` §3.3:
 
 - The order state machine lives in `packages/orders/` (Phase 7) — XState v5 setup via `setup({ types: { events: {} as OrderMachineEvent } }).createMachine(...)`, mirroring the DB `order_status` enum. Server is authoritative; clients request transitions, they don't perform them. The package is pure — no NestJS, no DB, no HTTP — so iOS can mirror the state graph from the same source.
-- **Every status change MUST go through `OrderTransitionService.transition()`** in `apps/api/src/modules/orders/order-transition.service.ts`. It is the single chokepoint that owns the row lock, the authz matrix (`AUTH_BY_EVENT` is exhaustive over `OrderEventType` — adding an event there breaks `tsc` until the matrix is extended), the machine consult, the UPDATE, the `order_events` insert, the `order_status_history` insert, and the post-commit `OrderTransitionedEvent` emit. No other code path is allowed to UPDATE `orders.status` or INSERT into `order_events` / `order_status_history`.
+- **Every status change MUST go through one of the two sanctioned entry points**, both built on `OrdersRepository.applyTransition` and the shared `resolveOrderTransition` in `packages/orders/src/authorization.ts` (which also holds the authz matrix: `AUTH_BY_EVENT` is exhaustive over `OrderEventType` — adding an event breaks `tsc` until the matrix is extended):
+  - **API:** `OrderTransitionService.transition()` in `apps/api/src/modules/orders/order-transition.service.ts` owns the row lock, the authz + machine consult, the UPDATE, the `order_events` insert, the `order_status_history` insert, and the post-commit `OrderTransitionedEvent` emit.
+  - **Workers:** `apps/workers/src/shared/order-transition.ts` runs the same `applyTransition` + `resolveOrderTransition` path and, in the same transaction, writes an `order_transition_outbox` row. The API's `OrderTransitionOutboxDrainer` (`apps/api/src/modules/orders/order-transition-outbox.drainer.ts`) drains that table and emits `OrderTransitionedEvent`, so worker-driven transitions reach the same subscribers.
+
+  No other code path is allowed to UPDATE `orders.status` or INSERT into `order_events` / `order_status_history`.
+
 - The repo-layer entry point is `OrdersRepository.applyTransition(orderId, resolver)` (`packages/db/src/repositories/orders.repo.ts`). It runs `SELECT … FOR UPDATE`, calls the resolver with the locked row, then performs the atomic UPDATE + 2× INSERT inside one tx. The legacy `transitionStatus` is `@deprecated`; do not add new callers.
 - Per-state timestamp columns on `orders` (`accepted_at`, `prepping_at`, `awaiting_driver_at`, `driver_assigned_at`, `en_route_pickup_at`, `picked_up_at`, `en_route_dropoff_at`, `arrived_at_dropoff_at`, `id_scan_pending_at`, `delivered_at`, `returned_to_store_at`, `canceled_at`, `disputed_at`, `payment_failed_at`, `rejected_at`, `rated_at`) are auto-stamped by `STATUS_TIMESTAMP_COLUMN` in the repo — never set them yourself in a `patch`.
 - `order_events` and `order_status_history` are append-only at the DB tier — the `dankdash_block_mutation` trigger rejects UPDATE/DELETE even from the app role. Both tables are partitioned monthly; the rollover function `dankdash_rollover_monthly_partitions` is the single source of truth for which child tables get next month's partition.
@@ -124,7 +129,7 @@ These come from `CLAUDE-CODE-PHASES.md` and `compliance.service.ts`. They are no
 
 **Money, IDs, and time:**
 
-- Money is `NUMERIC(12,2)` in the DB and `integer` cents in code. Never `FLOAT`. Never JavaScript `number` for cannabis weights — use `decimal.js`.
+- Money is integer cents end to end: `integer` `*_cents` columns in the DB (the schema does not use `NUMERIC(12,2)` for money, whatever older spec text says) and `integer` cents in code. Never `FLOAT`. Cannabis weights and THC amounts are `NUMERIC` in the DB and `decimal.js` in code, never JavaScript `number`.
 - Primary keys are UUIDv7 generated in the app layer. `gen_random_uuid()` is the DB fallback only.
 - All timestamps are `timestamptz`, stored UTC, rendered with `luxon` against `America/Chicago` for business-hour logic.
 
@@ -132,7 +137,8 @@ These come from `CLAUDE-CODE-PHASES.md` and `compliance.service.ts`. They are no
 
 - DOB, ID document numbers, scan images, license numbers, bank refs, MFA secrets are **Restricted**. Column-level encryption via `pgcrypto` envelope encryption (column key wrapped by master key in Railway secret manager). Decryption happens in the app layer — DBA read access alone must not yield plaintext.
 - Never log ID document numbers, DOB, or scan image content. Log hashes or redacted values. The pino redaction paths in `packages/config/src/logger.ts` are part of the spec — extend them, don't remove them.
-- Row-level security is enabled on `orders`, `order_items`, `cart_items`, `dispensary_listings`, `payouts`, `payment_transactions`. The API sets `app.current_dispensary_id` per request via `SET LOCAL`. Do not bypass RLS — it is defense in depth, not the primary guard.
+- Row-level security is enabled and, since migration `0035_rls_enforcement`, FORCEd (binding the table owner too) on `orders`, `order_items`, `cart_items`, `dispensary_listings`, `dispensary_staff`, `payouts`, `payment_transactions`, `promo_codes`, `promo_redemptions`. Policies read three GUCs from `packages/db/src/rls.ts`: `app.rls_context` (`system` | `vendor` | `user`), `app.current_dispensary_id` and `app.current_user_id`; the API's `DbRlsScopeInterceptor` sets them per request via `SET LOCAL`, and the migration runner connects as `system`. Isolation per customer user at the DB tier is not complete yet (see `BLOCKED.md`, rls M-2). Do not bypass RLS — it is defense in depth, not the primary guard; the app-layer owner/dispensary filters are.
+- Database roles (`infra/README.md` "Database roles", `docs/runbooks/database-roles.md`): services connect as `dankdash_app` (NOSUPERUSER, NOBYPASSRLS, DML only, not the table owner); migrations run as `dankdash_owner`. Never give the app role ownership or BYPASSRLS to make a query work.
 
 **Code quality** (from `CLAUDE-CODE-PHASES.md` "Non-Negotiable Rules"):
 
@@ -162,7 +168,7 @@ xcodebuild -project DankDash.xcodeproj -scheme DankDash clean
 open DankDash.xcodeproj
 ```
 
-The Xcode project targets `IPHONEOS_DEPLOYMENT_TARGET = 26.4`, Swift 5.0, with `SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor` and `SWIFT_APPROACHABLE_CONCURRENCY = YES` (Swift 6 strict concurrency on). Bundle ID `Res.DankDash`, dev team `487LC4H9U4`. iCloud + CloudKit + APNs entitlements present but not yet wired.
+The Xcode app targets (`DankDash.xcodeproj`, `DankDasher.xcodeproj`) set `IPHONEOS_DEPLOYMENT_TARGET = 26.4` and `SWIFT_VERSION = 5.0` (Swift 5 language mode, so strict-concurrency checking is **not** at the Swift 6 level), with `SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor` and `SWIFT_APPROACHABLE_CONCURRENCY = YES`. The shared `DankDashKit` Swift package is the part in Swift 6 language mode (`swiftLanguageModes: [.v6]`). Bundle ID `Res.DankDash`, dev team `487LC4H9U4`. iCloud + CloudKit + APNs entitlements present but not yet wired.
 
 ### After Phase 0 (monorepo scaffolded)
 
@@ -186,6 +192,20 @@ pnpm --filter @dankdash/api test -- <pattern>   # single test
 pnpm --filter @dankdash/portal dev              # Next.js vendor portal
 docker compose up                               # Postgres 16+PostGIS, Redis, Mailhog, LocalStack
 ```
+
+Migrations are applied by hand in production (`infra/README.md` "Database migrations"); no deploy runs them.
+
+### Integration tests without Docker
+
+The db, api and test-utils integration suites boot a Postgres+PostGIS (and, for the api, a Redis) Testcontainer by default. Where Docker is unavailable, point them at running servers instead:
+
+```bash
+export TEST_EXTERNAL_PG_ADMIN_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres  # superuser; each run creates and drops its own database
+export TEST_EXTERNAL_REDIS_URL=redis://127.0.0.1:6379
+pnpm --filter @dankdash/db test
+```
+
+The Postgres server needs the PostGIS, pgcrypto, uuid-ossp, pg_trgm and btree_gin extensions available.
 
 These commands do **not** work today — they exist once Phase 0 is complete. If you find yourself running one and it fails because the monorepo isn't set up, that's the signal that Phase 0 hasn't been done yet.
 
