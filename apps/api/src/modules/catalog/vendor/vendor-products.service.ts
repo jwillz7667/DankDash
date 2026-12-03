@@ -22,7 +22,10 @@
  *   - GOVERNANCE. A fork (copy of a shared catalog product) keeps the source's
  *     potency and product type; admin corrections and takedowns cascade to it,
  *     so a vendor can neither diverge those columns nor re-activate a fork
- *     whose source was taken down (audit L-11).
+ *     whose source was taken down (audit L-11). A diverging value is a 422
+ *     here; the governed columns are then dropped from the write itself, and
+ *     the re-activation check runs under a lock on the source in the
+ *     repository, so neither can race a concurrent admin correction.
  *   - CACHE. Every write drops the cached menus of the dispensaries listing the
  *     product, so the public menu never serves the pre-edit row (audit L-12).
  *   - COMPLIANCE. The create/patch Zod schemas carry the same beverage refines
@@ -36,6 +39,7 @@
 import {
   ProductCategoriesRepository,
   ProductsRepository,
+  omitGovernedColumns,
   type NewProduct,
   type Product,
 } from '@dankdash/db';
@@ -152,9 +156,10 @@ export class VendorProductsService {
       await assertProductCategoryExists(this.categories, body.categoryId);
     }
     assertBeverageInvariants(existing, body);
-    if (existing.sourceProductId !== null) {
-      await this.assertForkGovernance(existing, existing.sourceProductId, body);
-    }
+    const isFork = existing.sourceProductId !== null;
+    // Validated against the row read above; the write below never carries the
+    // governed columns of a fork (see ProductsRepository.updateForDispensary).
+    if (isFork) assertGovernedColumnsUnchanged(existing, body);
     if (body.imageKeys !== undefined) {
       // Baseline = the persisted row, so a product forked earlier can retain the
       // inherited catalog photos while any new key must be this store's upload.
@@ -166,14 +171,21 @@ export class VendorProductsService {
         baseline: existing.imageKeys,
       });
     }
-    const updated = await this.products.updateForDispensary(
+    const patch = buildProductPatch(body);
+    const result = await this.products.updateForDispensary(
       existing.id,
       ctx.dispensaryId,
-      buildProductPatch(body),
+      isFork ? omitGovernedColumns(patch) : patch,
     );
-    if (updated === null) throw new NotFoundError('Product', existing.id);
+    if (result.kind === 'not_found') throw new NotFoundError('Product', existing.id);
+    if (result.kind === 'source_withdrawn') {
+      throw new ValidationError(
+        'This product was withdrawn from the shared catalog and cannot be re-activated',
+        { productId: existing.id, sourceProductId: result.sourceProductId },
+      );
+    }
     await this.invalidateMenusListing(existing.id);
-    return projectProduct(updated, false);
+    return projectProduct(result.product, false);
   }
 
   private async forkAndPatch(
@@ -200,10 +212,13 @@ export class VendorProductsService {
         baseline: source.imageKeys,
       });
     }
+    // Governed columns are validated above but never written: the fork copies
+    // them from the source row it locks, so an admin correction committed
+    // after our read of `source` still lands on the fork.
     const result = await this.products.forkSharedProductForDispensary({
       sourceProductId: source.id,
       dispensaryId: ctx.dispensaryId,
-      patch: buildProductPatch(body),
+      patch: omitGovernedColumns(buildProductPatch(body)),
     });
     // null = the caller's listings were repointed by a concurrent fork between
     // the reachability read and the row lock; surface as 404 like any product
@@ -219,28 +234,6 @@ export class VendorProductsService {
     const deleted = await this.products.softDeleteForDispensary(id, ctx.dispensaryId);
     if (!deleted) throw new NotFoundError('Product', id);
     await this.invalidateMenusListing(id);
-  }
-
-  /**
-   * Fork governance on a later patch of an owned fork: the governed columns
-   * stay equal to the persisted row (which mirrors the source), and the fork
-   * may only be switched back on while its source is live. A source that was
-   * taken down or tombstoned keeps its forks down.
-   */
-  private async assertForkGovernance(
-    fork: Product,
-    sourceProductId: string,
-    body: PatchVendorProductRequest,
-  ): Promise<void> {
-    assertGovernedColumnsUnchanged(fork, body);
-    if (body.isActive !== true || fork.isActive) return;
-    const source = await this.products.findById(sourceProductId);
-    if (source?.deletedAt !== null || !source.isActive) {
-      throw new ValidationError(
-        'This product was withdrawn from the shared catalog and cannot be re-activated',
-        { productId: fork.id, sourceProductId },
-      );
-    }
   }
 
   private async invalidateMenusListing(productId: string): Promise<void> {

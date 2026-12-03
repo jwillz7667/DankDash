@@ -92,6 +92,34 @@ function governedSubset(patch: ProductPatch): ProductPatch {
   };
 }
 
+/**
+ * A patch with every governed column removed. A fork's governed columns are
+ * owned by its source (admin corrections cascade onto them), so a vendor
+ * write to a fork never carries them, even when the value was validated as
+ * equal: a value read before a concurrent admin correction would otherwise
+ * overwrite that correction (audit L-11).
+ */
+export function omitGovernedColumns<T extends ProductPatch>(
+  patch: T,
+): Omit<T, GovernedProductColumn> {
+  const {
+    productType: _productType,
+    thcMgPerUnit: _thcMgPerUnit,
+    cbdMgPerUnit: _cbdMgPerUnit,
+    weightGramsPerUnit: _weightGramsPerUnit,
+    servingCount: _servingCount,
+    thcMgPerServing: _thcMgPerServing,
+    ...rest
+  } = patch;
+  return rest;
+}
+
+/** Outcome of a vendor update of its own product (see `updateForDispensary`). */
+export type VendorProductUpdateResult =
+  | { readonly kind: 'updated'; readonly product: Product }
+  | { readonly kind: 'not_found' }
+  | { readonly kind: 'source_withdrawn'; readonly sourceProductId: string };
+
 export type AdminProductOwnership = 'all' | 'shared' | 'vendor';
 
 export class ProductsRepository extends BaseRepository {
@@ -511,23 +539,63 @@ export class ProductsRepository extends BaseRepository {
     return row ?? null;
   }
 
+  /**
+   * Vendor update of its own product. For a copy-on-write fork the write is
+   * governed at the data layer (audit L-11):
+   *   - the governed columns are dropped from the patch, so a vendor write can
+   *     never overwrite an admin potency correction that committed after the
+   *     caller validated its request;
+   *   - `isActive: true` is only applied while the source is live, checked
+   *     under a FOR SHARE lock on the source row. That lock conflicts with the
+   *     row lock of an admin takedown (`updateWithForkCascade`), so the
+   *     re-activation either sees the committed takedown and is refused, or
+   *     commits first and is then switched off by the takedown's cascade.
+   *     Lock order is source then fork, the same as the cascade, so the two
+   *     cannot deadlock.
+   */
   async updateForDispensary(
     id: string,
     dispensaryId: string,
     patch: Partial<Omit<NewProduct, 'id' | 'createdAt' | 'createdByDispensaryId'>>,
-  ): Promise<Product | null> {
-    const [row] = await this.db
-      .update(products)
-      .set({ ...patch, updatedAt: new Date() })
-      .where(
-        and(
-          eq(products.id, id),
-          eq(products.createdByDispensaryId, dispensaryId),
-          isNull(products.deletedAt),
-        ),
-      )
-      .returning();
-    return row ?? null;
+  ): Promise<VendorProductUpdateResult> {
+    const owned = and(
+      eq(products.id, id),
+      eq(products.createdByDispensaryId, dispensaryId),
+      isNull(products.deletedAt),
+    );
+    return this.db.transaction(async (tx) => {
+      const [current] = await tx
+        .select({ sourceProductId: products.sourceProductId })
+        .from(products)
+        .where(owned)
+        .limit(1);
+      if (current === undefined) return { kind: 'not_found' } as const;
+
+      let effective = patch;
+      const { sourceProductId } = current;
+      if (sourceProductId !== null) {
+        effective = omitGovernedColumns(patch);
+        if (patch.isActive === true) {
+          const [source] = await tx
+            .select({ isActive: products.isActive, deletedAt: products.deletedAt })
+            .from(products)
+            .where(eq(products.id, sourceProductId))
+            .for('share');
+          if (source === undefined || !source.isActive || source.deletedAt !== null) {
+            return { kind: 'source_withdrawn', sourceProductId } as const;
+          }
+        }
+      }
+
+      const [row] = await tx
+        .update(products)
+        .set({ ...effective, updatedAt: new Date() })
+        .where(owned)
+        .returning();
+      return row === undefined
+        ? ({ kind: 'not_found' } as const)
+        : { kind: 'updated', product: row };
+    });
   }
 
   /** Soft-delete a vendor's own product. Returns true when a row was tombstoned. */
@@ -627,11 +695,17 @@ export class ProductsRepository extends BaseRepository {
         .for('update');
       if (lockedListings.length === 0) return null;
 
+      // FOR SHARE serializes the fork against admin governance on the source
+      // (audit L-11): it conflicts with the row lock an admin update or a COA
+      // cascade takes on the source, so either the governance commits first
+      // and this read sees it (a takedown makes the source unforkable, a
+      // correction or COA is copied), or the fork commits first and the
+      // governance cascade, a later statement, sees the committed fork.
       const [source] = await tx
         .select()
         .from(products)
         .where(eq(products.id, input.sourceProductId))
-        .limit(1);
+        .for('share');
       // The source must still be a live shared product. A vendor-owned or
       // tombstoned source is not forkable — the owner path or a 404 applies.
       if (source === undefined) return null;
@@ -658,7 +732,9 @@ export class ProductsRepository extends BaseRepository {
         effectsTags: source.effectsTags,
         flavorTags: source.flavorTags,
         isActive: source.isActive,
-        ...input.patch,
+        // Governed columns always come from the locked source, never the
+        // patch, which may carry a value read before an admin correction.
+        ...omitGovernedColumns(input.patch),
         id: newId(),
         createdByDispensaryId: input.dispensaryId,
         sourceProductId: source.id,
@@ -1078,6 +1154,18 @@ export class ProductLabResultsRepository extends BaseRepository {
    */
   async createWithForkCascade(input: Omit<NewProductLabResult, 'id'>): Promise<ProductLabResult> {
     return this.db.transaction(async (tx) => {
+      // Lock the source before the insert so a fork being created
+      // concurrently (which reads the source FOR SHARE and then copies its
+      // COAs) is serialized against this cascade: either the fork copies this
+      // COA, or this cascade's fork lookup sees the committed fork. The lab
+      // insert's FK alone only takes FOR KEY SHARE, which conflicts with
+      // nothing the fork holds. NO KEY UPDATE is enough to conflict with
+      // FOR SHARE without blocking unrelated FK inserts (listings, favorites).
+      await tx
+        .select({ id: products.id })
+        .from(products)
+        .where(eq(products.id, input.productId))
+        .for('no key update');
       const [row] = await tx
         .insert(productLabResults)
         .values({ ...input, id: newId() })

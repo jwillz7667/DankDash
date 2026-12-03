@@ -31,6 +31,7 @@ import type {
   ProductCategoriesRepository,
   ProductCategory,
   ProductsRepository,
+  VendorProductUpdateResult,
 } from '@dankdash/db';
 import type { CreateVendorProductRequest } from './dto/vendor-product.dto.js';
 import type { VendorContext } from '../../listings/vendor/vendor-context.types.js';
@@ -173,15 +174,24 @@ class FakeProductsRepo implements Pick<
     id: string,
     dispensaryId: string,
     patch: Partial<NewProduct>,
-  ): Promise<Product | null> {
+  ): Promise<VendorProductUpdateResult> {
     this.updateCalls.push({ id, dispensaryId, patch });
     const idx = this.rows.findIndex(
       (r) => r.id === id && r.createdByDispensaryId === dispensaryId && r.deletedAt === null,
     );
-    if (idx === -1) return Promise.resolve(null);
-    const next = { ...this.rows[idx], ...(patch as Partial<Product>) } as Product;
+    const current = this.rows[idx];
+    if (current === undefined) return Promise.resolve({ kind: 'not_found' });
+    // Mirrors the repository's source check for a fork re-activation.
+    const { sourceProductId } = current;
+    if (sourceProductId !== null && patch.isActive === true) {
+      const source = this.rows.find((r) => r.id === sourceProductId);
+      if (source === undefined || !source.isActive || source.deletedAt !== null) {
+        return Promise.resolve({ kind: 'source_withdrawn', sourceProductId });
+      }
+    }
+    const next = { ...current, ...(patch as Partial<Product>) } as Product;
     this.rows[idx] = next;
-    return Promise.resolve(next);
+    return Promise.resolve({ kind: 'updated', product: next });
   }
 
   softDeleteForDispensary(id: string, dispensaryId: string): Promise<boolean> {
@@ -580,7 +590,25 @@ describe('VendorProductsService — fork governance (audit L-11)', () => {
     const res = await svc.patch(CTX, PRODUCT_ID, { thcMgPerUnit: '700', name: 'Mine' });
 
     expect(res.name).toBe('Mine');
-    expect(res.thcMgPerUnit).toBe('700');
+    // The governed value is copied from the source, not the request.
+    expect(res.thcMgPerUnit).toBe('700.000');
+    expect(products.forkCalls[0]?.patch).toEqual({ name: 'Mine' });
+  });
+
+  it('never writes governed columns on an owned fork, even when unchanged', async () => {
+    const { svc, products } = makeService();
+    products.seed(makeProduct({ id: SOURCE_ID, createdByDispensaryId: null }));
+    products.seed(makeProduct({ sourceProductId: SOURCE_ID }));
+
+    await svc.patch(CTX, PRODUCT_ID, {
+      thcMgPerUnit: '700.000',
+      productType: 'flower',
+      weightGramsPerUnit: '3.5',
+      name: 'Renamed',
+    });
+
+    expect(products.updateCalls).toHaveLength(1);
+    expect(products.updateCalls[0]?.patch).toEqual({ name: 'Renamed' });
   });
 
   it('rejects changing productType on an owned fork', async () => {

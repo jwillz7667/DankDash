@@ -1062,6 +1062,171 @@ describe('repository coverage', () => {
       expect(forkBatches).toEqual([`B-${token}`, `B2-${token}`].sort());
     });
 
+    /** Resolves to 'pending' when `p` has not settled within `ms`. */
+    async function settledWithin(p: Promise<unknown>, ms: number): Promise<'settled' | 'pending'> {
+      const timer = new Promise<'pending'>((resolve) => setTimeout(() => resolve('pending'), ms));
+      return Promise.race([p.then(() => 'settled' as const), timer]);
+    }
+
+    async function sharedListedByMpls(token: string): Promise<string> {
+      const pool = getPool();
+      const shared = await new ProductsRepository(pool.db).create({
+        categoryId: await flowerCategoryId(),
+        brand: 'Admin',
+        name: `Race ${token}`,
+        productType: 'flower',
+        thcMgPerUnit: '700.000',
+        weightGramsPerUnit: '3.500',
+      });
+      await new DispensaryListingsRepository(pool.db).create({
+        dispensaryId: MPLS,
+        productId: shared.id,
+        sku: `SKU-${newId()}`,
+        priceCents: 4500,
+        quantityAvailable: 5,
+      });
+      return shared.id;
+    }
+
+    it('serializes a fork behind an in-flight admin takedown of its source', async () => {
+      const pool = getPool();
+      const products = new ProductsRepository(pool.db);
+      const sharedId = await sharedListedByMpls(`tdn${Date.now().toString(36)}`);
+
+      let fork: ReturnType<ProductsRepository['forkSharedProductForDispensary']> | undefined;
+      await pool.sql.begin(async (admin) => {
+        // The admin takedown has updated the source but not committed yet.
+        await admin`UPDATE products SET is_active = false, updated_at = now() WHERE id = ${sharedId}`;
+        fork = products.forkSharedProductForDispensary({
+          sourceProductId: sharedId,
+          dispensaryId: MPLS,
+          patch: { name: 'Racing fork' },
+        });
+        // A plain read would not wait (MVCC) and would fork the still-live
+        // source; the FOR SHARE read must block on the admin's row lock.
+        expect(await settledWithin(fork, 400)).toBe('pending');
+      });
+      if (fork === undefined) throw new Error('fork was not started');
+      // After the takedown commits the source is no longer forkable.
+      expect(await fork).toBeNull();
+      const forks = await pool.sql<{ id: string }[]>`
+        SELECT id FROM products WHERE source_product_id = ${sharedId} AND is_active`;
+      expect(forks).toHaveLength(0);
+    });
+
+    it('copies an admin potency correction that commits while the fork waits', async () => {
+      const pool = getPool();
+      const products = new ProductsRepository(pool.db);
+      const sharedId = await sharedListedByMpls(`pot${Date.now().toString(36)}`);
+
+      let fork: ReturnType<ProductsRepository['forkSharedProductForDispensary']> | undefined;
+      await pool.sql.begin(async (admin) => {
+        await admin`UPDATE products SET thc_mg_per_unit = 650, updated_at = now() WHERE id = ${sharedId}`;
+        fork = products.forkSharedProductForDispensary({
+          sourceProductId: sharedId,
+          dispensaryId: MPLS,
+          // A stale governed value from the caller's earlier read is ignored.
+          patch: { name: 'Racing fork', thcMgPerUnit: '700.000' },
+        });
+        expect(await settledWithin(fork, 400)).toBe('pending');
+      });
+      if (fork === undefined) throw new Error('fork was not started');
+      const result = await fork;
+      expect(result?.product.thcMgPerUnit).toBe('650.000');
+      expect(result?.product.name).toBe('Racing fork');
+    });
+
+    it('serializes a COA cascade with a fork in flight so the fork carries the COA', async () => {
+      const pool = getPool();
+      const labs = new ProductLabResultsRepository(pool.db);
+      const token = `cfk${Date.now().toString(36)}`;
+      const sharedId = await sharedListedByMpls(token);
+      const forkId = newId();
+
+      let coa: ReturnType<ProductLabResultsRepository['createWithForkCascade']> | undefined;
+      await pool.sql.begin(async (forkTx) => {
+        // The steps of forkSharedProductForDispensary up to its COA copy:
+        // lock the source FOR SHARE, insert the fork, copy the source's labs.
+        await forkTx`SELECT id FROM products WHERE id = ${sharedId} FOR SHARE`;
+        await forkTx`
+          INSERT INTO products (id, category_id, brand, name, product_type, thc_mg_per_unit,
+                                weight_grams_per_unit, created_by_dispensary_id, source_product_id)
+          SELECT ${forkId}, category_id, brand, name, product_type, thc_mg_per_unit,
+                 weight_grams_per_unit, ${MPLS}, id
+          FROM products WHERE id = ${sharedId}`;
+        await forkTx`
+          INSERT INTO product_lab_results (id, product_id, batch_id, lab_name, tested_at)
+          SELECT gen_random_uuid(), ${forkId}, batch_id, lab_name, tested_at
+          FROM product_lab_results WHERE product_id = ${sharedId}`;
+        coa = labs.createWithForkCascade({
+          productId: sharedId,
+          batchId: `B-${token}`,
+          labName: 'Lab Race',
+          testedAt: '2026-11-15',
+        });
+        // Without the source lock the cascade would commit now, before the
+        // fork is visible to it, and the fork would never get this COA.
+        expect(await settledWithin(coa, 400)).toBe('pending');
+      });
+      if (coa === undefined) throw new Error('COA create was not started');
+      await coa;
+      const forkBatches = (await labs.listForProduct(forkId)).map((l) => l.batchId);
+      expect(forkBatches).toEqual([`B-${token}`]);
+    });
+
+    it('keeps governed columns off vendor fork updates and gates re-activation on the source', async () => {
+      const token = `vup${Date.now().toString(36)}`;
+      const { shared, forkId } = await sharedWithMplsFork(token);
+      const pool = getPool();
+      const products = new ProductsRepository(pool.db);
+
+      const renamed = await products.updateForDispensary(forkId, MPLS, {
+        name: `Mine ${token}`,
+        thcMgPerUnit: '999.000',
+        productType: 'edible',
+      });
+      expect(renamed.kind).toBe('updated');
+      if (renamed.kind !== 'updated') throw new Error('unreachable');
+      expect(renamed.product.name).toBe(`Mine ${token}`);
+      expect(renamed.product.thcMgPerUnit).toBe('700.000');
+      expect(renamed.product.productType).toBe('flower');
+
+      expect((await products.updateForDispensary(forkId, STP, { name: 'x' })).kind).toBe(
+        'not_found',
+      );
+
+      await products.updateWithForkCascade(shared.id, { isActive: false });
+      expect(await products.updateForDispensary(forkId, MPLS, { isActive: true })).toEqual({
+        kind: 'source_withdrawn',
+        sourceProductId: shared.id,
+      });
+      expect((await products.findById(forkId))?.isActive).toBe(false);
+
+      await products.updateWithForkCascade(shared.id, { isActive: true });
+      const back = await products.updateForDispensary(forkId, MPLS, { isActive: true });
+      expect(back.kind === 'updated' && back.product.isActive).toBe(true);
+    });
+
+    it('serializes a fork re-activation behind an in-flight takedown of its source', async () => {
+      const token = `rea${Date.now().toString(36)}`;
+      const { shared, forkId } = await sharedWithMplsFork(token);
+      const pool = getPool();
+      const products = new ProductsRepository(pool.db);
+      expect((await products.updateForDispensary(forkId, MPLS, { isActive: false })).kind).toBe(
+        'updated',
+      );
+
+      let reactivate: ReturnType<ProductsRepository['updateForDispensary']> | undefined;
+      await pool.sql.begin(async (admin) => {
+        await admin`UPDATE products SET is_active = false, updated_at = now() WHERE id = ${shared.id}`;
+        reactivate = products.updateForDispensary(forkId, MPLS, { isActive: true });
+        expect(await settledWithin(reactivate, 400)).toBe('pending');
+      });
+      if (reactivate === undefined) throw new Error('re-activation was not started');
+      expect((await reactivate).kind).toBe('source_withdrawn');
+      expect((await products.findById(forkId))?.isActive).toBe(false);
+    });
+
     it('lists vendor-owned products for admins and the dispensaries listing a product', async () => {
       const token = `adm${Date.now().toString(36)}`;
       const { shared, forkId } = await sharedWithMplsFork(token);

@@ -17,8 +17,10 @@ export {
   ProductCategoriesRepository,
   ProductLabResultsRepository,
   ProductsRepository,
+  omitGovernedColumns,
   type AdminProductOwnership,
   type GovernedProductColumn,
+  type VendorProductUpdateResult,
 } from './catalog.repo.js';
 export {
   AgeVerificationsRepository,
