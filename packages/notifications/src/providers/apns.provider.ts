@@ -16,11 +16,12 @@ import type { NotificationProvider } from './provider.js';
  * Apple's reference list: see "Handling notification responses from APNs"
  * — https://developer.apple.com/documentation/usernotifications/handling_notification_responses_from_apns
  */
-const APNS_DEAD_TOKEN_REASONS: ReadonlySet<string> = new Set([
-  'BadDeviceToken',
-  'Unregistered',
-  'DeviceTokenNotForTopic',
-]);
+const APNS_DEAD_TOKEN_REASONS: ReadonlySet<string> = new Set(['BadDeviceToken', 'Unregistered']);
+// `DeviceTokenNotForTopic` is deliberately NOT a dead-token reason. The topic
+// comes from our own config (APNS_BUNDLE_ID / APNS_DRIVER_BUNDLE_ID), so the
+// error means the backend is misconfigured, not that the device is gone.
+// Retiring on it would deactivate every token of an app variant on the first
+// push after a bad deploy. It surfaces as a non-retryable failure instead.
 
 export interface ApnsProviderConfig {
   readonly keyId: string;

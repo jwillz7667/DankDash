@@ -238,6 +238,31 @@ describe('NotificationDispatcher persistence and channels', () => {
     expect(recipient?.channel === 'push' ? recipient.bundleId : '').toBe('com.d');
   });
 
+  it('sends each app variant under its own APNs topic (driver tokens never use the consumer topic)', async () => {
+    const consumer = rig();
+    await consumer.dispatcher.dispatch({
+      userId: 'u1',
+      templateKey: 'order.prepping',
+      payload: { orderId: 'o1', shortCode: 'S1', dispensaryName: 'D' },
+      appVariant: 'consumer',
+      idempotencyKey: 'variant-c',
+    });
+    const driver = rig();
+    await driver.dispatcher.dispatch({
+      userId: 'u1',
+      templateKey: 'order.prepping',
+      payload: { orderId: 'o1', shortCode: 'S1', dispensaryName: 'D' },
+      appVariant: 'driver',
+      idempotencyKey: 'variant-d',
+    });
+    const topicOf = (r: ReturnType<typeof rig>): string | undefined => {
+      const recipient = r.push.sent[0]?.recipient;
+      return recipient?.channel === 'push' ? recipient.bundleId : undefined;
+    };
+    expect(topicOf(consumer)).toBe('com.c');
+    expect(topicOf(driver)).toBe('com.d');
+  });
+
   it('records missing recipients and missing providers as failed rows', async () => {
     const r = rig({ tokens: [], user: { email: 'a@example.com', phone: null }, omitSms: true });
     await r.dispatcher.dispatch({
