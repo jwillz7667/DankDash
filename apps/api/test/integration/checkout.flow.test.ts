@@ -20,6 +20,9 @@
  *   - Cross-user: different principal probing a cart → 404 (no leak)
  *   - Empty cart: 422 with a clear code
  *   - Tip floor: driverTipCents below the $2 minimum → 422 + no DB writes
+ *   - Scheduled dispatch window (audit H-4): an 08:00 slot whose release
+ *     lands in the 02:00-08:00 ban → 422 SCHEDULED_BEFORE_DISPATCH_WINDOW,
+ *     no DB writes; the 08:20 slot succeeds
  *
  * Pattern: `seedFixtures()` reseeds in `beforeEach`. Tests that need a
  * mutated row (constrained inventory, expired cart) issue raw SQL via
@@ -33,6 +36,7 @@ import {
 } from '@dankdash/aeropay';
 import { stableUuid, type Database } from '@dankdash/db';
 import { EventEmitter2 } from '@nestjs/event-emitter';
+import { DateTime } from 'luxon';
 import { type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { DRIZZLE_DB } from '../../src/infrastructure/drizzle.module.js';
@@ -167,6 +171,14 @@ interface CheckoutBody {
 
 interface ErrorBody {
   readonly error: { readonly code: string; readonly message: string };
+}
+
+interface ErrorBodyWithDetails {
+  readonly error: {
+    readonly code: string;
+    readonly message: string;
+    readonly details: Readonly<Record<string, unknown>>;
+  };
 }
 
 describe('/v1/carts/:id/checkout — atomic transaction', () => {
@@ -435,6 +447,62 @@ describe('/v1/carts/:id/checkout — atomic transaction', () => {
     // Rejected at the DTO boundary — nothing reached the transaction.
     expect(await countRows('orders', `user_id = $1`, [SEED_IDS.user.customer1])).toBe(0);
     expect(await countRows('carts', `id = $1`, [cart.id])).toBe(1);
+  });
+
+  it('scheduled dispatch window — an 08:00 slot (release 07:40, inside the 02:00-08:00 ban) is 422 with no order; 08:20 succeeds', async () => {
+    // force24HourHours declares 00:00-23:59, which the state cap clamps to
+    // 08:00-02:00. Tomorrow 08:00 Chicago is inside hours, but the dispatch
+    // release SCHEDULED_DISPATCH_LEAD_MINUTES earlier is not (audit H-4).
+    const token = signTokenFor(app, { userId: SEED_IDS.user.customer1, role: 'customer' });
+    const cart = await buildCart(app, token, [
+      { listingId: MPLS_NORTHERN_LIGHTS_LISTING_ID, quantity: 1 },
+    ]);
+    const tomorrowOpen = DateTime.fromJSDate(new Date())
+      .setZone('America/Chicago')
+      .plus({ days: 1 })
+      .set({ hour: 8, minute: 0, second: 0, millisecond: 0 });
+    const slotAtOpen = tomorrowOpen.toUTC().toISO();
+    const slotAfterLead = tomorrowOpen.plus({ minutes: 20 }).toUTC().toISO();
+    if (slotAtOpen === null || slotAfterLead === null) {
+      throw new TypeError('luxon produced an invalid slot');
+    }
+    const inventoryBefore = await readListingQuantity(MPLS_NORTHERN_LIGHTS_LISTING_ID);
+
+    const rejected = await app.inject({
+      method: 'POST',
+      url: `/v1/carts/${cart.id}/checkout`,
+      headers: { ...bearer(token), 'content-type': 'application/json' },
+      payload: {
+        deliveryAddressId: ALICE_ADDRESS_ID,
+        driverTipCents: 200,
+        scheduledFor: slotAtOpen,
+      },
+    });
+    expect(rejected.statusCode, rejected.body).toBe(422);
+    const error = rejected.json<ErrorBodyWithDetails>().error;
+    expect(error.code).toBe('VALIDATION_FAILED');
+    expect(error.details['code']).toBe('SCHEDULED_BEFORE_DISPATCH_WINDOW');
+    expect(new Date(String(error.details['earliestScheduledFor'])).toISOString()).toBe(
+      new Date(slotAfterLead).toISOString(),
+    );
+    expect(await countRows('orders', `user_id = $1`, [SEED_IDS.user.customer1])).toBe(0);
+    expect(await readListingQuantity(MPLS_NORTHERN_LIGHTS_LISTING_ID)).toBe(inventoryBefore);
+    expect(await countRows('carts', `id = $1`, [cart.id])).toBe(1);
+
+    const accepted = await app.inject({
+      method: 'POST',
+      url: `/v1/carts/${cart.id}/checkout`,
+      headers: { ...bearer(token), 'content-type': 'application/json' },
+      payload: {
+        deliveryAddressId: ALICE_ADDRESS_ID,
+        paymentMethodId: ALICE_PAYMENT_METHOD_ID,
+        driverTipCents: 200,
+        scheduledFor: slotAfterLead,
+      },
+    });
+    expect(accepted.statusCode, accepted.body).toBe(201);
+    const placed = accepted.json<CheckoutBody>();
+    expect(await countRows('orders', `id = $1`, [placed.order.id])).toBe(1);
   });
 
   it('concurrency — two parallel checkouts of the same constrained listing: exactly one succeeds, one gets 409', async () => {
