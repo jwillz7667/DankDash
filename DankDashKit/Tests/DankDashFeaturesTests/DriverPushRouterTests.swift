@@ -17,6 +17,21 @@ final class DriverPushRouterTests: XCTestCase {
     XCTAssertEqual(url.flatMap(DriverDeepLinkRouter.route), .offer(orderId: id))
   }
 
+  /// The exact payload pinned in the remediation contracts doc (Push
+  /// tokens), as APNs hands it over with `aps` alongside the custom keys.
+  func test_contractOfferPayload_routesToOfferAcceptStep() {
+    let orderId = UUID()
+    let userInfo: [AnyHashable: Any] = [
+      "aps": ["alert": ["title": "New delivery offer", "body": "2.4 mi"], "sound": "default"],
+      "type": "dispatch.offer",
+      "orderId": orderId.uuidString.lowercased(),
+      "offerId": UUID().uuidString.lowercased(),
+      "deepLink": "dankdasher://offer/\(orderId.uuidString.lowercased())",
+    ]
+    let url = DriverPushRouter.deepLink(from: userInfo)
+    XCTAssertEqual(url.flatMap(DriverDeepLinkRouter.route), .offer(orderId: orderId))
+  }
+
   func test_nonOfferPush_isNotRouted() {
     XCTAssertNil(DriverPushRouter.deepLink(from: ["type": "order.status", "orderId": UUID().uuidString]))
     XCTAssertNil(DriverPushRouter.deepLink(from: ["orderId": UUID().uuidString]))

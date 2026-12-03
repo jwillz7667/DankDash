@@ -80,6 +80,24 @@ Privileged roles = `manager`, `owner`, `admin`, `superadmin` (budtender, custome
   other user's active row with the same `apnsToken`.
 - `DELETE /v1/me/push-tokens/:id` deactivates (unchanged). iOS calls it on sign-out before
   `/v1/auth/logout`, then re-registers after every sign-in.
+- After a terminal 401 (no session left) iOS cannot send the DELETE; it only forgets the stored
+  row id. The row is deactivated by the next sign-in's re-registration of the same `apnsToken`
+  (rule above), so the server needs no extra cleanup path for it.
+- Dispatch-offer push (owner: notifications, sent to `appVariant: 'driver'` rows only). The
+  custom data sits at the top level of the APNs payload, next to `aps`, as strings:
+  ```json
+  {
+    "aps": { "alert": { "title": "New delivery offer", "body": "..." }, "sound": "default" },
+    "type": "dispatch.offer",
+    "orderId": "<order uuid>",
+    "offerId": "<dispatch_offers uuid>",
+    "deepLink": "dankdasher://offer/<order uuid>"
+  }
+  ```
+  `deepLink` is what DankDasher routes on (`DriverPushRouter`); `type` + `orderId` is its
+  fallback when `deepLink` is missing or unparseable. The alert text carries no customer name,
+  address or product detail. Emit exactly this shape; the client's other accepted aliases
+  (`url`, `kind`, `category`, `dispatch_offer`, `offer`, `offer.new`) are tolerance, not contract.
 
 ## Driver documents (owner: driver-lifecycle; ios client side)
 

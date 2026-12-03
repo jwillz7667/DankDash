@@ -4,6 +4,10 @@ import Foundation
 /// reducer already understands, so a push and a URL open take the same
 /// path (``DriverRootFeature/Action/deepLinkReceived(_:)``).
 ///
+/// The server contract is pinned in
+/// `docs/audits/2026-12-02-remediation-contracts.md` (Push tokens):
+/// `{ type: "dispatch.offer", orderId, offerId, deepLink: "dankdasher://offer/<orderId>" }`.
+///
 /// Accepted payload shapes (APNs custom data is a flat string map):
 ///
 ///   - `deepLink` (or `url`): a full `dankdasher://...` URL the router
