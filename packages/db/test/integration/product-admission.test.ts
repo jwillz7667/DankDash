@@ -7,7 +7,12 @@
  *   - Once an order line was sold through any listing of a product, its
  *     product_type cannot change, and a sold listing cannot be repointed to
  *     a product of a different type (the copy-on-write fork path).
- *   - The constraints are NOT VALID: rows that predate them are left alone.
+ *   - The constraints are NOT VALID: rows that predate them are left alone,
+ *     and they only bind live rows, so such a legacy row can still be retired
+ *     or soft-deleted (Postgres re-checks NOT VALID constraints on every
+ *     UPDATE's new tuple).
+ *   - A shared product's sales survive the vendor fork repointing its
+ *     listings: has_sales also matches order_items.product_snapshot.
  */
 import { RepositoryError } from '@dankdash/types';
 import type { TransactionSql } from 'postgres';
@@ -59,6 +64,7 @@ type Sql = ReturnType<typeof getPool>['sql'];
 async function sellListing(
   listingId: string,
   sql: Sql | TransactionSql = getPool().sql,
+  snapshotProductId?: string,
 ): Promise<void> {
   const shortCode = `PA${Math.floor(Math.random() * 1_000_000)}`;
   const [order] = await sql<{ id: string }[]>`
@@ -82,9 +88,62 @@ async function sellListing(
       cannabis_tax_cents, sales_tax_cents
     )
     VALUES (
-      ${order.id}, ${listingId}, '{}'::jsonb, 1, 4500, 4500, 600, 3.5, 0, 0
+      ${order.id}, ${listingId},
+      ${JSON.stringify(snapshotProductId === undefined ? {} : { productId: snapshotProductId })}::jsonb,
+      1, 4500, 4500, 600, 3.5, 0, 0
     )
   `;
+}
+
+const ADMISSION_CHECKS = [
+  'products_capped_weight_positive',
+  'products_capped_thc_positive',
+  'products_beverage_unit_thc_consistent',
+] as const;
+
+/**
+ * Insert a product that violates the 0027 CHECKs, as if it predated the
+ * migration: in ONE transaction, drop the constraints, insert the row, and
+ * re-add each constraint NOT VALID with its exact live definition. ALTER
+ * TABLE holds ACCESS EXCLUSIVE until commit, so concurrent suites never see
+ * the table without the constraints.
+ */
+async function insertLegacyProduct(columns: {
+  readonly productType: string;
+  readonly thc: string;
+  readonly weight: string;
+  readonly slug: string;
+  readonly ownerDispensaryId?: string;
+}): Promise<string> {
+  const pool = getPool();
+  const cat = await categoryId(columns.slug);
+  const id = newId();
+  await pool.sql.begin(async (tx) => {
+    const defs = await tx<{ conname: string; def: string }[]>`
+      SELECT conname, pg_get_constraintdef(oid) AS def FROM pg_constraint
+      WHERE conrelid = 'products'::regclass AND conname = ANY(${[...ADMISSION_CHECKS]})
+    `;
+    expect(defs).toHaveLength(ADMISSION_CHECKS.length);
+    for (const { conname } of defs) {
+      await tx.unsafe(`ALTER TABLE products DROP CONSTRAINT "${conname}"`);
+    }
+    await tx`
+      INSERT INTO products (
+        id, category_id, brand, name, product_type, thc_mg_per_unit, weight_grams_per_unit,
+        created_by_dispensary_id
+      )
+      VALUES (
+        ${id}, ${cat}, 'Legacy', ${`legacy-${id}`}, ${columns.productType}::product_type,
+        ${columns.thc}, ${columns.weight}, ${columns.ownerDispensaryId ?? null}
+      )
+    `;
+    for (const { conname, def } of defs) {
+      // pg_get_constraintdef already renders a NOT VALID constraint with the
+      // NOT VALID suffix.
+      await tx.unsafe(`ALTER TABLE products ADD CONSTRAINT "${conname}" ${def}`);
+    }
+  });
+  return id;
 }
 
 async function flowerWithListing(): Promise<{ productId: string; listingId: string }> {
@@ -183,6 +242,87 @@ describe('migration 0027 — product admission CHECK constraints', () => {
   });
 });
 
+describe('migration 0027 — legacy inadmissible rows can still be retired', () => {
+  beforeAll(async () => {
+    await seedDefault();
+  }, 60_000);
+
+  it('lets an isActive=false update through on a legacy 0 g flower', async () => {
+    const pool = getPool();
+    const id = await insertLegacyProduct({
+      productType: 'flower',
+      thc: '600',
+      weight: '0',
+      slug: 'flower',
+    });
+    const products = new ProductsRepository(pool.db);
+
+    const retired = await products.update(id, { isActive: false });
+    expect(retired?.isActive).toBe(false);
+    // A retired row may still be edited (e.g. renamed for the audit trail).
+    const renamed = await products.update(id, { name: 'Retired legacy flower' });
+    expect(renamed?.name).toBe('Retired legacy flower');
+  });
+
+  it('lets softDelete through on a legacy 0 mg edible', async () => {
+    const pool = getPool();
+    const id = await insertLegacyProduct({
+      productType: 'edible',
+      thc: '0',
+      weight: '0',
+      slug: 'edibles',
+    });
+    const products = new ProductsRepository(pool.db);
+
+    await products.softDelete(id);
+    const [row] = await pool.sql<{ deleted_at: Date | null; is_active: boolean }[]>`
+      SELECT deleted_at, is_active FROM products WHERE id = ${id}
+    `;
+    expect(row?.deleted_at).not.toBeNull();
+    expect(row?.is_active).toBe(false);
+  });
+
+  it('lets softDeleteForDispensary through on a vendor-owned legacy row', async () => {
+    const pool = getPool();
+    const id = await insertLegacyProduct({
+      productType: 'vape',
+      thc: '500',
+      weight: '0',
+      slug: 'flower',
+      ownerDispensaryId: MPLS,
+    });
+
+    expect(await new ProductsRepository(pool.db).softDeleteForDispensary(id, MPLS)).toBe(true);
+  });
+
+  it('refuses a rename that keeps a legacy row live, and refuses reactivating it', async () => {
+    const pool = getPool();
+    const id = await insertLegacyProduct({
+      productType: 'flower',
+      thc: '600',
+      weight: '0',
+      slug: 'flower',
+    });
+    const products = new ProductsRepository(pool.db);
+
+    await expect(products.update(id, { name: 'Still live' })).rejects.toMatchObject({
+      cause: { constraint_name: 'products_capped_weight_positive' },
+    });
+    await products.update(id, { isActive: false });
+    await expect(products.update(id, { isActive: true })).rejects.toMatchObject({
+      cause: { constraint_name: 'products_capped_weight_positive' },
+    });
+    const fixed = await products.update(id, { isActive: true, weightGramsPerUnit: '3.500' });
+    expect(fixed?.isActive).toBe(true);
+  });
+
+  it('still rejects inserting a new live inadmissible row', async () => {
+    await expect(insertProduct({ productType: 'flower', thc: '600', weight: '0' })).rejects.toThrow(
+      /products_capped_weight_positive/,
+    );
+  });
+});
+
 describe('migration 0027 — product_type locked after first sale', () => {
   beforeAll(async () => {
     await seedDefault();
@@ -243,6 +383,33 @@ describe('migration 0027 — product_type locked after first sale', () => {
       SELECT product_id FROM dispensary_listings WHERE id = ${listingId}
     `;
     expect(row?.product_id).toBe(other.productId);
+  });
+
+  it('keeps a shared product locked after the vendor fork repoints its sold listing', async () => {
+    // Dispensary MPLS sells shared flower S through listing L, then forks S
+    // (rename). The fork repoints L onto the private copy F, so S's sale no
+    // longer resolves through any listing; the order line's product_snapshot
+    // still names S, and the lock must hold.
+    const pool = getPool();
+    const { productId: sharedId, listingId } = await flowerWithListing();
+    await sellListing(listingId, pool.sql, sharedId);
+    const products = new ProductsRepository(pool.db);
+
+    const fork = await products.forkSharedProductForDispensary({
+      sourceProductId: sharedId,
+      dispensaryId: MPLS,
+      patch: { name: 'MPLS private copy' },
+    });
+    expect(fork?.repointedListingCount).toBe(1);
+    const [listing] = await pool.sql<{ product_id: string }[]>`
+      SELECT product_id FROM dispensary_listings WHERE id = ${listingId}
+    `;
+    expect(listing?.product_id).toBe(fork?.product.id);
+
+    expect(await products.hasSales(sharedId)).toBe(true);
+    await expect(products.update(sharedId, { productType: 'topical' })).rejects.toMatchObject({
+      cause: { constraint_name: 'products_type_locked_after_sale' },
+    });
   });
 
   it('serializes against an in-flight checkout: the type change waits, then fails', async () => {

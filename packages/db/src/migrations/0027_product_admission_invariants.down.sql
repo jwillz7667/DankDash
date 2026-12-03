@@ -12,6 +12,8 @@ DROP FUNCTION IF EXISTS "dankdash_products_type_locked_after_sale"();
 --> statement-breakpoint
 DROP FUNCTION IF EXISTS "dankdash_product_has_sales"(uuid);
 --> statement-breakpoint
+DROP INDEX IF EXISTS "order_items_snapshot_product_id_idx";
+--> statement-breakpoint
 ALTER TABLE "products" DROP CONSTRAINT IF EXISTS "products_beverage_unit_thc_consistent";
 --> statement-breakpoint
 ALTER TABLE "products" DROP CONSTRAINT IF EXISTS "products_capped_thc_positive";

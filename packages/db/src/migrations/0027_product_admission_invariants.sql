@@ -17,14 +17,24 @@
 --     thc_mg_per_serving and serving_count, and thc_mg_per_unit must equal
 --     their product (the edible cap sums thc_mg_per_unit).
 --
+-- Each predicate only binds a LIVE row (is_active AND deleted_at IS NULL).
+-- Postgres checks a NOT VALID constraint against every new tuple an UPDATE
+-- writes, so without that carve-out a legacy 0 g flower could not even be
+-- retired: `SET is_active = false` and the repository soft-delete would both
+-- fail with 23514. Retired and tombstoned rows can't be sold (and the engine
+-- fails any cart line that fails productPotencyViolations closed anyway), and
+-- reactivating or un-deleting a row re-runs the check, so the cap guarantee
+-- holds for everything that can reach a cart.
+--
 -- All three are added NOT VALID: they bind every INSERT and UPDATE from now
 -- on, but rows written before this migration are not checked, because
 -- existing catalog data might violate them and we never delete or rewrite
 -- product data in a migration. Run
 --   SELECT id, product_type FROM products WHERE NOT (<predicate>);
--- per constraint, fix the rows by hand, then `ALTER TABLE products VALIDATE
--- CONSTRAINT <name>`. Until then the compliance engine fails any cart that
--- contains such a row closed (product_provenance).
+-- per constraint, then fix or retire (is_active = false / soft-delete) the
+-- rows, then `ALTER TABLE products VALIDATE CONSTRAINT <name>`. Until then the
+-- compliance engine fails any cart that contains such a row closed
+-- (product_provenance).
 --
 -- product_type lock after first sale: changing a sold product's type (e.g.
 -- flower → exempt topical) would let the same Metrc package sell outside its
@@ -42,7 +52,14 @@
 --
 -- `dankdash_product_has_sales(uuid)` is the same lookup exposed for the API,
 -- which checks it before a patch so the caller gets a typed 409 instead of
--- the trigger's 23514.
+-- the trigger's 23514. A product counts as sold when an order line went
+-- through one of its CURRENT listings, or when an order line's
+-- product_snapshot names it (checkout writes `productId` into the snapshot).
+-- The snapshot arm matters because the vendor copy-on-write fork repoints a
+-- dispensary's sold listings from the shared product onto its private copy:
+-- after that the shared product's own sales no longer resolve through any
+-- listing, but they still resolve through the snapshot.
+-- `order_items_snapshot_product_id_idx` backs that arm.
 --
 -- The functions are SECURITY DEFINER with a pinned search_path so the
 -- order_items / dispensary_listings lookups see every tenant's rows when RLS
@@ -53,25 +70,34 @@
 
 ALTER TABLE "products"
   ADD CONSTRAINT "products_capped_weight_positive" CHECK (
-    "product_type" NOT IN ('flower', 'preroll', 'infused_preroll', 'vape', 'concentrate')
+    "is_active" = false
+    OR "deleted_at" IS NOT NULL
+    OR "product_type" NOT IN ('flower', 'preroll', 'infused_preroll', 'vape', 'concentrate')
     OR "weight_grams_per_unit" > 0
   ) NOT VALID;
 --> statement-breakpoint
 ALTER TABLE "products"
   ADD CONSTRAINT "products_capped_thc_positive" CHECK (
-    "product_type" NOT IN ('edible', 'tincture', 'beverage')
+    "is_active" = false
+    OR "deleted_at" IS NOT NULL
+    OR "product_type" NOT IN ('edible', 'tincture', 'beverage')
     OR "thc_mg_per_unit" > 0
   ) NOT VALID;
 --> statement-breakpoint
 ALTER TABLE "products"
   ADD CONSTRAINT "products_beverage_unit_thc_consistent" CHECK (
-    "product_type" <> 'beverage'
+    "is_active" = false
+    OR "deleted_at" IS NOT NULL
+    OR "product_type" <> 'beverage'
     OR (
       "thc_mg_per_serving" IS NOT NULL
       AND "serving_count" IS NOT NULL
       AND "thc_mg_per_unit" = "thc_mg_per_serving" * "serving_count"
     )
   ) NOT VALID;
+--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS "order_items_snapshot_product_id_idx"
+  ON "order_items" (("product_snapshot" ->> 'productId'));
 --> statement-breakpoint
 CREATE OR REPLACE FUNCTION "dankdash_product_has_sales"(p_product_id uuid)
 RETURNS boolean
@@ -85,6 +111,11 @@ AS $$
     FROM order_items oi
     JOIN dispensary_listings dl ON dl.id = oi.listing_id
     WHERE dl.product_id = p_product_id
+  )
+  OR EXISTS (
+    SELECT 1
+    FROM order_items oi
+    WHERE (oi.product_snapshot ->> 'productId') = p_product_id::text
   );
 $$;
 --> statement-breakpoint

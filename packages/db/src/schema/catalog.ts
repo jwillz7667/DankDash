@@ -85,19 +85,21 @@ export const products = pgTable(
     ),
     // Migration 0027 (audit H-1). Added NOT VALID in SQL — pre-existing rows
     // are unchecked until an operator validates them. Mirrors
-    // productPotencyViolations in @dankdash/compliance. The product_type
+    // productPotencyViolations in @dankdash/compliance. Each predicate binds
+    // only LIVE rows (active, not soft-deleted) so a legacy bad row can still
+    // be retired; reactivating it re-runs the check. The product_type
     // lock-after-sale triggers live in the same migration (raw SQL only).
     check(
       'products_capped_weight_positive',
-      sql`${table.productType} NOT IN ('flower', 'preroll', 'infused_preroll', 'vape', 'concentrate') OR ${table.weightGramsPerUnit} > 0`,
+      sql`${table.isActive} = false OR ${table.deletedAt} IS NOT NULL OR ${table.productType} NOT IN ('flower', 'preroll', 'infused_preroll', 'vape', 'concentrate') OR ${table.weightGramsPerUnit} > 0`,
     ),
     check(
       'products_capped_thc_positive',
-      sql`${table.productType} NOT IN ('edible', 'tincture', 'beverage') OR ${table.thcMgPerUnit} > 0`,
+      sql`${table.isActive} = false OR ${table.deletedAt} IS NOT NULL OR ${table.productType} NOT IN ('edible', 'tincture', 'beverage') OR ${table.thcMgPerUnit} > 0`,
     ),
     check(
       'products_beverage_unit_thc_consistent',
-      sql`${table.productType} <> 'beverage' OR (${table.thcMgPerServing} IS NOT NULL AND ${table.servingCount} IS NOT NULL AND ${table.thcMgPerUnit} = ${table.thcMgPerServing} * ${table.servingCount})`,
+      sql`${table.isActive} = false OR ${table.deletedAt} IS NOT NULL OR ${table.productType} <> 'beverage' OR (${table.thcMgPerServing} IS NOT NULL AND ${table.servingCount} IS NOT NULL AND ${table.thcMgPerUnit} = ${table.thcMgPerServing} * ${table.servingCount})`,
     ),
     index('products_category_idx')
       .on(table.categoryId)

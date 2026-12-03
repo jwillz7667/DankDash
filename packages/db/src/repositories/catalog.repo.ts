@@ -311,7 +311,9 @@ export class ProductsRepository extends BaseRepository {
   }
 
   /**
-   * True once any order line was sold through a listing of this product. A
+   * True once any order line was sold as this product: through one of its
+   * current listings, or (after a copy-on-write fork repointed those
+   * listings) through an order line whose product_snapshot names it. A
    * sold product's `product_type` is locked (audit H-1): the catalog write
    * paths check this first to return a typed 409, and the DB triggers from
    * migration 0027 enforce the same rule. Backed by the SECURITY DEFINER
