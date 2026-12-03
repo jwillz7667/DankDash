@@ -8,6 +8,13 @@
  * is not in Minnesota ourselves. The unit line (`line2`) is not sent; it does
  * not change the location and frequently degrades the match.
  *
+ * Only an exact street-level match counts as precise. A result Google flags
+ * `partial_match` (it could not match the whole address and fell back to
+ * something nearby, e.g. a misspelled street or a house number that does not
+ * exist) and a `GEOMETRIC_CENTER` result without a `street_number` component
+ * (the centroid of a route or an area, not a house) are both reported as
+ * `approximate`, which the verifier rejects with `ADDRESS_IMPRECISE`.
+ *
  * Failure modes are typed and fail closed:
  *   - `ZERO_RESULTS`                     → `null` (caller rejects the address)
  *   - quota / denied / invalid / unknown → ExternalServiceError (502)
@@ -36,6 +43,7 @@ const AddressComponentSchema = z.object({
 
 const ResultSchema = z.object({
   address_components: z.array(AddressComponentSchema),
+  partial_match: z.boolean().optional(),
   geometry: z.object({
     location: z.object({ lat: z.number(), lng: z.number() }),
     location_type: z.enum(['ROOFTOP', 'RANGE_INTERPOLATED', 'GEOMETRIC_CENTER', 'APPROXIMATE']),
@@ -126,9 +134,23 @@ export class GoogleGeocodingService implements GeocodingService {
       location: { latitude: first.geometry.location.lat, longitude: first.geometry.location.lng },
       countryCode: componentShortName(first, 'country'),
       stateCode: componentShortName(first, 'administrative_area_level_1'),
-      precision: PRECISION[first.geometry.location_type],
+      precision: precisionOf(first),
     };
   }
+}
+
+/**
+ * Street-level precision only for a full match. A partial match, or a
+ * geometric centre that is not a house (no `street_number`), is a guess at a
+ * nearby place and must not be stored as a verified delivery point.
+ */
+function precisionOf(result: GoogleResult): GeocodePrecision {
+  if (result.partial_match === true) return 'approximate';
+  const type = result.geometry.location_type;
+  if (type === 'GEOMETRIC_CENTER' && componentShortName(result, 'street_number') === null) {
+    return 'approximate';
+  }
+  return PRECISION[type];
 }
 
 function componentShortName(result: GoogleResult, type: string): string | null {

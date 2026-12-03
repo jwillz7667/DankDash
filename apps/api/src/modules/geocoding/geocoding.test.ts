@@ -81,6 +81,53 @@ describe('GoogleGeocodingService', () => {
     expect(result).toMatchObject({ countryCode: null, stateCode: null, precision: 'approximate' });
   });
 
+  it('downgrades a partial match to approximate whatever its location type', async () => {
+    const [result] = OK_BODY.results;
+    const { fetch } = jsonFetch({ status: 'OK', results: [{ ...result, partial_match: true }] });
+    expect(await new GoogleGeocodingService({ apiKey: 'k', fetch }).geocode(QUERY)).toMatchObject({
+      precision: 'approximate',
+    });
+  });
+
+  it('keeps precision for an explicit partial_match of false', async () => {
+    const [result] = OK_BODY.results;
+    const { fetch } = jsonFetch({ status: 'OK', results: [{ ...result, partial_match: false }] });
+    expect(await new GoogleGeocodingService({ apiKey: 'k', fetch }).geocode(QUERY)).toMatchObject({
+      precision: 'rooftop',
+    });
+  });
+
+  it('treats a GEOMETRIC_CENTER without a street number (route or area centroid) as approximate', async () => {
+    const { fetch } = jsonFetch({
+      status: 'OK',
+      results: [
+        {
+          address_components: [
+            { short_name: 'Nicollet Mall', types: ['route'] },
+            { short_name: 'MN', types: ['administrative_area_level_1'] },
+            { short_name: 'US', types: ['country'] },
+          ],
+          geometry: { location: { lat: 44.97, lng: -93.27 }, location_type: 'GEOMETRIC_CENTER' },
+        },
+      ],
+    });
+    expect(await new GoogleGeocodingService({ apiKey: 'k', fetch }).geocode(QUERY)).toMatchObject({
+      precision: 'approximate',
+    });
+  });
+
+  it('keeps geometric_center precision when the result is a numbered building', async () => {
+    const [result] = OK_BODY.results;
+    if (result === undefined) throw new TypeError('fixture');
+    const { fetch } = jsonFetch({
+      status: 'OK',
+      results: [{ ...result, geometry: { ...result.geometry, location_type: 'GEOMETRIC_CENTER' } }],
+    });
+    expect(await new GoogleGeocodingService({ apiKey: 'k', fetch }).geocode(QUERY)).toMatchObject({
+      precision: 'geometric_center',
+    });
+  });
+
   it('returns null on ZERO_RESULTS and on an OK with no results', async () => {
     const zero = jsonFetch({ status: 'ZERO_RESULTS', results: [] });
     expect(
