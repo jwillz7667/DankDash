@@ -133,4 +133,41 @@ describe('scheduleMetrcReportingJob', () => {
     const drained = await tracker.drain(1_000);
     expect(drained.drained).toBe(true);
   });
+  it('stops claiming rows once shutdown starts mid-tick (audit M-5)', async () => {
+    scheduleMock.mockReset();
+    scheduleMock.mockReturnValue({ stop: vi.fn(), start: vi.fn() });
+    const { TickTracker } = await import('../../lib/tick-guard.js');
+    const tracker = new TickTracker();
+    let release: () => void = () => undefined;
+    // The first claim blocks until released; any further claim would hand
+    // out another row. A row without a lease token is skipped without
+    // touching Metrc, so the fake needs no other repository.
+    const claimNextDue = vi.fn(
+      () =>
+        new Promise<{ id: string; orderId: string; leaseToken: null }>((resolve) => {
+          release = () => resolve({ id: 'r', orderId: 'o', leaseToken: null });
+        }),
+    );
+    const deps = {
+      metricTransactions: { claimNextDue } as never,
+      orders: {} as never,
+      orderItems: {} as never,
+      dispensaries: {} as never,
+      metrc: {} as never,
+      encryption: {} as never,
+      logger: makeLogger() as never,
+    };
+    scheduleMetrcReportingJob(deps, tracker);
+    const tickFn = scheduleMock.mock.calls[0]?.[1] as () => void;
+    tickFn();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(claimNextDue).toHaveBeenCalledTimes(1);
+
+    const draining = tracker.drain(1_000);
+    release();
+    const drained = await draining;
+
+    expect(drained.drained).toBe(true);
+    expect(claimNextDue).toHaveBeenCalledTimes(1);
+  });
 });

@@ -643,6 +643,82 @@ describe('runMetrcReportingJob — data-integrity terminal paths', () => {
     expect(summary.reported).toBe(1);
     expect(refs.metrics.reportOutcome).toHaveBeenCalledWith('error');
   });
+
+  it('settles a crashed row on the retry ladder with a fenced write (audit H-6/H-9)', async () => {
+    const { deps, refs } = buildDeps([makeRow({ retryCount: 2 })]);
+    refs.orderItems.listForOrder.mockRejectedValueOnce(new Error('row-specific bug'));
+    await runMetrcReportingJob({ now: NOW, deps });
+    expect(refs.metricTransactions.scheduleRetry).toHaveBeenCalledTimes(1);
+    const [id, lease, input] = refs.metricTransactions.scheduleRetry.mock.calls[0] as [
+      string,
+      string,
+      Record<string, unknown>,
+    ];
+    expect(id).toBe(METRC_TXN_ID);
+    expect(lease).toBe(LEASE);
+    expect(input['nextRetryAt']).toEqual(new Date(NOW.getTime() + (RETRY_DELAYS_MS[2] ?? 0)));
+    expect(String(input['failureReason'])).toContain('row-specific bug');
+    // The write-ahead marker owns outcome_unknown_since; the crash path
+    // must not clear or overwrite it.
+    expect(input).not.toHaveProperty('outcomeUnknownSince');
+  });
+
+  it('keeps the unknown-outcome marker when the crash happens after the POST went out', async () => {
+    const { deps, refs } = buildDeps([makeRow()]);
+    refs.metricTransactions.markReported.mockRejectedValueOnce(new Error('connection reset'));
+    await runMetrcReportingJob({ now: NOW, deps });
+    expect(refs.metricTransactions.markAttemptStarted).toHaveBeenCalledTimes(1);
+    expect(refs.metrc.createReceipt).toHaveBeenCalledTimes(1);
+    const input = refs.metricTransactions.scheduleRetry.mock.calls[0]?.[2] as Record<
+      string,
+      unknown
+    >;
+    expect(input).not.toHaveProperty('outcomeUnknownSince');
+  });
+
+  it('fails a repeatedly crashing row terminal once the ladder is spent, so it is escalated', async () => {
+    const { deps, refs } = buildDeps([makeRow({ retryCount: MAX_RETRY_ATTEMPTS })]);
+    refs.orders.findById.mockRejectedValueOnce(new Error('always throws for this row'));
+    await runMetrcReportingJob({ now: NOW, deps });
+    expect(refs.metricTransactions.scheduleRetry).not.toHaveBeenCalled();
+    expect(refs.metricTransactions.markFailedTerminal).toHaveBeenCalledTimes(1);
+    expect(refs.metricTransactions.markFailedTerminal.mock.calls[0]?.[2]).toContain(
+      'retry budget exhausted',
+    );
+  });
+
+  it('leaves the row leased when even the settle write fails', async () => {
+    const { deps, refs } = buildDeps([makeRow(), makeRow()]);
+    refs.orders.findById.mockRejectedValueOnce(new Error('db down'));
+    refs.metricTransactions.scheduleRetry.mockRejectedValueOnce(new Error('db down'));
+    const summary = await runMetrcReportingJob({ now: NOW, deps });
+    expect(summary.errors).toBe(1);
+    expect(summary.reported).toBe(1);
+  });
+});
+
+describe('runMetrcReportingJob — shutdown (audit M-5)', () => {
+  it('finishes the current row, claims no more, and skips escalation once shutdown starts', async () => {
+    const { deps, refs } = buildDeps([makeRow({ id: 'r1' }), makeRow({ id: 'r2' }), makeRow()]);
+    let accepting = true;
+    refs.metrc.createReceipt.mockImplementationOnce(() => {
+      accepting = false;
+      return Promise.resolve({ acceptedAt: NOW });
+    });
+    const notifier = {
+      reportFailed: vi.fn(() => Promise.resolve()),
+      reconciliationDiscrepancies: vi.fn(() => Promise.resolve()),
+    };
+    const summary = await runMetrcReportingJob({
+      now: NOW,
+      deps: { ...deps, notifier },
+      shouldContinue: () => accepting,
+    });
+    expect(summary.claimed).toBe(1);
+    expect(summary.reported).toBe(1);
+    expect(refs.metricTransactions.claimNextDue).toHaveBeenCalledTimes(1);
+    expect(refs.metricTransactions.listUnescalatedFailed).not.toHaveBeenCalled();
+  });
 });
 
 describe('runMetrcReportingJob — escalation (audit H-9)', () => {

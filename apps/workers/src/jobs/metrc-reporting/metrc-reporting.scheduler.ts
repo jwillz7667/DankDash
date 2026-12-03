@@ -30,7 +30,13 @@ export function scheduleMetrcReportingJob(
       tracker,
       METRC_REPORTING_TICK_NAME,
       deps.logger,
-      () => runMetrcReportingJob({ now: new Date(), deps }),
+      () =>
+        runMetrcReportingJob({
+          now: new Date(),
+          deps,
+          // Stop claiming rows once shutdown starts (audit M-5).
+          shouldContinue: () => tracker.isAccepting(),
+        }),
       (err: unknown) => {
         const message = err instanceof Error ? err.message : 'unknown error';
         deps.logger.error({ err: message }, 'metrc reporting job orchestration failed');

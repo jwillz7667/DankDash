@@ -32,6 +32,14 @@ export class TickTracker {
   private readonly inFlight = new Map<string, Promise<unknown>>();
   private accepting = true;
 
+  /**
+   * False once `drain` was called. Long ticks poll it to stop picking up
+   * new work while the process shuts down (audit M-5).
+   */
+  isAccepting(): boolean {
+    return this.accepting;
+  }
+
   isRunning(name: string): boolean {
     return this.inFlight.has(name);
   }

@@ -106,6 +106,13 @@ export interface MetrcReportingJobDeps {
 export interface MetrcReportingJobInput {
   readonly now: Date;
   readonly deps: MetrcReportingJobDeps;
+  /**
+   * Checked before every claim (audit M-5). Returns false once the process
+   * is shutting down: the tick finishes the row it holds and claims no
+   * more, so SIGTERM never lands in the middle of a fresh POST. Defaults
+   * to always-continue.
+   */
+  readonly shouldContinue?: () => boolean;
 }
 
 export interface MetrcReportingJobSummary {
@@ -121,7 +128,11 @@ export interface MetrcReportingJobSummary {
   readonly failedTerminal: number;
   /** Rows whose outcome write found the lease already gone (another tick owns the row). */
   readonly leaseLost: number;
-  /** Rows the tick could not even decide on (unexpected per-row crashes). */
+  /**
+   * Rows that crashed unexpectedly. Each is still settled with a fenced
+   * retry (or terminal failure once the ladder is spent) when the DB lets
+   * us; see `settleAfterCrash`.
+   */
   readonly errors: number;
   /** Terminal failures escalated to humans this tick. */
   readonly escalated: number;
@@ -150,6 +161,7 @@ export async function runMetrcReportingJob(
   input: MetrcReportingJobInput,
 ): Promise<MetrcReportingJobSummary> {
   const { now, deps } = input;
+  const shouldContinue = input.shouldContinue ?? ((): boolean => true);
   const limit = deps.claimLimit ?? DEFAULT_CLAIM_LIMIT;
   const leaseMs = deps.leaseMs ?? DEFAULT_LEASE_MS;
   const rowTimeoutMs = deps.rowTimeoutMs ?? DEFAULT_ROW_TIMEOUT_MS;
@@ -177,7 +189,12 @@ export async function runMetrcReportingJob(
   };
   let claimed = 0;
 
+  let stoppedForShutdown = false;
   while (claimed < limit) {
+    if (!shouldContinue()) {
+      stoppedForShutdown = true;
+      break;
+    }
     const tickNow = clock();
     if (tickNow.getTime() - startedAtMs >= tickBudgetMs) break;
     const row = await deps.metricTransactions.claimNextDue(tickNow, leaseMs);
@@ -216,15 +233,17 @@ export async function runMetrcReportingJob(
           orderId: row.orderId,
           err: err instanceof Error ? err.message : String(err),
         },
-        'metrc reporting: per-row failure; row stays leased and is retried after the lease',
+        'metrc reporting: unexpected per-row failure',
       );
+      await settleAfterCrash({ row, leaseToken, now: tickNow }, deps, log, err);
     } finally {
       clearTimeout(timer);
     }
   }
 
   let escalated = 0;
-  if (deps.notifier !== undefined) {
+  // Escalation sends email; during shutdown the next process does it.
+  if (deps.notifier !== undefined && !stoppedForShutdown) {
     const escalation = await escalateFailedReports(
       {
         metricTransactions: deps.metricTransactions,
@@ -240,7 +259,9 @@ export async function runMetrcReportingJob(
 
   const summary: MetrcReportingJobSummary = { claimed, ...counters, escalated };
   metrics.reportingTickCompleted(clock());
-  if (claimed === 0 && escalated === 0) {
+  if (stoppedForShutdown) {
+    log.info({ summary }, 'metrc reporting tick stopped early for shutdown');
+  } else if (claimed === 0 && escalated === 0) {
     log.debug({ summary }, 'metrc reporting tick: nothing to do');
   } else {
     log.info({ summary }, 'metrc reporting tick complete');
@@ -549,6 +570,65 @@ async function terminate(
     'metrc reporting: terminal failure',
   );
   return 'failedTerminal';
+}
+
+/**
+ * Audit H-6/H-9: an unexpected per-row throw (a repository call that
+ * always fails for this row, a bug in receipt building) used to leave the
+ * row leased and pending with no retry counted, so it came back every
+ * lease period forever and never reached terminal failure or escalation.
+ * Settle it on the ladder like any other failure instead.
+ *
+ * `outcome_unknown_since` is left untouched: if the POST may have gone
+ * out, `markAttemptStarted` already stamped it before the request left,
+ * so the next attempt looks the receipt up before re-POSTing.
+ *
+ * If this write fails too (the DB itself is the problem) the row keeps its
+ * lease and is claimed again once the lease expires.
+ */
+async function settleAfterCrash(
+  ctx: Omit<RowContext, 'signal'>,
+  deps: MetrcReportingJobDeps,
+  log: Logger,
+  err: unknown,
+): Promise<void> {
+  const reason = `unexpected worker error: ${summarizeError(err)}`;
+  const responsePayload = errorPayload(err);
+  try {
+    const nextAt = nextRetryAt(ctx.now, ctx.row.retryCount);
+    const updated =
+      nextAt === null
+        ? await deps.metricTransactions.markFailedTerminal(
+            ctx.row.id,
+            ctx.leaseToken,
+            `retry budget exhausted (${String(MAX_RETRY_ATTEMPTS)} retries): ${reason}`,
+            responsePayload,
+          )
+        : await deps.metricTransactions.scheduleRetry(ctx.row.id, ctx.leaseToken, {
+            nextRetryAt: nextAt,
+            failureReason: reason,
+            responsePayload,
+          });
+    log.warn(
+      {
+        metrcTransactionId: ctx.row.id,
+        orderId: ctx.row.orderId,
+        attempt: ctx.row.retryCount + 1,
+        terminal: nextAt === null,
+        leaseLost: updated === null,
+      },
+      'metrc reporting: crashed row settled on the retry ladder',
+    );
+  } catch (settleErr) {
+    log.error(
+      {
+        metrcTransactionId: ctx.row.id,
+        orderId: ctx.row.orderId,
+        err: settleErr instanceof Error ? settleErr.message : String(settleErr),
+      },
+      'metrc reporting: could not settle crashed row; it is retried after the lease',
+    );
+  }
 }
 
 function leaseLost(ctx: RowContext, log: Logger): 'leaseLost' {
