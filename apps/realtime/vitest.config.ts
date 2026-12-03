@@ -17,5 +17,26 @@ export default defineConfig({
       },
     },
     globalSetup: ['./test/global-setup.ts'],
+    coverage: {
+      provider: 'v8',
+      reporter: ['text', 'lcov', 'html'],
+      include: ['src/**/*.ts'],
+      // A user-provided `exclude` replaces Vitest's defaults, so the test
+      // files are re-listed here or they would be measured as source.
+      exclude: [
+        'src/**/*.test.ts',
+        // Process bootstrap (env, OTel SDK, listen); exercised by a running
+        // deployment, while server.ts itself is covered by the harness.
+        'src/main.ts',
+        'src/tracing.ts',
+      ],
+      thresholds: {
+        // CLAUDE.md: "other services target 80%".
+        lines: 80,
+        statements: 80,
+        functions: 80,
+        branches: 80,
+      },
+    },
   },
 });

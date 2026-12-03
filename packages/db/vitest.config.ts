@@ -32,13 +32,12 @@ export default defineConfig({
         'src/schema/**',
       ],
       thresholds: {
-        // Repositories + seed are the meat; we hit 80%+ via the integration
-        // suite. Lowered branches because many "if (row === undefined)
-        // throw RepositoryError" branches are unreachable under healthy DB.
-        lines: 75,
-        statements: 75,
-        functions: 75,
-        branches: 60,
+        // CLAUDE.md: "other services target 80%". Repositories + seed are
+        // driven by the integration suite against a real Postgres.
+        lines: 80,
+        statements: 80,
+        functions: 80,
+        branches: 80,
       },
     },
   },

@@ -113,16 +113,20 @@ jobs:
       - name: Lint
         run: pnpm lint
 
-      - name: Test (non-API packages)
-        # Green/red across every package EXCEPT @dankdash/api, which is the
-        # long-pole integration suite run once on its own below. No
-        # `--coverage` here: several packages lack @vitest/coverage-v8 and
-        # would error; per-gate coverage is enforced in the api step. Nothing
-        # in the workspace depends on @dankdash/api, so excluding it is safe.
-        # `--log-order=stream` interleaves task output live — turbo's default
-        # grouped buffering only flushes a task's output on completion, so a
-        # never-completing task would otherwise swallow the entire log.
-        run: pnpm turbo run test --filter='!@dankdash/api' --log-order=stream
+      - name: Test + coverage gates (non-API packages)
+        # Green/red AND coverage enforcement across every package EXCEPT
+        # @dankdash/api, which is the long-pole integration suite run once on
+        # its own below (audit H-22). Every package carries
+        # @vitest/coverage-v8, and every vitest.config.ts with a `coverage`
+        # block enforces its thresholds here: 100% for compliance, orders,
+        # notifications, observability, aeropay, pricing, promotions (and the
+        # workers payout globs), an 80% floor elsewhere (CLAUDE.md).
+        # `--force` is REQUIRED: turbo does not hash pass-through args, so a
+        # cached non-coverage result would otherwise be replayed and the
+        # thresholds silently skipped. Nothing in the workspace depends on
+        # @dankdash/api, so excluding it is safe. `--log-order=stream`
+        # interleaves task output live so a stalled task cannot swallow the log.
+        run: pnpm turbo run test --filter='!@dankdash/api' --force --log-order=stream -- --coverage
         env:
           NODE_ENV: test
 
@@ -419,6 +423,9 @@ jobs:
         # must pass AND hit 100% (lines/statements/functions/branches, enforced
         # by packages/compliance/vitest.config.ts) before any merge to main or
         # any deploy.
+        #
+        # (The verify job already enforces it; this job exists so branch
+        # protection can require the compliance suite by name.)
         #
         # Route through turbo (not pnpm --filter) so the `^build` dependency
         # chain produces dist/ for @dankdash/dispensaries and @dankdash/types

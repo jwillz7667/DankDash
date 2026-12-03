@@ -63,13 +63,13 @@ export default defineConfig({
           statements: 100,
           functions: 100,
         },
-        // NOTE: the repo-wide API floor (CLAUDE.md: "other services target
-        // 80%") is deliberately NOT a hard threshold yet. The full API number
-        // can only be produced by the integration suite (Docker/testcontainers),
-        // so it has no locally-measured baseline; pinning 80% blind would risk
-        // false-failing CI on an unmeasured gap. Coverage is still REPORTED to
-        // Codecov on every run — once CI establishes the baseline, ratchet a
-        // global floor in here at or just below it and tighten over time.
+        // CLAUDE.md: "other services target 80%". Measured locally against
+        // the full integration suite at ~95% lines / ~93% branches, so this
+        // floor is a regression gate, not an aspiration.
+        lines: 80,
+        statements: 80,
+        functions: 80,
+        branches: 80,
       },
     },
   },
