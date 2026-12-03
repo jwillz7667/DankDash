@@ -51,6 +51,8 @@ export interface ProductAdmissionPatch {
   readonly thcMgPerUnit?: string | undefined;
   readonly thcMgPerServing?: string | null | undefined;
   readonly servingCount?: number | null | undefined;
+  /** Only read by {@link assertPatchedProductAdmissible} to decide if the row stays live. */
+  readonly isActive?: boolean | undefined;
 }
 
 const VIOLATION_FIELD: Readonly<Record<ProductPotencyViolation['reason'], string>> = {
@@ -114,7 +116,10 @@ export function mergeAdmissionFields(
 
 /**
  * Throw a 422 ValidationError listing every violation when the merged product
- * would not be admissible.
+ * would not be admissible. `details.issues` has the same `{ path, code,
+ * message }` shape the ZodValidationPipe emits for a create, so a client finds
+ * the offending field the same way on create, patch and fork failures;
+ * `details.violations` additionally carries the structured reason and values.
  */
 export function assertProductAdmissible(fields: ProductAdmissionFields, productId?: string): void {
   const violations = productAdmissionViolations(fields);
@@ -123,6 +128,11 @@ export function assertProductAdmissible(fields: ProductAdmissionFields, productI
   throw new ValidationError(productPotencyViolationMessage(first), {
     ...(productId !== undefined ? { productId } : {}),
     productType: fields.productType,
+    issues: violations.map((v) => ({
+      path: VIOLATION_FIELD[v.reason],
+      code: 'custom',
+      message: productPotencyViolationMessage(v),
+    })),
     violations: violations.map((v) => ({
       ...v,
       field: VIOLATION_FIELD[v.reason],
@@ -132,12 +142,18 @@ export function assertProductAdmissible(fields: ProductAdmissionFields, productI
 }
 
 /**
- * Admission check for an in-place patch: runs the rules on the merged
- * (persisted + patch) product whenever the patch touches an admission field.
- * A patch that touches none of them (rename, retire via isActive, images) is
- * let through even on a legacy row that predates the rules, so an operator
- * can always deactivate a bad SKU; the compliance engine keeps such a row
- * unsellable until its numbers are fixed.
+ * Admission check for an in-place patch. The rules run on the merged
+ * (persisted + patch) product whenever the patch touches an admission field
+ * OR the row stays live afterwards (active and not soft-deleted). That
+ * mirrors the migration 0027 CHECKs, which bind every live row and skip
+ * retired ones:
+ *
+ *   - retiring a legacy inadmissible row (`isActive: false`), or editing a
+ *     row that is already retired, is let through without fixing its
+ *     numbers, so an operator can always take a bad SKU off sale;
+ *   - renaming or reactivating a legacy inadmissible row that would stay
+ *     live is a 422, because the DB would refuse that UPDATE anyway (23514).
+ *     Fix the numbers in the same patch, or retire the row.
  */
 export function assertPatchedProductAdmissible(
   existing: Pick<
@@ -148,6 +164,8 @@ export function assertPatchedProductAdmissible(
     | 'thcMgPerUnit'
     | 'thcMgPerServing'
     | 'servingCount'
+    | 'isActive'
+    | 'deletedAt'
   >,
   patch: ProductAdmissionPatch,
 ): void {
@@ -157,7 +175,8 @@ export function assertPatchedProductAdmissible(
     patch.thcMgPerUnit !== undefined ||
     patch.thcMgPerServing !== undefined ||
     patch.servingCount !== undefined;
-  if (!touches) return;
+  const liveAfter = (patch.isActive ?? existing.isActive) && existing.deletedAt === null;
+  if (!touches && !liveAfter) return;
   assertProductAdmissible(mergeAdmissionFields(existing, patch), existing.id);
 }
 

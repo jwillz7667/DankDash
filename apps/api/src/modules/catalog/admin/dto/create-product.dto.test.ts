@@ -284,3 +284,52 @@ describe('PatchProductRequestSchema', () => {
     expect(parsed.servingCount).toBeNull();
   });
 });
+
+describe('product decimal precision matches NUMERIC(10,3) (audit H-1)', () => {
+  function issuePaths(result: { success: boolean; error?: { issues: { path: unknown[] }[] } }) {
+    return result.success ? [] : (result.error?.issues.map((i) => i.path.join('.')) ?? []);
+  }
+
+  it('rejects a weight that would round to 0.000 g on storage', () => {
+    const result = CreateProductRequestSchema.safeParse(
+      makeCreateBody({ weightGramsPerUnit: '0.0004' }),
+    );
+    expect(result.success).toBe(false);
+    expect(issuePaths(result)).toContain('weightGramsPerUnit');
+  });
+
+  it('rejects a beverage whose per-serving THC would round so the unit THC no longer matches', () => {
+    const result = CreateProductRequestSchema.safeParse(
+      makeCreateBody({
+        productType: 'beverage',
+        weightGramsPerUnit: undefined,
+        thcMgPerServing: '3.3335',
+        servingCount: 2,
+        thcMgPerUnit: '6.667',
+      }),
+    );
+    expect(result.success).toBe(false);
+    expect(issuePaths(result)).toContain('thcMgPerServing');
+  });
+
+  it('rejects more than 7 integer digits (NUMERIC(10,3) overflow)', () => {
+    const result = CreateProductRequestSchema.safeParse(
+      makeCreateBody({ thcMgPerUnit: '10000000' }),
+    );
+    expect(issuePaths(result)).toContain('thcMgPerUnit');
+  });
+
+  it('accepts exactly 3 decimal places and integers', () => {
+    expect(
+      CreateProductRequestSchema.safeParse(
+        makeCreateBody({ thcMgPerUnit: '9999999.999', weightGramsPerUnit: '1' }),
+      ).success,
+    ).toBe(true);
+  });
+
+  it('applies the same precision rule to patches', () => {
+    const result = PatchProductRequestSchema.safeParse({ weightGramsPerUnit: '1.2345' });
+    expect(issuePaths(result)).toContain('weightGramsPerUnit');
+    expect(PatchProductRequestSchema.safeParse({ weightGramsPerUnit: '1.234' }).success).toBe(true);
+  });
+});

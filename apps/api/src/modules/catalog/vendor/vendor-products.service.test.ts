@@ -427,6 +427,22 @@ describe('VendorProductsService.patch', () => {
     await svc.patch(CTX, PRODUCT_ID, { productType: 'preroll' });
     expect(products.updateCalls[0]?.patch).toEqual({ productType: 'preroll' });
   });
+
+  it('lets a vendor retire an owned legacy 0 g flower without fixing its numbers', async () => {
+    const { svc, products } = makeService();
+    products.seed(makeProduct({ weightGramsPerUnit: '0.000' }));
+    await svc.patch(CTX, PRODUCT_ID, { isActive: false });
+    expect(products.updateCalls[0]?.patch).toEqual({ isActive: false });
+  });
+
+  it('refuses a rename that keeps an owned legacy 0 g flower live (422)', async () => {
+    const { svc, products } = makeService();
+    products.seed(makeProduct({ weightGramsPerUnit: '0.000' }));
+    await expect(svc.patch(CTX, PRODUCT_ID, { name: 'Renamed' })).rejects.toBeInstanceOf(
+      ValidationError,
+    );
+    expect(products.updateCalls).toEqual([]);
+  });
 });
 
 describe('VendorProductsService.patch — copy-on-write fork of a shared product', () => {

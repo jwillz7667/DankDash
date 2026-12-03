@@ -32,6 +32,24 @@ export const NUMERIC_STRING = z
   .string()
   .regex(/^-?\d+(\.\d+)?$/u, 'must be a decimal numeric string');
 
+/**
+ * Request-side decimal for a `products` potency/weight column, which are all
+ * NUMERIC(10,3): at most 7 integer digits and 3 decimal places. Catalog
+ * admission compares the request's decimals, so a value Postgres would round
+ * on storage must be refused up front, or the API and the migration 0027
+ * CHECKs disagree (audit H-1): '0.0004' g passes `> 0` but stores as 0.000,
+ * and a beverage of 3.3335 mg × 2 servings = 6.667 mg passes exact equality
+ * but stores as 3.334 × 2 = 6.668 ≠ 6.667. Both would be a raw 23514 (500).
+ * Rejecting extra precision (rather than silently rounding) keeps the stored
+ * potency exactly what the operator typed.
+ */
+export const PRODUCT_DECIMAL_STRING = z
+  .string()
+  .regex(
+    /^-?\d{1,7}(\.\d{1,3})?$/u,
+    'must be a decimal with at most 7 integer digits and 3 decimal places',
+  );
+
 export const ProductTypeSchema = z.enum([
   'flower',
   'preroll',

@@ -35,7 +35,7 @@ import { MN_BEVERAGE_LIMITS } from '@dankdash/compliance';
 import { Decimal } from 'decimal.js';
 import { createZodDto } from 'nestjs-zod';
 import { z } from 'zod';
-import { NUMERIC_STRING, ProductTypeSchema, StrainTypeSchema } from '../../dto/index.js';
+import { PRODUCT_DECIMAL_STRING, ProductTypeSchema, StrainTypeSchema } from '../../dto/index.js';
 import { refineProductAdmission } from '../../product-admission.js';
 
 const BEVERAGE_MAX_MG_PER_SERVING = MN_BEVERAGE_LIMITS.thcMgPerServingMax;
@@ -51,11 +51,11 @@ const ProductFields = {
   description: z.string().max(4000).nullable().optional(),
   productType: ProductTypeSchema,
   strainType: StrainTypeSchema.nullable().optional(),
-  thcMgPerUnit: NUMERIC_STRING,
-  cbdMgPerUnit: NUMERIC_STRING.optional(),
-  weightGramsPerUnit: NUMERIC_STRING.optional(),
+  thcMgPerUnit: PRODUCT_DECIMAL_STRING,
+  cbdMgPerUnit: PRODUCT_DECIMAL_STRING.optional(),
+  weightGramsPerUnit: PRODUCT_DECIMAL_STRING.optional(),
   servingCount: z.number().int().min(1).max(1000).nullable().optional(),
-  thcMgPerServing: NUMERIC_STRING.nullable().optional(),
+  thcMgPerServing: PRODUCT_DECIMAL_STRING.nullable().optional(),
   imageKeys: ImageKeys.optional(),
   effectsTags: Tags.optional(),
   flavorTags: Tags.optional(),
@@ -72,7 +72,7 @@ function beveragePotencyOk(input: {
   if (input.productType !== 'beverage') return true;
   if (input.thcMgPerServing === null || input.thcMgPerServing === undefined) return true;
   // A malformed value already carries its own field issue.
-  if (!NUMERIC_STRING.safeParse(input.thcMgPerServing).success) return true;
+  if (!PRODUCT_DECIMAL_STRING.safeParse(input.thcMgPerServing).success) return true;
   return new Decimal(input.thcMgPerServing).lessThanOrEqualTo(BEVERAGE_MAX_MG_PER_SERVING);
 }
 
@@ -94,12 +94,12 @@ export const CreateProductRequestSchema = z
     // the admission rules on input that is well-formed.
     const wellFormed =
       ProductTypeSchema.safeParse(body.productType).success &&
-      NUMERIC_STRING.safeParse(body.thcMgPerUnit).success &&
+      PRODUCT_DECIMAL_STRING.safeParse(body.thcMgPerUnit).success &&
       (body.weightGramsPerUnit === undefined ||
-        NUMERIC_STRING.safeParse(body.weightGramsPerUnit).success) &&
+        PRODUCT_DECIMAL_STRING.safeParse(body.weightGramsPerUnit).success) &&
       (body.thcMgPerServing === undefined ||
         body.thcMgPerServing === null ||
-        NUMERIC_STRING.safeParse(body.thcMgPerServing).success);
+        PRODUCT_DECIMAL_STRING.safeParse(body.thcMgPerServing).success);
     if (!wellFormed) return;
     refineProductAdmission(
       {

@@ -409,6 +409,10 @@ describe('AdminProductsService.patch', () => {
     expect((err as ValidationError).details['violations']).toEqual([
       expect.objectContaining({ reason: 'weight_not_positive', field: 'weightGramsPerUnit' }),
     ]);
+    // Same `issues[].path` shape a create's schema 422 carries.
+    expect((err as ValidationError).details['issues']).toEqual([
+      expect.objectContaining({ path: 'weightGramsPerUnit', code: 'custom' }),
+    ]);
     expect(rig.products.updateCalls).toEqual([]);
   });
 
@@ -482,6 +486,36 @@ describe('AdminProductsService.patch', () => {
     await rig.service.patch(PRODUCT_ID, { isActive: false });
 
     expect(rig.products.updateCalls[0]?.patch).toEqual({ isActive: false });
+  });
+
+  it('lets an operator rename a legacy inadmissible row that is already retired', async () => {
+    const rig = makeRig();
+    rig.products.seed(makeProduct({ weightGramsPerUnit: '0', isActive: false }));
+
+    await rig.service.patch(PRODUCT_ID, { name: 'Retired SKU' });
+
+    expect(rig.products.updateCalls).toHaveLength(1);
+  });
+
+  it('refuses a rename that keeps a legacy inadmissible row live (422, matches the DB CHECK)', async () => {
+    const rig = makeRig();
+    rig.products.seed(makeProduct({ weightGramsPerUnit: '0' }));
+
+    const err = await rig.service.patch(PRODUCT_ID, { name: 'Renamed' }).catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(ValidationError);
+    expect(rig.products.updateCalls).toEqual([]);
+  });
+
+  it('refuses reactivating a retired legacy inadmissible row until its numbers are fixed', async () => {
+    const rig = makeRig();
+    rig.products.seed(makeProduct({ weightGramsPerUnit: '0', isActive: false }));
+
+    await expect(rig.service.patch(PRODUCT_ID, { isActive: true })).rejects.toBeInstanceOf(
+      ValidationError,
+    );
+    await rig.service.patch(PRODUCT_ID, { isActive: true, weightGramsPerUnit: '3.500' });
+    expect(rig.products.updateCalls).toHaveLength(1);
   });
 });
 
