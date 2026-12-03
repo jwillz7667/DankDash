@@ -222,6 +222,7 @@ export class AuthController {
       cartId: claims.cartId,
       deliveryAddressId: claims.deliveryAddressId,
       driverTipCents: claims.driverTipCents,
+      userId: claims.userId,
     };
   }
 }

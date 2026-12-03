@@ -40,6 +40,7 @@ interface ExchangeBody {
   readonly cartId: string;
   readonly deliveryAddressId: string;
   readonly driverTipCents: number | null;
+  readonly userId: string;
 }
 interface ErrorBody {
   readonly error: { readonly code: string; readonly message: string };
@@ -128,6 +129,9 @@ describe('POST /v1/auth/checkout-handoff/exchange', () => {
     expect(body.tokenType).toBe('Bearer');
     expect(body.cartId).toBe(cart.id);
     expect(body.deliveryAddressId).toBe(ALICE_ADDRESS_ID);
+    // checkout-web compares this with its existing session's user before
+    // replacing the session cookie (L-9 login CSRF).
+    expect(body.userId).toBe(SEED_IDS.user.customer1);
     expect(body.expiresInSeconds).toBeGreaterThan(0);
     expect(body.accessToken.split('.')).toHaveLength(3);
 

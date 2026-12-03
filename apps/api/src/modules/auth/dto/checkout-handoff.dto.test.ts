@@ -10,6 +10,7 @@ import {
 
 const CART_ID = '01935f3d-0000-7000-8000-000000000020';
 const ADDRESS_ID = '01935f3d-0000-7000-8000-000000000060';
+const USER_ID = '01935f3d-0000-7000-8000-000000000001';
 
 describe('CheckoutHandoffRequestSchema', () => {
   it('accepts a request without a tip and with an in-range tip', () => {
@@ -43,6 +44,7 @@ describe('CheckoutHandoffExchangeResponseSchema', () => {
     expiresInSeconds: 900,
     cartId: CART_ID,
     deliveryAddressId: ADDRESS_ID,
+    userId: USER_ID,
   } as const;
 
   it('requires driverTipCents as an integer or null', () => {
@@ -53,5 +55,17 @@ describe('CheckoutHandoffExchangeResponseSchema', () => {
       CheckoutHandoffExchangeResponseSchema.safeParse({ ...base, driverTipCents: null }).success,
     ).toBe(true);
     expect(CheckoutHandoffExchangeResponseSchema.safeParse(base).success).toBe(false);
+  });
+
+  it('requires the exchanged user id (L-9: checkout-web confirms an account switch)', () => {
+    const { userId: _omitted, ...withoutUser } = { ...base, driverTipCents: null };
+    expect(CheckoutHandoffExchangeResponseSchema.safeParse(withoutUser).success).toBe(false);
+    expect(
+      CheckoutHandoffExchangeResponseSchema.safeParse({
+        ...base,
+        driverTipCents: null,
+        userId: 'not-a-uuid',
+      }).success,
+    ).toBe(false);
   });
 });

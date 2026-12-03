@@ -49,7 +49,7 @@ export type CheckoutHandoffResponse = z.infer<typeof CheckoutHandoffResponseSche
  *
  *   body     { handoff }   — the single-shot JWT from the iOS hand-off
  *   response { accessToken, tokenType, expiresInSeconds, cartId,
- *              deliveryAddressId, driverTipCents }
+ *              deliveryAddressId, driverTipCents, userId }
  *
  * checkout-web (the Apple §10.4 web surface) calls this server-side the
  * moment Safari opens `${CHECKOUT_BASE_URL}/checkout?handoff=<jwt>`. The
@@ -60,6 +60,12 @@ export type CheckoutHandoffResponse = z.infer<typeof CheckoutHandoffResponseSche
  * hand-off's `dankdash.checkout`, so the two surfaces never cross-validate —
  * which checkout-web then presents to `GET /v1/carts/:id` and
  * `POST /v1/carts/:id/checkout`.
+ *
+ * `userId` is the verified subject of the hand-off. checkout-web compares it
+ * with the user behind an existing `dd_checkout` session and asks the
+ * customer to confirm before switching accounts, so a crafted
+ * `?handoff=` link cannot silently sign a victim into an attacker's
+ * session (L-9, login CSRF).
  */
 export const CheckoutHandoffExchangeRequestSchema = z
   .object({
@@ -79,6 +85,8 @@ export const CheckoutHandoffExchangeResponseSchema = z
     deliveryAddressId: z.string().uuid(),
     /** The tip chosen in the app, or `null` when none was handed off. */
     driverTipCents: z.number().int().nullable(),
+    /** Verified subject of the hand-off token (the customer's user id). */
+    userId: z.string().uuid(),
   })
   .strict();
 export type CheckoutHandoffExchangeResponse = z.infer<typeof CheckoutHandoffExchangeResponseSchema>;
