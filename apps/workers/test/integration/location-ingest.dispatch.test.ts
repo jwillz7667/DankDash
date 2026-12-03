@@ -28,6 +28,7 @@ import {
 import { pino } from 'pino';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { writeLocationBatch } from '../../src/jobs/location-ingest/location-ingest.writer.js';
+import { createJobPool } from './job-pool.js';
 import type { LocationIngestItem } from '../../src/jobs/location-ingest/types.js';
 
 const LOGGER = pino({ level: 'silent' });
@@ -72,6 +73,7 @@ function idlePing(
 }
 
 let pool: Pool;
+let jobPool: Pool;
 let drivers: DriversRepository;
 let history: DriverLocationHistoryRepository;
 let driverId: string;
@@ -89,8 +91,10 @@ describe('location-ingest → dispatch (online-idle) integration', () => {
     });
     await seed({ db: pool.db, logger: LOGGER, truncate: true });
 
-    drivers = new DriversRepository(pool.db);
-    history = new DriverLocationHistoryRepository(pool.db);
+    // Writer and dispatch reads run as the production worker role.
+    jobPool = createJobPool();
+    drivers = new DriversRepository(jobPool.db);
+    history = new DriverLocationHistoryRepository(jobPool.db);
 
     const driver = await drivers.findByUserId(stableUuid('user', 'driver-1'));
     expect(driver).not.toBeNull();
@@ -101,6 +105,7 @@ describe('location-ingest → dispatch (online-idle) integration', () => {
   });
 
   afterAll(async () => {
+    await jobPool.close();
     await pool.close();
   });
 

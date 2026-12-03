@@ -61,6 +61,7 @@ import {
   installColumnProtection,
   retryPendingRefund,
   reverseFailedOrderPayment,
+  verifyDatabaseRole,
 } from '@dankdash/db';
 import { DEFAULT_SCORING_PARAMS } from '@dankdash/dispatch';
 import { EtaService, MapboxClient } from '@dankdash/eta';
@@ -146,7 +147,17 @@ async function main(): Promise<void> {
   await metricsServer.start();
   logger.info({ port: env.WORKERS_METRICS_PORT }, 'workers metrics listener up');
 
-  const pool = createPoolFromEnv(env, logger);
+  // Workers are trusted system work: sessions default to
+  // app.rls_context=system (migration 0035 denies tenant rows to a session
+  // with no context). The role check refuses an RLS-bypassing role in
+  // production/staging; owning the tables is expected here because the
+  // partition-maintenance job runs DDL (docs/runbooks/database-roles.md).
+  const pool = createPoolFromEnv(env, logger, { rlsContext: 'system' });
+  await verifyDatabaseRole(pool, {
+    production: env.NODE_ENV === 'production' || env.NODE_ENV === 'staging',
+    logger,
+    allowTableOwner: true,
+  });
   const dispensaries = new DispensariesRepository(pool.db);
   const ledger = new LedgerEntriesRepository(pool.db);
   const payouts = new PayoutsRepository(pool.db);

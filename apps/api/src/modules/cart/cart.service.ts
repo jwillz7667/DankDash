@@ -3,14 +3,16 @@
  *
  * Two structural decisions worth flagging up-front:
  *
- *   1. Cart rows are user-owned and NOT under RLS (the migration only
- *      attaches `app_vendor` policies to vendor-side tables). Authorization
- *      is therefore an application-layer scope check on every read/write:
- *      every method that takes a `cartId` pairs it with `userId` from the
- *      JWT in the WHERE clause. Cross-user access surfaces as 404 (not
- *      403) — same response shape for "cart does not exist" and "cart
- *      belongs to someone else" — so a probing call cannot distinguish
- *      the two.
+ *   1. Cart rows are user-owned. The primary guard is an application-layer
+ *      scope check on every read/write: every method that takes a `cartId`
+ *      pairs it with `userId` from the JWT in the WHERE clause. Cross-user
+ *      access surfaces as 404 (not 403) — same response shape for "cart
+ *      does not exist" and "cart belongs to someone else" — so a probing
+ *      call cannot distinguish the two. Defense in depth: `cart_items` is
+ *      under FORCEd RLS (migration 0035) and `DbRlsScopeInterceptor` runs
+ *      customer requests in the `user` scope, so a wrong filter still
+ *      cannot read or write another user's cart lines. `carts` itself has
+ *      no policy; the app-layer check is its only guard.
  *
  *   2. The service follows the listings module's ScopedReposFactory
  *      pattern: every multi-statement operation runs inside a tx, and

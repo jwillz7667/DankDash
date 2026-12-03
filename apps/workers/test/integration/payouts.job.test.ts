@@ -34,6 +34,7 @@ import { ExternalServiceError, PaymentError } from '@dankdash/types';
 import { pino } from 'pino';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { runPayoutJob, type PayoutJobDeps } from '../../src/jobs/payouts/payout.job.js';
+import { createJobPool } from './job-pool.js';
 
 const LOGGER = pino({ level: 'silent' });
 
@@ -73,6 +74,7 @@ class TestEnvNotSetError extends Error {
 }
 
 let pool: Pool;
+let jobPool: Pool;
 let deps: PayoutJobDeps;
 let aeropay: FakeAeropayPayoutsClient;
 let dispensaryId: string;
@@ -127,19 +129,25 @@ describe('runPayoutJob — unpaid-ledger integration', () => {
       prepare: false,
       slowQueryThresholdMs: 10_000,
     });
+    // The job itself runs as the production worker role (non-superuser
+    // schema owner, bound by FORCEd RLS) in the `system` context, exactly as
+    // apps/workers/src/main.ts wires it; `pool` (superuser) only builds and
+    // inspects fixtures.
+    jobPool = createJobPool();
     aeropay = new FakeAeropayPayoutsClient();
     deps = {
-      dispensaries: new DispensariesRepository(pool.db),
-      drivers: new DriversRepository(pool.db),
-      ledger: new LedgerEntriesRepository(pool.db),
-      payouts: new PayoutsRepository(pool.db),
-      claimPayout: (input) => claimUnpaidEntriesForPayout(pool.db, input),
+      dispensaries: new DispensariesRepository(jobPool.db),
+      drivers: new DriversRepository(jobPool.db),
+      ledger: new LedgerEntriesRepository(jobPool.db),
+      payouts: new PayoutsRepository(jobPool.db),
+      claimPayout: (input) => claimUnpaidEntriesForPayout(jobPool.db, input),
       aeropay,
       logger: LOGGER,
     };
   }, 120_000);
 
   afterAll(async () => {
+    await jobPool.close();
     await pool.close();
   });
 

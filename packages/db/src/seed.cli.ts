@@ -61,7 +61,7 @@ async function main(): Promise<number> {
   // Default true; opt out with DANKDASH_SEED_TRUNCATE=false for incremental dev use.
   const truncate = env.DANKDASH_SEED_TRUNCATE !== 'false';
 
-  const pool = createPool({ databaseUrl: env.DATABASE_URL, logger });
+  const pool = createPool({ databaseUrl: env.DATABASE_URL, logger, rlsContext: 'system' });
   try {
     logger.warn({ truncate }, 'seed: starting (DESTRUCTIVE — wipes domain tables)');
     const summary = await seed({ db: pool.db, logger, truncate });

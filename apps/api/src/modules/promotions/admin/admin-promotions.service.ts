@@ -1,9 +1,10 @@
 /**
  * Admin write-side service for platform-scoped promo codes — global coupons
  * funded by the platform (dispensary_id NULL). Same lifecycle as the vendor
- * surface, minus the tenant scoping: admins operate on the primary DB role
- * (no `app.current_dispensary_id`, no RLS), so reads/writes are filtered to
- * `scope = 'platform'` in the repo rather than by a dispensary GUC.
+ * surface, minus the tenant scoping: admin requests run in the `system` RLS
+ * context with no dispensary scope (`DbRlsScopeInterceptor`), so reads and
+ * writes are filtered to `scope = 'platform'` in the repo rather than by
+ * the dispensary GUC.
  *
  * Authorization is the controller's @Roles('admin','superadmin') gate; there
  * is no per-tenant role to narrow further.

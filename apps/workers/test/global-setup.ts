@@ -31,6 +31,16 @@ export default async function (): Promise<() => Promise<void>> {
     redisContainer === undefined
       ? (externalRedis ?? '')
       : `redis://${redisContainer.getHost()}:${String(redisContainer.getMappedPort(6379))}`;
+  // Production role layout (docs/runbooks/database-roles.md): the owner
+  // role takes every schema object (NOSUPERUSER NOBYPASSRLS, so FORCEd RLS
+  // binds it) and is what job code under test connects as, with the
+  // workers' `system` context (test/integration/job-pool.ts). The app role
+  // is created after it so it gets the runbook's default privileges on
+  // objects the owner creates later (rolled-over partitions).
+  const ownerRole = await db.createOwnerRole();
+  process.env['TEST_OWNER_DATABASE_URL'] = ownerRole.connectionString;
+  const appRole = await db.createAppRole();
+  process.env['TEST_APP_DATABASE_URL'] = appRole.connectionString;
   return async () => {
     await Promise.all([
       testDb !== undefined ? testDb.stop() : Promise.resolve(),

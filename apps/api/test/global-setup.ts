@@ -60,7 +60,14 @@ export default async function (): Promise<() => Promise<void>> {
   testDb = db;
   redis = redisContainer;
 
-  process.env['DATABASE_URL'] = db.connectionString;
+  // The app under test connects as a role with exactly the production
+  // `dankdash_app` privileges (NOSUPERUSER NOBYPASSRLS, DML only, not the
+  // table owner), so every request in the suite runs with the row-level
+  // security policies of migration 0035 enforced. Fixture helpers
+  // (seed/truncate in test/integration/db.ts) keep the superuser URL.
+  const appRole = await db.createAppRole();
+  process.env['DATABASE_URL'] = appRole.connectionString;
+  process.env['TEST_APP_DATABASE_URL'] = appRole.connectionString;
   process.env['TEST_DATABASE_URL'] = db.connectionString;
   process.env['REDIS_URL'] =
     redisContainer === undefined

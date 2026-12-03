@@ -484,3 +484,57 @@ hasher })` from `@dankdash/db` at boot (the API's `EncryptionModule` and workers
   additionally scrubs addresses, payment-method bank linkage, KYC provider ref and session
   IP/user agent, and deletes push tokens. Clients still call `DELETE /v1/me/push-tokens/:id` on
   sign-out as before; deletion makes that call unnecessary afterwards but harmless.
+
+## Row-level security (owner: rls, migration 0035)
+
+- Every pool states its RLS default. `createPoolFromEnv(env, logger, { rlsContext })` now takes a
+  required third argument; API, workers, realtime, seed and the migration runner pass
+  `rlsContext: 'system'`. `createPool({ rlsContext })` defaults to `'none'`, and a session with no
+  context sees **no** rows of the RLS tables (fail closed). Any new process or script that reads
+  tenant tables must pass `'system'` or run its work inside `withRlsScope(...)`.
+- RLS tables (all `FORCE ROW LEVEL SECURITY`, policies apply to every role): `orders`,
+  `order_items`, `cart_items`, `dispensary_listings`, `dispensary_staff`, `payouts`,
+  `payment_transactions`, `promo_codes`, `promo_redemptions`. A migration adding tenant data
+  adds its own policy using `public.dankdash_rls_dispensary_row(<dispensary uuid>)` or
+  `public.dankdash_rls_order_row(<order uuid>)` and FORCEs RLS.
+- GUCs (transaction-local, written only by `@dankdash/db`): `app.rls_context` in
+  `system | vendor | user`; `app.current_dispensary_id` (when set, binds every dispensary-owned
+  row whatever the context); `app.current_user_id` (when set, binds `cart_items`).
+- The API sets the scope per request in `DbRlsScopeInterceptor` (global, registered by
+  `DrizzleModule`): vendor routes run in `vendor` scope for the `X-Dispensary-Id` dispensary,
+  other authenticated non-admin principals in `user` scope, admins/public on the `system`
+  default. Services do not set GUCs themselves; a service that wants its own guarantee wraps its
+  work in `withRlsScope(...)` (VendorListingsService and VendorPromotionsService do), never
+  `set_config`.
+- Coverage boundary (review decision, option (b)): the API pool defaults to `system`, so guards,
+  admin/public/webhook routes, non-http contexts and non-request work get no database-tier
+  isolation. The `user` scope narrows only `cart_items`; customer and driver access to `orders`,
+  `order_items`, `payment_transactions` and `payouts` relies on the app-layer filters alone.
+  Full database-tier isolation applies to vendor routes. `rls.enforcement.test.ts` pins both
+  sides; a change to either must update this entry and the runbook's "What RLS covers".
+- Deviation from the work-package brief (request-scoped transaction): scopes are request-scoped
+  but transactions are not. Inside a scope each statement, or each `db.transaction`, runs in its
+  own transaction that starts with `SET LOCAL`. One transaction per request would move existing
+  commit points (e.g. a refund marked `failed` before a `PaymentError` would roll back with the
+  error, and `OrderTransitionedEvent` would fire before its order commits).
+- Pool cost of the deviation above: inside a scope each statement takes a pooled connection to
+  itself for one pipelined round trip, so a request that fans out with `Promise.all` holds one
+  connection per concurrent query. The runbook ("Pool sizing") sets `DATABASE_POOL_SIZE=20` for
+  the API at cutover and asks for a staging load test of the vendor portal first.
+- Production and staging refuse to boot as a SUPERUSER or BYPASSRLS role
+  (`DATABASE_ROLE_UNSAFE`). Deliberate deviation from the brief, which named production only:
+  staging runs the production role layout so a misprovisioned role fails there first. The
+  runbook therefore provisions staging before the release reaches it.
+- The boot check's `ownsTenantTables` is true when the role owns, or is a member of the owner of,
+  any table in `RLS_ENFORCED_TABLES` (`pg_has_role(..., 'MEMBER')`). A migration that FORCEs RLS
+  on a new table adds it to that list.
+- Release: role setup, ownership transfer and grants can go out early, but the switch of
+  `DATABASE_URL` to `dankdash_app` / `dankdash_owner` ships in the same deploy as the 0035 release
+  (a pre-0035 release on `dankdash_app` matches no policy and sees nothing). Rollback to a
+  pre-0035 release points the services back at `postgres` first. Procedure:
+  `docs/runbooks/database-roles.md`.
+- Tests: the `apps/api` suite runs the app as a role from `TestDatabase.createAppRole()`
+  (`dankdash_app` privileges). Every `apps/workers` integration suite runs job code as a role
+  from `TestDatabase.createOwnerRole()` (the runbook's owner layout, built by
+  `ownerRoleProvisioningStatements`) in the `system` context. Fixtures keep the superuser
+  `TEST_DATABASE_URL`.

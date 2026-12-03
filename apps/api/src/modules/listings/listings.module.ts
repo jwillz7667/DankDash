@@ -4,15 +4,13 @@
  * Owns dispensary-scoped pricing and inventory rows that bind a global
  * product to a specific dispensary at a specific price with a specific
  * quantity-on-hand. The vendor surface (list/create/patch/delete the
- * dispensary's own listings) is RLS-scoped via `SET LOCAL
- * app.current_dispensary_id` inside each operation's transaction, so a
- * future Phase that swaps the vendor surface onto an `app_vendor`
- * connection pool picks up RLS without touching the service. In the
- * current single-role deployment the application-layer
- * `WHERE dispensary_id = ?` in each repo method is the primary guard,
- * and cross-dispensary access surfaces as 404 (not 403) so a probing
- * call cannot distinguish "this listing does not exist" from "this
- * listing belongs to another vendor".
+ * dispensary's own listings) runs in the `vendor` RLS scope for the
+ * caller's dispensary (`DbRlsScopeInterceptor`, migration 0035), so the
+ * FORCEd policy on `dispensary_listings` contains a wrong repo filter. The
+ * application-layer `WHERE dispensary_id = ?` in each repo method is still
+ * the primary guard, and cross-dispensary access surfaces as 404 (not 403)
+ * so a probing call cannot distinguish "this listing does not exist" from
+ * "this listing belongs to another vendor".
  *
  * AuthModule is imported so RolesGuard is available for the vendor
  * controller's @UseGuards(RolesGuard); DispensariesModule is imported so

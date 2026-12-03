@@ -21,14 +21,13 @@
  * and the date arithmetic has a single home that can be unit-tested
  * without a database.
  *
- * No RLS scope wrapper here — the payouts query is read-only and the
- * application-level `WHERE recipient_id = ctx.dispensaryId` predicate is
- * the primary guard. Cross-dispensary access surfaces as 404 so a
+ * The application-level `WHERE recipient_id = ctx.dispensaryId` predicate
+ * is the primary guard. Cross-dispensary access surfaces as 404 so a
  * probing call cannot distinguish "this payout does not exist" from
- * "this payout belongs to another vendor". A future Phase that swaps
- * the vendor surface onto an `app_vendor` connection pool can mirror
- * the `withScope` pattern from VendorListingsService without changing
- * this service.
+ * "this payout belongs to another vendor". Defense in depth comes from
+ * `DbRlsScopeInterceptor`: vendor requests run in the `vendor` RLS scope
+ * for their dispensary (migration 0035), so the FORCEd policy on `payouts`
+ * hides every other dispensary's rows without any wrapper in this service.
  */
 import {
   OrdersRepository,

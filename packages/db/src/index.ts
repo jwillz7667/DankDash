@@ -8,11 +8,36 @@ export { sql } from 'drizzle-orm';
 export {
   createPool,
   createPoolFromEnv,
+  type CreatePoolFromEnvOptions,
   type CreatePoolOptions,
   type Database,
   type Pool,
   type Schema,
 } from './client.js';
+export {
+  currentRlsScope,
+  RLS_CONTEXT_GUC,
+  RLS_DISPENSARY_GUC,
+  RLS_ENFORCED_TABLES,
+  RLS_USER_GUC,
+  RlsScopeError,
+  rlsScopeStatements,
+  runInRlsScope,
+  withRlsScope,
+  type PoolRlsContext,
+  type RlsScope,
+} from './rls.js';
+export {
+  appDefaultPrivilegeStatements,
+  appRoleProvisioningStatements,
+  assessDatabaseRole,
+  DatabaseRoleUnsafeError,
+  ownerRoleProvisioningStatements,
+  readDatabaseRoleFacts,
+  verifyDatabaseRole,
+  type DatabaseRoleFacts,
+  type VerifyDatabaseRoleOptions,
+} from './db-role.js';
 export {
   defaultMigrationsDir,
   getMigrationStatus,

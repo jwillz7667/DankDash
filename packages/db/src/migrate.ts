@@ -17,10 +17,11 @@ import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import postgres, { type Sql } from 'postgres';
+import { RLS_CONTEXT_GUC } from './rls.js';
 import type { Logger } from 'pino';
 
 const STATEMENT_BREAKPOINT = '--> statement-breakpoint';
-const MIGRATIONS_TABLE = 'dankdash_schema_migrations';
+export const MIGRATIONS_TABLE = 'dankdash_schema_migrations';
 
 /**
  * Stable cluster-wide mutex key, passed to pg_try_advisory_lock(bigint).
@@ -173,6 +174,10 @@ function makeConnection(databaseUrl: string): Sql {
   return postgres(databaseUrl, {
     max: 1,
     prepare: false,
+    // Migrations are trusted system work. FORCE ROW LEVEL SECURITY (0035)
+    // binds the table owner too, so a data backfill run by a non-superuser
+    // owner would otherwise see no tenant rows at all.
+    connection: { [RLS_CONTEXT_GUC]: 'system' },
     onnotice: () => {
       /* swallow "already exists" notices from IF NOT EXISTS DDL */
     },

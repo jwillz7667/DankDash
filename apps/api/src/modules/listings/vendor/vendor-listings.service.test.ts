@@ -35,6 +35,19 @@
  */
 import assert from 'node:assert/strict';
 import { ConflictError, NotFoundError, ValidationError } from '@dankdash/types';
+import {
+  currentRlsScope,
+  type RlsScope,
+  type Database,
+  type DispensaryListing,
+  type DispensaryListingsRepository,
+  type NewDispensaryListing,
+  type NewProduct,
+  type Product,
+  type ProductCategoriesRepository,
+  type ProductCategory,
+  type ProductsRepository,
+} from '@dankdash/db';
 import { describe, expect, it } from 'vitest';
 import { MemoryCatalogCacheStore } from '../../catalog-cache/catalog-cache-store.js';
 import { CatalogCacheService } from '../../catalog-cache/catalog-cache.service.js';
@@ -48,17 +61,6 @@ import {
 } from './vendor-listings.service.js';
 import type { CreateMenuItemRequest, PatchListingRequest } from './dto/index.js';
 import type { VendorContext } from './vendor-context.types.js';
-import type {
-  Database,
-  DispensaryListing,
-  DispensaryListingsRepository,
-  NewDispensaryListing,
-  NewProduct,
-  Product,
-  ProductCategoriesRepository,
-  ProductCategory,
-  ProductsRepository,
-} from '@dankdash/db';
 
 const DISPENSARY_ID = '01935f3d-0000-7000-8000-000000000010';
 const OTHER_DISPENSARY_ID = '01935f3d-0000-7000-8000-0000000000ff';
@@ -348,9 +350,8 @@ class FakeCategoriesRepo implements Pick<ProductCategoriesRepository, 'findById'
 
 /**
  * Test rig — fakes the only `Database` method the service uses
- * (`transaction(fn)`), invokes the callback with a `tx` whose
- * `.execute()` is a no-op so the `set_config(...)` SQL does not blow
- * up, and threads the in-memory FakeListingsRepo + FakeProductsRepo
+ * (`transaction(fn)`), records the RLS scope active when each transaction
+ * opens, and threads the in-memory FakeListingsRepo + FakeProductsRepo
  * through the scoped-repo factory.
  */
 interface Rig {
@@ -359,6 +360,7 @@ interface Rig {
   readonly products: FakeProductsRepo;
   readonly categories: FakeCategoriesRepo;
   readonly storage: InMemoryImageStore;
+  readonly txScopes: (RlsScope | undefined)[];
 }
 
 function makeRig(): Rig {
@@ -368,11 +370,13 @@ function makeRig(): Rig {
   // Seed the default category so happy-path createWithProduct tests pass the
   // FK pre-flight; the "missing category" test uses a different id.
   categories.seed(CATEGORY_ID);
-  const tx = {
-    execute: (): Promise<unknown> => Promise.resolve(undefined),
-  };
+  const tx = {};
+  const txScopes: (RlsScope | undefined)[] = [];
   const fakeDb = {
-    transaction: <T>(fn: (tx: unknown) => Promise<T>): Promise<T> => fn(tx),
+    transaction: <T>(fn: (tx: unknown) => Promise<T>): Promise<T> => {
+      txScopes.push(currentRlsScope());
+      return fn(tx);
+    },
   } as unknown as Database;
   const reposFor: ScopedReposFactory = (): ScopedRepos => ({
     listings: listings as unknown as DispensaryListingsRepository,
@@ -387,8 +391,19 @@ function makeRig(): Rig {
     categories as unknown as ProductCategoriesRepository,
     new UploadedImageKeysService(storage.asR2Storage()),
   );
-  return { service, listings, products, categories, storage };
+  return { service, listings, products, categories, storage, txScopes };
 }
+
+describe('VendorListingsService RLS scope', () => {
+  it('opens every transaction under the vendor scope of the caller dispensary', async () => {
+    const rig = makeRig();
+    rig.listings.seed(makeListing());
+
+    await rig.service.list(CTX);
+
+    expect(rig.txScopes).toEqual([{ kind: 'vendor', dispensaryId: DISPENSARY_ID }]);
+  });
+});
 
 describe('VendorListingsService.list', () => {
   it('returns all rows for the dispensary, sorted updated-then-created desc', async () => {

@@ -16,7 +16,7 @@
 /* eslint-disable import/order */
 import { realtimeOtelHandle } from './tracing.js';
 import { createLogger } from '@dankdash/config';
-import { createPool } from '@dankdash/db';
+import { createPool, verifyDatabaseRole } from '@dankdash/db';
 import { loadRealtimeEnv } from './env.js';
 import { buildServer } from './server.js';
 /* eslint-enable import/order */
@@ -36,6 +36,13 @@ async function bootstrap(): Promise<void> {
     logger,
     maxConnections: env.DATABASE_POOL_SIZE,
     slowQueryThresholdMs: env.DATABASE_SLOW_QUERY_MS,
+    // Room authorization reads tenant rows on behalf of the server, so the
+    // sessions run in the system RLS context (migration 0035).
+    rlsContext: 'system',
+  });
+  await verifyDatabaseRole(pool, {
+    production: env.NODE_ENV === 'production' || env.NODE_ENV === 'staging',
+    logger,
   });
 
   const server = await buildServer({ env, pool, logger });

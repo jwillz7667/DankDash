@@ -23,6 +23,11 @@ import { PostgreSqlContainer, type StartedPostgreSqlContainer } from '@testconta
 import { pino, type Logger } from 'pino';
 import { truncateIncludingAppendOnly } from '../append-only.js';
 import { createPool, type Pool } from '../client.js';
+import {
+  appDefaultPrivilegeStatements,
+  appRoleProvisioningStatements,
+  ownerRoleProvisioningStatements,
+} from '../db-role.js';
 import { runMigrations } from '../migrate.js';
 
 const DEFAULT_IMAGE = 'postgis/postgis:16-3.4';
@@ -72,8 +77,31 @@ export interface TestDatabase {
    * paying the container-boot cost again.
    */
   readonly truncateAll: () => Promise<void>;
+  /**
+   * Create a LOGIN role with exactly the production `dankdash_app`
+   * privileges (NOSUPERUSER NOBYPASSRLS, DML only, not the table owner) and
+   * return a connection string for it. Queries over that connection are
+   * subject to every row-level-security policy, unlike the superuser `pool`
+   * above. The role is dropped by `stop()`.
+   */
+  readonly createAppRole: () => Promise<AppRoleConnection>;
+  /**
+   * Create a LOGIN role with the production `dankdash_owner` layout
+   * (NOSUPERUSER NOBYPASSRLS) and transfer every application object in
+   * `public` to it, exactly as docs/runbooks/database-roles.md step A1 does.
+   * FORCEd row-level security binds it; it keeps the DDL rights the workers'
+   * partition jobs need. App roles created afterwards get the runbook's
+   * default privileges on objects this role creates later. Ownership goes
+   * back to the connecting superuser on `stop()`, and the role is dropped.
+   */
+  readonly createOwnerRole: () => Promise<AppRoleConnection>;
   /** Tear down: close the pool, then stop and remove the container. */
   readonly stop: () => Promise<void>;
+}
+
+export interface AppRoleConnection {
+  readonly roleName: string;
+  readonly connectionString: string;
 }
 
 function silentLogger(): Logger {
@@ -220,11 +248,68 @@ export async function setupTestDb(opts: SetupTestDbOptions = {}): Promise<TestDa
     );
   }
 
+  const appRoles: string[] = [];
+  const ownerRoles: string[] = [];
+
+  function roleUrl(roleName: string, password: string): string {
+    const url = new URL(connectionString);
+    url.username = roleName;
+    url.password = password;
+    return url.toString();
+  }
+
+  async function createAppRole(): Promise<AppRoleConnection> {
+    // Roles are cluster-wide and the external-server mode shares one server
+    // between concurrent runs, so the name is unique per call.
+    const roleName = `dankdash_app_${randomBytes(6).toString('hex')}`;
+    const password = randomBytes(18).toString('hex');
+    for (const statement of appRoleProvisioningStatements(roleName, password)) {
+      await pool.sql.unsafe(statement);
+    }
+    appRoles.push(roleName);
+    for (const owner of ownerRoles) {
+      for (const statement of appDefaultPrivilegeStatements(owner, roleName)) {
+        await pool.sql.unsafe(statement);
+      }
+    }
+    return { roleName, connectionString: roleUrl(roleName, password) };
+  }
+
+  async function createOwnerRole(): Promise<AppRoleConnection> {
+    const roleName = `dankdash_owner_${randomBytes(6).toString('hex')}`;
+    const password = randomBytes(18).toString('hex');
+    for (const statement of ownerRoleProvisioningStatements(roleName, password)) {
+      await pool.sql.unsafe(statement);
+    }
+    ownerRoles.push(roleName);
+    return { roleName, connectionString: roleUrl(roleName, password) };
+  }
+
+  async function dropAppRoles(): Promise<void> {
+    for (const roleName of appRoles.splice(0)) {
+      // DROP OWNED revokes the role's grants in this database; with no
+      // remaining dependencies the cluster-wide DROP ROLE then succeeds.
+      await pool.sql.unsafe(`DROP OWNED BY "${roleName}"`);
+      await pool.sql.unsafe(`DROP ROLE IF EXISTS "${roleName}"`);
+    }
+    for (const roleName of ownerRoles.splice(0)) {
+      // Hand the schema back to the connecting superuser first so DROP
+      // OWNED only clears grants and default privileges, never the tables.
+      await pool.sql.unsafe(`REASSIGN OWNED BY "${roleName}" TO CURRENT_USER`);
+      await pool.sql.unsafe(`DROP OWNED BY "${roleName}"`);
+      await pool.sql.unsafe(`DROP ROLE IF EXISTS "${roleName}"`);
+    }
+  }
+
   async function stop(): Promise<void> {
     try {
-      await pool.close();
+      await dropAppRoles();
     } finally {
-      await server.dispose();
+      try {
+        await pool.close();
+      } finally {
+        await server.dispose();
+      }
     }
   }
 
@@ -235,6 +320,8 @@ export async function setupTestDb(opts: SetupTestDbOptions = {}): Promise<TestDa
     connectionString,
     applyMigrations,
     truncateAll,
+    createAppRole,
+    createOwnerRole,
     stop,
   };
 }
