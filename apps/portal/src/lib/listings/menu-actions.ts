@@ -24,5 +24,6 @@ export interface VendorMenuActions extends VendorListingActions {
   readonly patchProduct: (id: string, patch: PatchVendorProductInput) => Promise<VendorProduct>;
   readonly requestProductImageUpload: (
     contentType: UploadableImageType,
+    contentLength: number,
   ) => Promise<ImageUploadTicket>;
 }

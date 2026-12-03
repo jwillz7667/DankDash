@@ -183,7 +183,7 @@ describe('isUploadableListingImageType', () => {
 });
 
 describe('requestListingImageUpload', () => {
-  it('POSTs the content type to /v1/vendor/listings/image-uploads and returns the ticket', async () => {
+  it('POSTs the content type and length to /v1/vendor/listings/image-uploads and returns the ticket', async () => {
     const ticket: ListingImageUploadTicket = {
       uploadUrl: 'https://account.r2.cloudflarestorage.com/dankdash?X-Amz-Signature=abc',
       method: 'PUT',
@@ -193,7 +193,7 @@ describe('requestListingImageUpload', () => {
     };
     const { client, captured } = newClient(() => buildResponse(201, ticket));
 
-    const result = await requestListingImageUpload(client, 'image/jpeg');
+    const result = await requestListingImageUpload(client, 'image/jpeg', 2048);
 
     expect(result).toEqual(ticket);
     const req = captured[0];
@@ -202,8 +202,10 @@ describe('requestListingImageUpload', () => {
     expect(req?.method).toBe('POST');
     expect(req?.url).toBe('https://api.test/v1/vendor/listings/image-uploads');
     expect(req?.headers['X-Dispensary-Id']).toBe(DISPENSARY_ID);
+    // contentLength is required by the API (L-16): it is signed into the PUT.
     expect(req?.body !== null && req?.body !== undefined && JSON.parse(req.body)).toEqual({
       contentType: 'image/jpeg',
+      contentLength: 2048,
     });
   });
 });

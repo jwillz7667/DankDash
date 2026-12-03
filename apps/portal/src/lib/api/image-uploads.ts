@@ -18,6 +18,14 @@ export const UPLOADABLE_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp'] 
 
 export type UploadableImageType = (typeof UPLOADABLE_IMAGE_TYPES)[number];
 
+/**
+ * Largest image the API will presign, mirroring `MAX_IMAGE_BYTES` in
+ * `apps/api/src/modules/listings/vendor/dto/image-upload.dto.ts`. The ticket
+ * request carries the exact `contentLength` (`file.size`), which the API
+ * signs into the PUT so storage refuses any other body size (audit L-16).
+ */
+export const MAX_UPLOADABLE_IMAGE_BYTES = 5 * 1024 * 1024;
+
 export function isUploadableImageType(value: string): value is UploadableImageType {
   return (UPLOADABLE_IMAGE_TYPES as readonly string[]).includes(value);
 }

@@ -138,9 +138,10 @@ export async function patchVendorSettings(
 export async function requestBrandImageUpload(
   client: ApiClient,
   contentType: UploadableImageType,
+  contentLength: number,
 ): Promise<ImageUploadTicket> {
   return client.request<ImageUploadTicket>('/v1/vendor/settings/image-uploads', {
     method: 'POST',
-    body: { contentType },
+    body: { contentType, contentLength },
   });
 }

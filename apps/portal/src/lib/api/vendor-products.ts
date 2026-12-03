@@ -141,9 +141,10 @@ export async function deleteVendorProduct(client: ApiClient, productId: string):
 export async function requestProductImageUpload(
   client: ApiClient,
   contentType: UploadableImageType,
+  contentLength: number,
 ): Promise<ImageUploadTicket> {
   return client.request<ImageUploadTicket>('/v1/vendor/products/image-uploads', {
     method: 'POST',
-    body: { contentType },
+    body: { contentType, contentLength },
   });
 }

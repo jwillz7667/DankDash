@@ -17,7 +17,10 @@ export interface VendorProductActions {
   readonly create: (input: CreateVendorProductInput) => Promise<VendorProduct>;
   readonly patch: (id: string, input: PatchVendorProductInput) => Promise<VendorProduct>;
   readonly remove: (id: string) => Promise<void>;
-  readonly requestImageUpload: (contentType: UploadableImageType) => Promise<ImageUploadTicket>;
+  readonly requestImageUpload: (
+    contentType: UploadableImageType,
+    contentLength: number,
+  ) => Promise<ImageUploadTicket>;
 }
 
 export type { ProductCategory };

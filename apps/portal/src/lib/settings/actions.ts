@@ -19,7 +19,11 @@
  * `actions-errors.ts`.
  */
 import { MANAGER_STAFF_ROLES, parseActionInput, vendorActionClient } from '../actions/guard.js';
-import { ImageContentTypeSchema, PatchVendorSettingsInputSchema } from '../actions/schemas.js';
+import {
+  ImageContentLengthSchema,
+  ImageContentTypeSchema,
+  PatchVendorSettingsInputSchema,
+} from '../actions/schemas.js';
 import {
   getVendorSettings,
   patchVendorSettings,
@@ -53,9 +57,11 @@ export async function patchVendorSettingsAction(
 
 export async function requestBrandImageUploadAction(
   contentType: UploadableImageType,
+  contentLength: number,
 ): Promise<ImageUploadTicket> {
   return requestBrandImageUpload(
     await authedClient(),
     parseActionInput(ImageContentTypeSchema, contentType, 'contentType'),
+    parseActionInput(ImageContentLengthSchema, contentLength, 'contentLength'),
   );
 }

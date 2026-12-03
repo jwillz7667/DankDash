@@ -17,6 +17,7 @@ import { ImagePlus, Loader2, Trash2 } from 'lucide-react';
 import { useCallback, useRef, useState, type ChangeEvent, type ReactNode } from 'react';
 import {
   isUploadableImageType,
+  MAX_UPLOADABLE_IMAGE_BYTES,
   uploadImageToStorage,
   type ImageUploadTicket,
   type UploadableImageType,
@@ -25,7 +26,7 @@ import { listingImageUrl } from '../../lib/listings/images.js';
 import { Button } from '../ui/button.js';
 import { Label } from '../ui/label.js';
 
-const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const MAX_IMAGE_BYTES = MAX_UPLOADABLE_IMAGE_BYTES;
 const DEFAULT_MAX_IMAGES = 10;
 const ACCEPT_ATTR = 'image/jpeg,image/png,image/webp';
 
@@ -34,7 +35,10 @@ export interface ImageUploadFieldProps {
   readonly helpText?: string;
   readonly imageKeys: readonly string[];
   readonly onChange: (next: readonly string[]) => void;
-  readonly requestUpload: (contentType: UploadableImageType) => Promise<ImageUploadTicket>;
+  readonly requestUpload: (
+    contentType: UploadableImageType,
+    contentLength: number,
+  ) => Promise<ImageUploadTicket>;
   readonly imageBaseUrl?: string;
   readonly disabled?: boolean;
   readonly max?: number;
@@ -83,7 +87,7 @@ export function ImageUploadField({
       setUploading(true);
       setError(null);
       try {
-        const ticket = await requestUpload(file.type);
+        const ticket = await requestUpload(file.type, file.size);
         const upload = uploadToStorage ?? uploadImageToStorage;
         const key = await upload(ticket, file);
         onChange([...imageKeys, key]);

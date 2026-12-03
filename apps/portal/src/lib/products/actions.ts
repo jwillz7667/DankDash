@@ -11,6 +11,7 @@ import { parseActionInput, vendorActionClient } from '../actions/guard.js';
 import {
   CreateVendorProductInputSchema,
   IdSchema,
+  ImageContentLengthSchema,
   ImageContentTypeSchema,
   PatchVendorProductInputSchema,
 } from '../actions/schemas.js';
@@ -70,9 +71,11 @@ export async function deleteVendorProductAction(id: string): Promise<void> {
 
 export async function requestProductImageUploadAction(
   contentType: UploadableImageType,
+  contentLength: number,
 ): Promise<ImageUploadTicket> {
   return requestProductImageUpload(
     await authedClient(),
     parseActionInput(ImageContentTypeSchema, contentType, 'contentType'),
+    parseActionInput(ImageContentLengthSchema, contentLength, 'contentLength'),
   );
 }

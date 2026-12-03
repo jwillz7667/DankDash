@@ -43,7 +43,7 @@ describe('ImageUploadField', () => {
     fireEvent.change(screen.getByTestId('photos-file-input'), { target: { files: [file] } });
 
     await waitFor(() => {
-      expect(requestUpload).toHaveBeenCalledWith('image/jpeg');
+      expect(requestUpload).toHaveBeenCalledWith('image/jpeg', file.size);
     });
     expect(uploadToStorage).toHaveBeenCalledOnce();
     expect(onChange).toHaveBeenCalledWith([TICKET.objectKey]);

@@ -27,7 +27,11 @@ import {
   type ReactNode,
   type SyntheticEvent,
 } from 'react';
-import { isUploadableImageType, uploadImageToStorage } from '../../lib/api/image-uploads.js';
+import {
+  isUploadableImageType,
+  MAX_UPLOADABLE_IMAGE_BYTES,
+  uploadImageToStorage,
+} from '../../lib/api/image-uploads.js';
 import { listingImageUrl } from '../../lib/listings/images.js';
 import { Button } from '../ui/button.js';
 import { Card, CardBody, CardHeader, CardSubtitle, CardTitle } from '../ui/card.js';
@@ -37,7 +41,7 @@ import type { VendorSettings } from '../../lib/api/vendor-settings.js';
 import type { VendorSettingsActions } from '../../lib/settings/settings-actions.js';
 
 /** Mirror the server's 5 MiB presigned-policy ceiling so we fail fast with a clear message. */
-const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const MAX_IMAGE_BYTES = MAX_UPLOADABLE_IMAGE_BYTES;
 
 const ACCEPT_ATTR = 'image/jpeg,image/png,image/webp';
 
@@ -121,7 +125,9 @@ export function BrandCard({
           </div>
           <div>
             <CardTitle>Brand</CardTitle>
-            <CardSubtitle>The images and color the consumer app uses for your storefront.</CardSubtitle>
+            <CardSubtitle>
+              The images and color the consumer app uses for your storefront.
+            </CardSubtitle>
           </div>
         </div>
       </CardHeader>
@@ -287,7 +293,7 @@ function BrandImageField({
       onBusyChange(true);
       setError(null);
       try {
-        const ticket = await requestImageUpload(file.type);
+        const ticket = await requestImageUpload(file.type, file.size);
         const upload = uploadToStorage ?? uploadImageToStorage;
         const key = await upload(ticket, file);
         const updated = await patchKey(key);

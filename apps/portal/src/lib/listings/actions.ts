@@ -20,6 +20,7 @@ import { parseActionInput, vendorActionClient } from '../actions/guard.js';
 import {
   CreateMenuItemInputSchema,
   IdSchema,
+  ImageContentLengthSchema,
   ImageContentTypeSchema,
   PatchVendorListingInputSchema,
 } from '../actions/schemas.js';
@@ -76,10 +77,12 @@ export async function triggerVendorListingsSyncAction(): Promise<SyncVendorListi
 
 export async function requestListingImageUploadAction(
   contentType: UploadableListingImageType,
+  contentLength: number,
 ): Promise<ListingImageUploadTicket> {
   return requestListingImageUpload(
     await authedClient(),
     parseActionInput(ImageContentTypeSchema, contentType, 'contentType'),
+    parseActionInput(ImageContentLengthSchema, contentLength, 'contentLength'),
   );
 }
 

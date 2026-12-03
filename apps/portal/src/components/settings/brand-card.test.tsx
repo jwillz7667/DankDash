@@ -152,7 +152,7 @@ describe('BrandCard — image fields', () => {
     await waitFor(() => {
       expect(onPatch).toHaveBeenCalledWith({ heroImageKey: newKey });
     });
-    expect(requestImageUpload).toHaveBeenCalledWith('image/jpeg');
+    expect(requestImageUpload).toHaveBeenCalledWith('image/jpeg', file.size);
     expect(uploadToStorage).toHaveBeenCalledWith(ticketFor(newKey), file);
     expect(onPatched).toHaveBeenCalledOnce();
   });

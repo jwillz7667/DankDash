@@ -17,5 +17,8 @@ export interface VendorSettingsActions {
    * caller uploads the bytes directly to R2, then `patch`es the returned
    * object key onto `heroImageKey` / `logoImageKey`.
    */
-  readonly requestImageUpload: (contentType: UploadableImageType) => Promise<ImageUploadTicket>;
+  readonly requestImageUpload: (
+    contentType: UploadableImageType,
+    contentLength: number,
+  ) => Promise<ImageUploadTicket>;
 }

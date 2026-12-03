@@ -13,7 +13,11 @@
  * drift between the hand-mirrored API types and the schema is a type error.
  */
 import { z } from 'zod';
-import { UPLOADABLE_IMAGE_TYPES, type UploadableImageType } from '../api/image-uploads.js';
+import {
+  MAX_UPLOADABLE_IMAGE_BYTES,
+  UPLOADABLE_IMAGE_TYPES,
+  type UploadableImageType,
+} from '../api/image-uploads.js';
 import { type ResolveDisputeInput } from '../api/vendor-disputes.js';
 import { type CreateMenuItemInput, type PatchVendorListingInput } from '../api/vendor-listings.js';
 import {
@@ -43,6 +47,9 @@ export const ReasonSchema = z.string().trim().min(1).max(500);
 
 export const ImageContentTypeSchema: z.ZodType<UploadableImageType> =
   z.enum(UPLOADABLE_IMAGE_TYPES);
+
+/** Exact byte size of the image about to be uploaded (`file.size`). */
+export const ImageContentLengthSchema = z.number().int().positive().max(MAX_UPLOADABLE_IMAGE_BYTES);
 
 const StaffRoleSchema = z.enum(['budtender', 'manager', 'owner']);
 

@@ -34,5 +34,6 @@ export interface VendorListingActions {
    */
   readonly requestImageUpload: (
     contentType: UploadableListingImageType,
+    contentLength: number,
   ) => Promise<ListingImageUploadTicket>;
 }

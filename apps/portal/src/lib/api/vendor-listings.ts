@@ -184,10 +184,11 @@ export type {
 export async function requestListingImageUpload(
   client: ApiClient,
   contentType: UploadableImageType,
+  contentLength: number,
 ): Promise<ImageUploadTicket> {
   return client.request<ImageUploadTicket>('/v1/vendor/listings/image-uploads', {
     method: 'POST',
-    body: { contentType },
+    body: { contentType, contentLength },
   });
 }
 
