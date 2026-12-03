@@ -73,3 +73,42 @@ function windowToDetails(
     declared: hours,
   };
 }
+
+/**
+ * Sale-hours rule for a scheduled ("schedule for later") order.
+ *
+ * The spec lists sale hours as an order-creation guard, and the checkout
+ * charges the customer when the order is placed. The statute's sale-time
+ * window (Minn. Stat. § 342.27, subd. (d)) is therefore applied at BOTH
+ * instants, the strictest reading:
+ *
+ *   - `now` (placement): a 03:00 order for a 10:00 delivery is rejected,
+ *     because the sale (and the payment) would happen at 03:00;
+ *   - `scheduledFor` (fulfillment): a midday order for a 03:00 delivery is
+ *     rejected, because the transfer would happen at 03:00.
+ *
+ * The result keeps the single `hours` rule id. Top-level `details` describe
+ * the fulfillment instant (the shape existing readers already know), plus
+ * `placement` (the same detail shape at `now`, with its own `passed`) and
+ * `failedAt` listing which instants failed.
+ */
+export function checkHoursForScheduledOrder(
+  ctx: EvaluationContext,
+  now: Date,
+  scheduledFor: Date,
+): RuleResult {
+  const placement = checkHours(ctx, now);
+  const fulfillment = checkHours(ctx, scheduledFor);
+  const failedAt: ('placement' | 'fulfillment')[] = [];
+  if (!placement.passed) failedAt.push('placement');
+  if (!fulfillment.passed) failedAt.push('fulfillment');
+  return {
+    rule: 'hours',
+    passed: failedAt.length === 0,
+    details: {
+      ...fulfillment.details,
+      placement: { passed: placement.passed, ...placement.details },
+      failedAt,
+    },
+  };
+}

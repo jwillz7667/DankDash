@@ -32,17 +32,23 @@
  * single transaction. Keeps PersonaService unit-testable without a database.
  */
 import { createHmac, timingSafeEqual } from 'node:crypto';
+import {
+  ageInYearsOn,
+  localCalendarDate,
+  MN_DEFAULT_TIMEZONE,
+  MN_MINIMUM_AGE_YEARS,
+  toCalendarDate,
+} from '@dankdash/compliance';
 import { KycError } from '@dankdash/types';
 import { Injectable } from '@nestjs/common';
 import { z } from 'zod';
 
 /**
- * MN adult-use cannabis sale minimum age (Minn. Stat. § 342.46). Lives here
- * because Phase 2 ships ahead of `@dankdash/compliance/constants` — when the
- * compliance package is fleshed out (Phase 3), this constant moves there and
- * PersonaService imports it from the canonical source.
+ * MN adult-use cannabis sale minimum age (Minn. Stat. § 342.46). Re-exported
+ * from the one statutory constant in @dankdash/compliance so the KYC gate and
+ * the compliance engine's age rule can never disagree (audit M-11).
  */
-export const MIN_AGE_YEARS = 21;
+export const MIN_AGE_YEARS = MN_MINIMUM_AGE_YEARS;
 
 export interface PersonaServiceConfig {
   readonly apiKey: string;
@@ -390,30 +396,22 @@ function extractDateOfBirth(
   return null;
 }
 
-function calculateAge(dobIso: string, today: Date): number {
-  const parts = dobIso.split('-').map((segment) => Number.parseInt(segment, 10));
-  const [year, month, day] = parts;
-  if (
-    year === undefined ||
-    month === undefined ||
-    day === undefined ||
-    !Number.isFinite(year) ||
-    !Number.isFinite(month) ||
-    !Number.isFinite(day)
-  ) {
-    // The Zod schema and regex in extractDateOfBirth already guard the format,
-    // so reaching this branch indicates a programming error — surface it as an
-    // invalid DOB rather than crashing on NaN arithmetic.
-    throw new KycError('KYC_DOB_MISSING', `birthdate string '${dobIso}' could not be parsed`);
+/**
+ * Whole years of age at `now`, judged on the America/Chicago calendar like the
+ * compliance engine's age rule (audit M-11): an applicant turns 21 at 00:00
+ * Chicago on their birthday, not at 00:00 UTC (which is 18:00 or 19:00 the
+ * evening before in Minnesota). Feb 29 birthdays roll to Mar 1 in non-leap
+ * years. The DOB is never echoed into the error (Restricted data).
+ */
+function calculateAge(dobIso: string, now: Date): number {
+  const birth = toCalendarDate(dobIso);
+  const today = localCalendarDate(now, MN_DEFAULT_TIMEZONE);
+  if (birth === null || today === null) {
+    // extractDateOfBirth already enforces YYYY-MM-DD; an impossible date
+    // (e.g. 2001-02-30) lands here. Fail closed as a missing DOB.
+    throw new KycError('KYC_DOB_MISSING', 'birthdate could not be parsed as a calendar date');
   }
-  const todayYear = today.getUTCFullYear();
-  const todayMonth = today.getUTCMonth() + 1;
-  const todayDay = today.getUTCDate();
-  let age = todayYear - year;
-  if (todayMonth < month || (todayMonth === month && todayDay < day)) {
-    age -= 1;
-  }
-  return age;
+  return ageInYearsOn(birth, today);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

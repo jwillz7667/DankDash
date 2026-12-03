@@ -7,12 +7,16 @@
  *   - create() 422s an unknown categoryId before hitting the FK.
  *   - patch() 404s a product owned by another tenant (findByIdForDispensary
  *     null) and rejects an empty body.
- *   - patch() re-checks beverage caps against the persisted row so a one-field
- *     patch can't land an out-of-spec beverage (Minn. Stat. § 342.46).
+ *   - patch() re-checks the full admission rules (positive weight / THC for
+ *     capped types, beverage caps and per-unit consistency) against the
+ *     persisted row or the shared fork source, so a one-field patch can't land
+ *     a 0 g flower or an out-of-spec beverage (audit H-1).
+ *   - patch() refuses a product_type change on a sold product, in place or
+ *     via fork (409 PRODUCT_TYPE_LOCKED).
  *   - remove() 404s when nothing was tombstoned (not owned).
  * Repos are faked — pure unit tests, no DB.
  */
-import { NotFoundError, ValidationError } from '@dankdash/types';
+import { ConflictError, NotFoundError, ValidationError } from '@dankdash/types';
 import { describe, expect, it } from 'vitest';
 import { VendorProductsService } from './vendor-products.service.js';
 import { dispensaryProductImagePrefix } from './vendor-product-image-keys.js';
@@ -90,8 +94,15 @@ class FakeProductsRepo implements Pick<
   | 'softDeleteForDispensary'
   | 'findSharedListedByDispensary'
   | 'forkSharedProductForDispensary'
+  | 'hasSales'
 > {
   public rows: Product[] = [];
+  public soldIds = new Set<string>();
+
+  hasSales(id: string): Promise<boolean> {
+    return Promise.resolve(this.soldIds.has(id));
+  }
+
   public listings: { id: string; dispensaryId: string; productId: string }[] = [];
   public createCalls: (Omit<NewProduct, 'id'> & { id?: string })[] = [];
   public updateCalls: { id: string; dispensaryId: string; patch: Partial<NewProduct> }[] = [];
@@ -378,6 +389,60 @@ describe('VendorProductsService.patch', () => {
       svc.patch(CTX, PRODUCT_ID, { imageKeys: [`dispensaries/${OTHER_DISP}/products/x.jpg`] }),
     ).rejects.toBeInstanceOf(ValidationError);
   });
+
+  it('rejects a patch that zeroes the weight of an owned flower product (H-1)', async () => {
+    const { svc, products } = makeService();
+    products.seed(makeProduct());
+    await expect(
+      svc.patch(CTX, PRODUCT_ID, { weightGramsPerUnit: '0.000' }),
+    ).rejects.toBeInstanceOf(ValidationError);
+    expect(products.updateCalls).toEqual([]);
+  });
+
+  it('rejects flipping a flower product to an edible with no THC', async () => {
+    const { svc, products } = makeService();
+    products.seed(makeProduct({ thcMgPerUnit: '0' }));
+    await expect(svc.patch(CTX, PRODUCT_ID, { productType: 'edible' })).rejects.toBeInstanceOf(
+      ValidationError,
+    );
+  });
+
+  it('refuses a product_type change on a sold owned product (409)', async () => {
+    const { svc, products } = makeService();
+    products.seed(makeProduct());
+    products.soldIds.add(PRODUCT_ID);
+
+    const err = await svc
+      .patch(CTX, PRODUCT_ID, { productType: 'topical' })
+      .catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(ConflictError);
+    expect((err as ConflictError).code).toBe('PRODUCT_TYPE_LOCKED');
+    expect(products.updateCalls).toEqual([]);
+  });
+
+  it('allows a product_type change on an owned product that was never sold', async () => {
+    const { svc, products } = makeService();
+    products.seed(makeProduct());
+    await svc.patch(CTX, PRODUCT_ID, { productType: 'preroll' });
+    expect(products.updateCalls[0]?.patch).toEqual({ productType: 'preroll' });
+  });
+
+  it('lets a vendor retire an owned legacy 0 g flower without fixing its numbers', async () => {
+    const { svc, products } = makeService();
+    products.seed(makeProduct({ weightGramsPerUnit: '0.000' }));
+    await svc.patch(CTX, PRODUCT_ID, { isActive: false });
+    expect(products.updateCalls[0]?.patch).toEqual({ isActive: false });
+  });
+
+  it('refuses a rename that keeps an owned legacy 0 g flower live (422)', async () => {
+    const { svc, products } = makeService();
+    products.seed(makeProduct({ weightGramsPerUnit: '0.000' }));
+    await expect(svc.patch(CTX, PRODUCT_ID, { name: 'Renamed' })).rejects.toBeInstanceOf(
+      ValidationError,
+    );
+    expect(products.updateCalls).toEqual([]);
+  });
 });
 
 describe('VendorProductsService.patch — copy-on-write fork of a shared product', () => {
@@ -439,6 +504,42 @@ describe('VendorProductsService.patch — copy-on-write fork of a shared product
       ValidationError,
     );
     expect(products.forkCalls).toHaveLength(0);
+  });
+
+  it('rejects a fork that would zero the weight of a shared flower product (H-1)', async () => {
+    const { svc, products } = makeService();
+    products.seed(makeProduct({ createdByDispensaryId: null }));
+    products.seedListing(LISTING_A, DISP, PRODUCT_ID);
+
+    await expect(svc.patch(CTX, PRODUCT_ID, { weightGramsPerUnit: '0' })).rejects.toBeInstanceOf(
+      ValidationError,
+    );
+    expect(products.forkCalls).toHaveLength(0);
+  });
+
+  it('refuses a fork that changes the type of a sold shared product (409)', async () => {
+    const { svc, products } = makeService();
+    products.seed(makeProduct({ createdByDispensaryId: null }));
+    products.seedListing(LISTING_A, DISP, PRODUCT_ID);
+    products.soldIds.add(PRODUCT_ID);
+
+    const err = await svc
+      .patch(CTX, PRODUCT_ID, { productType: 'topical' })
+      .catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(ConflictError);
+    expect((err as ConflictError).code).toBe('PRODUCT_TYPE_LOCKED');
+    expect(products.forkCalls).toHaveLength(0);
+  });
+
+  it('still forks a sold shared product when the type is unchanged', async () => {
+    const { svc, products } = makeService();
+    products.seed(makeProduct({ createdByDispensaryId: null }));
+    products.seedListing(LISTING_A, DISP, PRODUCT_ID);
+    products.soldIds.add(PRODUCT_ID);
+
+    await svc.patch(CTX, PRODUCT_ID, { name: 'Renamed fork' });
+    expect(products.forkCalls).toHaveLength(1);
   });
 
   it('carries inherited foreign imageKeys from the shared source onto the fork', async () => {

@@ -75,9 +75,10 @@ export const MN_BEVERAGE_LIMITS = {
 } as const;
 
 /**
- * Minimum age for adult-use purchase — Minn. Stat. § 342.46. A consumer
- * with `dateOfBirth` exactly 21 years prior to `now` passes; one second
- * younger fails.
+ * Minimum age for adult-use purchase — Minn. Stat. § 342.46. Compared on
+ * calendar dates in the dispensary's time zone: a consumer passes from
+ * 00:00 America/Chicago on their 21st birthday (Feb 29 birthdays roll to
+ * Mar 1 in non-leap years). See rules/check-age.ts.
  */
 export const MN_MINIMUM_AGE_YEARS = 21;
 
@@ -99,4 +100,4 @@ export const MN_DEFAULT_TIMEZONE = 'America/Chicago';
  *
  * Format: `YYYY-MM-DD.N` where N is the nth change on that day.
  */
-export const COMPLIANCE_EVALUATION_VERSION = '2026-07-02.1';
+export const COMPLIANCE_EVALUATION_VERSION = '2026-12-02.1';

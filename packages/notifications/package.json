@@ -32,6 +32,7 @@
     "clean": "rm -rf dist"
   },
   "dependencies": {
+    "@dankdash/compliance": "workspace:*",
     "@dankdash/types": "workspace:*",
     "@parse/node-apn": "^8.1.0",
     "resend": "^4.0.0",

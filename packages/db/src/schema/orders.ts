@@ -184,6 +184,12 @@ export const orderItems = pgTable(
     check('order_items_qty_positive', sql`${table.quantity} > 0`),
     index('order_items_order_idx').on(table.orderId),
     index('order_items_listing_idx').on(table.listingId),
+    // Migration 0027 (audit H-1): backs the snapshot arm of
+    // dankdash_product_has_sales, which still finds a shared product's sales
+    // after the copy-on-write fork repoints its listings onto the fork.
+    index('order_items_snapshot_product_id_idx').on(
+      sql`(${table.productSnapshot} ->> 'productId')`,
+    ),
   ],
 );
 

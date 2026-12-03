@@ -4,7 +4,7 @@
  * Phase 4.3 specifies two preconditions enforced server-side at the
  * moment of activation:
  *
- *   1. License has not yet expired (license_expires_at > today UTC).
+ *   1. License has not yet expired (license_expires_at > today in America/Chicago).
  *   2. At least one staff member is attached with role='owner' AND
  *      acceptedAt is non-null (an invited-but-unaccepted owner is not
  *      enough).

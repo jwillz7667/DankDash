@@ -350,3 +350,38 @@ settled → partially_refunded → refunded`; `initiated|authorized → failed|c
   dispatch; every retry of `payout:<id>` uses it. A `processing` payout that Aeropay reports as
   unknown (404) past 24 h is marked `failed` with reason `reconciliation_orphan` but keeps its
   ledger allocations (not re-paid) and logs `ALERT payout.reconcile_orphan` for ops.
+
+## Catalog admission, sale hours and calendar dates (owner: compliance-catalog)
+
+- Product admission rules live in `@dankdash/compliance` (`productPotencyViolations`,
+  `productPotencyViolationMessage`). Admin, vendor, menu-item and copy-on-write fork writes all
+  return `422 VALIDATION_FAILED` when a gram-capped type (flower, preroll, infused_preroll, vape,
+  concentrate) has `weightGramsPerUnit <= 0` (an omitted weight counts as 0), an mg-capped type
+  (edible, tincture, beverage) has `thcMgPerUnit <= 0`, a beverage lacks `thcMgPerServing` /
+  `servingCount`, exceeds the caps, or has `thcMgPerUnit != thcMgPerServing * servingCount`.
+  Every such 422 carries `details.issues[]` of `{ path, code, message }` whose `path` is the
+  offending field (create: from the request schema; patch and fork: from the merged
+  persisted + patch product). Patch and fork 422s also carry `details.violations[]` of
+  `{ reason, field, message, ... }`. Product potency/weight decimals accept at most 7 integer
+  digits and 3 decimal places (the NUMERIC(10,3) columns); more precision is a 422 on that field.
+- The migration 0027 CHECKs bind only live products (`is_active` and not soft-deleted). A legacy
+  row that predates them can always be retired (`isActive: false`) or deleted, and edited while
+  retired. A patch that would leave such a row live (rename, reactivate) returns the admission
+  422 until the numbers are fixed in the same patch.
+- A product counts as sold (type locked) if any order line was sold through one of its listings
+  or names it in `order_items.product_snapshot.productId`, so the lock survives the vendor fork
+  repointing the sold listings onto the fork.
+- Changing `productType` on a product with any sale (in place, or via the vendor fork) returns
+  `409 { code: 'PRODUCT_TYPE_LOCKED' }`. Clients should offer "create a new product" instead.
+- Checkout with `scheduledFor` returns `422 { details.code: 'SCHEDULED_BEFORE_DISPATCH_WINDOW' }`
+  when the slot is less than `SCHEDULED_DISPATCH_LEAD_MINUTES` after the store's (state-capped)
+  opening time; `details.earliestScheduledFor` is the first acceptable slot. Slot pickers should
+  start at open + lead.
+- The compliance `hours` rule for a scheduled order passes only when both placement (`now`) and
+  the slot are inside sale hours. Its `details` keep the fulfillment-instant shape and add
+  `placement` (same shape plus `passed`) and `failedAt: ('placement' | 'fulfillment')[]`.
+- `dateOfBirth` and `licenseExpiresAt` in `EvaluationContext` accept a `YYYY-MM-DD` string or a
+  `Date` read by its UTC calendar fields. Age and license expiry are judged on the
+  America/Chicago calendar (21 from 00:00 Chicago on the birthday, Feb 29 birthdays on Mar 1 in
+  non-leap years; license invalid from 00:00 Chicago on the expiry date). `isLicenseValidAt` is
+  the one helper for license validity. The `age` rule's `details` never include the DOB.

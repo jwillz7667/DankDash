@@ -27,7 +27,7 @@ import type { CartLine, CartTotals, ComplianceTotalsSnapshot, ProductType } from
 const ZERO = new Decimal(0);
 const TOTALS_DECIMAL_PLACES = 3;
 
-type CapCategory = 'flower' | 'concentrate' | 'edibleThc' | 'exempt';
+export type CapCategory = 'flower' | 'concentrate' | 'edibleThc' | 'exempt';
 
 const PRODUCT_CAP: Readonly<Record<ProductType, CapCategory>> = {
   flower: 'flower',
@@ -44,13 +44,22 @@ const PRODUCT_CAP: Readonly<Record<ProductType, CapCategory>> = {
   clone: 'exempt',
 };
 
+/**
+ * Which per-transaction cap a product type counts toward. Exported so the
+ * product-admission rules (`product-potency.ts`) and the catalog write paths
+ * read the same mapping the cap arithmetic uses.
+ */
+export function capCategoryFor(productType: ProductType): CapCategory {
+  return PRODUCT_CAP[productType];
+}
+
 export function computeCartTotals(cart: readonly CartLine[]): CartTotals {
   let flowerGrams = ZERO;
   let concentrateGrams = ZERO;
   let edibleThcMg = ZERO;
 
   for (const line of cart) {
-    const category = PRODUCT_CAP[line.productType];
+    const category = capCategoryFor(line.productType);
     switch (category) {
       case 'flower':
         flowerGrams = flowerGrams.plus(line.weightGramsPerUnit.times(line.quantity));

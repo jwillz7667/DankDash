@@ -148,7 +148,7 @@ import {
 import { ORDER_PLACED_EVENT, OrderPlacedEvent } from '../orders/order-placed.events.js';
 import { AEROPAY_CLIENT, type AeropayClientLike } from '../payments/tokens.js';
 import { promoErrorForReason, promoRowToDefinition } from '../promotions/promo.mapper.js';
-import { resolveScheduledFor } from './scheduled-window.js';
+import { assertScheduledDispatchWithinHours, resolveScheduledFor } from './scheduled-window.js';
 import type {
   CheckoutCapabilitiesResponse,
   CheckoutRequest,
@@ -412,6 +412,13 @@ export class CheckoutService {
         throw new RepositoryError(`dispensary ${cart.dispensaryId} not found during checkout`);
       }
       assertDispensaryAcceptingOrders(dispensary);
+      // A scheduled order is released to dispatch ahead of its slot; that
+      // release must not land before the store's (state-capped) open time.
+      assertScheduledDispatchWithinHours(
+        scheduledFor,
+        dispensary.hoursJson as DispensaryHours,
+        MN_DEFAULT_TIMEZONE,
+      );
 
       // Step 6.
       const items = await scoped.items.listForCart(cart.id);

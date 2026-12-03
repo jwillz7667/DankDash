@@ -4,8 +4,9 @@
  * The schema nests the reused product create schema under `product` and the
  * listing price/inventory fields under `listing`. These tests pin that:
  *   - a minimal valid body parses and leaves optionals undefined;
- *   - the reused beverage caps still fire through the nested product schema
- *     (proof the compliance refines are not bypassed by the nesting);
+ *   - the reused catalog admission rules (beverage caps, positive weight for
+ *     capped types) still fire through the nested product schema (proof the
+ *     compliance refines are not bypassed by the nesting);
  *   - the listing compareAt > price invariant fires on the listing half;
  *   - `.strict()` rejects unknown fields at both levels, and a stray
  *     `productId` on the listing half (immutable — the product is created here).
@@ -26,6 +27,7 @@ function makeBody(
       name: 'Pineapple Express 3.5g',
       productType: 'flower',
       thcMgPerUnit: '875.000',
+      weightGramsPerUnit: '3.500',
       ...product,
     },
     listing: {
@@ -73,9 +75,21 @@ describe('CreateMenuItemRequestSchema', () => {
 
   it('accepts a compliant beverage', () => {
     const parsed = CreateMenuItemRequestSchema.parse(
-      makeBody({ productType: 'beverage', thcMgPerServing: '10.000', servingCount: 2 }),
+      makeBody({
+        productType: 'beverage',
+        thcMgPerUnit: '20.000',
+        thcMgPerServing: '10.000',
+        servingCount: 2,
+      }),
     );
     expect(parsed.product.productType).toBe('beverage');
+  });
+
+  it('rejects a flower menu item without a weight through the nested product schema (H-1)', () => {
+    const body = makeBody();
+    const product = body['product'] as Record<string, unknown>;
+    delete product['weightGramsPerUnit'];
+    expect(() => CreateMenuItemRequestSchema.parse(body)).toThrow(/weightGramsPerUnit/);
   });
 
   it('enforces compareAt > price on the listing half', () => {

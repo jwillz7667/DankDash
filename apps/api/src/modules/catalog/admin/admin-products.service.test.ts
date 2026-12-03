@@ -18,10 +18,11 @@
  *                      ProductResponse with the new lab row included.
  */
 import assert from 'node:assert/strict';
+import { MN_BEVERAGE_LIMITS } from '@dankdash/compliance';
 import { ConflictError, NotFoundError, RepositoryError, ValidationError } from '@dankdash/types';
 import { describe, expect, it } from 'vitest';
 import { AdminProductsService } from './admin-products.service.js';
-import { BEVERAGE_LIMITS, type CreateProductRequest } from './dto/index.js';
+import type { CreateProductRequest } from './dto/index.js';
 import type {
   NewProduct,
   NewProductLabResult,
@@ -105,8 +106,12 @@ function makeCreateBody(overrides: Partial<CreateProductRequest> = {}): CreatePr
   };
 }
 
-class FakeProductsRepo implements Pick<ProductsRepository, 'findById' | 'create' | 'update'> {
+class FakeProductsRepo implements Pick<
+  ProductsRepository,
+  'findById' | 'create' | 'update' | 'hasSales'
+> {
   public rows = new Map<string, Product>();
+  public soldIds = new Set<string>();
   public createCalls: (Omit<NewProduct, 'id'> & { id?: string })[] = [];
   public updateCalls: { id: string; patch: Partial<NewProduct> }[] = [];
   public nextCreated: Product = makeProduct();
@@ -117,6 +122,10 @@ class FakeProductsRepo implements Pick<ProductsRepository, 'findById' | 'create'
 
   findById(id: string): Promise<Product | null> {
     return Promise.resolve(this.rows.get(id) ?? null);
+  }
+
+  hasSales(id: string): Promise<boolean> {
+    return Promise.resolve(this.soldIds.has(id));
   }
 
   create(input: Omit<NewProduct, 'id'> & { id?: string }): Promise<Product> {
@@ -365,7 +374,7 @@ describe('AdminProductsService.patch', () => {
 
     await expect(
       rig.service.patch(PRODUCT_ID, {
-        thcMgPerServing: String(BEVERAGE_LIMITS.MAX_MG_PER_SERVING + 1),
+        thcMgPerServing: String(MN_BEVERAGE_LIMITS.thcMgPerServingMax.toNumber() + 1),
       }),
     ).rejects.toBeInstanceOf(ValidationError);
   });
@@ -385,6 +394,127 @@ describe('AdminProductsService.patch', () => {
 
     await rig.service.patch(PRODUCT_ID, { servingCount: 50, thcMgPerServing: '100.000' });
 
+    expect(rig.products.updateCalls).toHaveLength(1);
+  });
+
+  it('rejects a patch that zeroes the weight of a flower product (H-1)', async () => {
+    const rig = makeRig();
+    rig.products.seed(makeProduct());
+
+    const err = await rig.service
+      .patch(PRODUCT_ID, { weightGramsPerUnit: '0' })
+      .catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(ValidationError);
+    expect((err as ValidationError).details['violations']).toEqual([
+      expect.objectContaining({ reason: 'weight_not_positive', field: 'weightGramsPerUnit' }),
+    ]);
+    // Same `issues[].path` shape a create's schema 422 carries.
+    expect((err as ValidationError).details['issues']).toEqual([
+      expect.objectContaining({ path: 'weightGramsPerUnit', code: 'custom' }),
+    ]);
+    expect(rig.products.updateCalls).toEqual([]);
+  });
+
+  it('rejects a type flip onto a capped type the persisted numbers cannot satisfy', async () => {
+    const rig = makeRig();
+    // A topical with no THC becomes an edible: 0 mg would escape the cap.
+    rig.products.seed(makeProduct({ productType: 'topical', thcMgPerUnit: '0' }));
+
+    await expect(rig.service.patch(PRODUCT_ID, { productType: 'edible' })).rejects.toBeInstanceOf(
+      ValidationError,
+    );
+    expect(rig.products.updateCalls).toEqual([]);
+  });
+
+  it('rejects a beverage patch whose per-unit THC no longer matches serving x count', async () => {
+    const rig = makeRig();
+    rig.products.seed(
+      makeProduct({
+        productType: 'beverage',
+        servingCount: 2,
+        thcMgPerServing: '10.000',
+        thcMgPerUnit: '20.000',
+      }),
+    );
+
+    await expect(rig.service.patch(PRODUCT_ID, { servingCount: 1 })).rejects.toBeInstanceOf(
+      ValidationError,
+    );
+    // Consistent patch goes through.
+    await rig.service.patch(PRODUCT_ID, { servingCount: 1, thcMgPerUnit: '10.000' });
+    expect(rig.products.updateCalls).toHaveLength(1);
+  });
+
+  it('refuses a product_type change once the product has been sold (409)', async () => {
+    const rig = makeRig();
+    rig.products.seed(makeProduct());
+    rig.products.soldIds.add(PRODUCT_ID);
+
+    const err = await rig.service
+      .patch(PRODUCT_ID, { productType: 'topical' })
+      .catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(ConflictError);
+    expect((err as ConflictError).code).toBe('PRODUCT_TYPE_LOCKED');
+    expect(rig.products.updateCalls).toEqual([]);
+  });
+
+  it('allows a product_type change before the first sale', async () => {
+    const rig = makeRig();
+    rig.products.seed(makeProduct());
+
+    const res = await rig.service.patch(PRODUCT_ID, { productType: 'preroll' });
+
+    expect(res.productType).toBe('preroll');
+  });
+
+  it('allows non-type edits and a same-type productType on a sold product', async () => {
+    const rig = makeRig();
+    rig.products.seed(makeProduct());
+    rig.products.soldIds.add(PRODUCT_ID);
+
+    await rig.service.patch(PRODUCT_ID, { productType: 'flower', name: 'Renamed' });
+
+    expect(rig.products.updateCalls).toHaveLength(1);
+  });
+
+  it('lets an operator retire a legacy inadmissible row without fixing its numbers', async () => {
+    const rig = makeRig();
+    rig.products.seed(makeProduct({ weightGramsPerUnit: '0' }));
+
+    await rig.service.patch(PRODUCT_ID, { isActive: false });
+
+    expect(rig.products.updateCalls[0]?.patch).toEqual({ isActive: false });
+  });
+
+  it('lets an operator rename a legacy inadmissible row that is already retired', async () => {
+    const rig = makeRig();
+    rig.products.seed(makeProduct({ weightGramsPerUnit: '0', isActive: false }));
+
+    await rig.service.patch(PRODUCT_ID, { name: 'Retired SKU' });
+
+    expect(rig.products.updateCalls).toHaveLength(1);
+  });
+
+  it('refuses a rename that keeps a legacy inadmissible row live (422, matches the DB CHECK)', async () => {
+    const rig = makeRig();
+    rig.products.seed(makeProduct({ weightGramsPerUnit: '0' }));
+
+    const err = await rig.service.patch(PRODUCT_ID, { name: 'Renamed' }).catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(ValidationError);
+    expect(rig.products.updateCalls).toEqual([]);
+  });
+
+  it('refuses reactivating a retired legacy inadmissible row until its numbers are fixed', async () => {
+    const rig = makeRig();
+    rig.products.seed(makeProduct({ weightGramsPerUnit: '0', isActive: false }));
+
+    await expect(rig.service.patch(PRODUCT_ID, { isActive: true })).rejects.toBeInstanceOf(
+      ValidationError,
+    );
+    await rig.service.patch(PRODUCT_ID, { isActive: true, weightGramsPerUnit: '3.500' });
     expect(rig.products.updateCalls).toHaveLength(1);
   });
 });

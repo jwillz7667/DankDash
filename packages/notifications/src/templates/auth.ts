@@ -1,8 +1,20 @@
+import { MN_MINIMUM_AGE_YEARS, MN_PER_TRANSACTION_LIMITS } from '@dankdash/compliance';
 import type { Template } from './template.js';
+
+/**
+ * The statutory caps are interpolated from `@dankdash/compliance` (the single
+ * source of truth for Minn. Stat. § 342.27) so this copy can never drift from
+ * the limits the checkout actually enforces.
+ */
+const LIMITS_SENTENCE =
+  `Per Minnesota law, each order is capped at ` +
+  `${MN_PER_TRANSACTION_LIMITS.flowerGramsMax.toString()}g flower / ` +
+  `${MN_PER_TRANSACTION_LIMITS.concentrateGramsMax.toString()}g concentrate / ` +
+  `${MN_PER_TRANSACTION_LIMITS.edibleThcMgMax.toString()}mg total edible THC.`;
 
 export const authWelcomeTemplate: Template<'auth.welcome'> = (payload) => {
   const subject = 'Welcome to DankDash';
-  const text = `Hi ${payload.firstName},\n\nWelcome to DankDash. Your account is set up and you can start browsing dispensaries near you.\n\nA few quick reminders:\n  • You must be 21+ and a Minnesota resident to order.\n  • Have a valid government ID ready at delivery — we verify on every drop.\n  • Per Minnesota law, each order is capped at 56.7g flower / 8g concentrate / 800mg total edible THC.\n\nIf you ever have a question or run into trouble, just reply to this email.\n\n— The DankDash team`;
+  const text = `Hi ${payload.firstName},\n\nWelcome to DankDash. Your account is set up and you can start browsing dispensaries near you.\n\nA few quick reminders:\n  • You must be ${MN_MINIMUM_AGE_YEARS.toString()}+ and a Minnesota resident to order.\n  • Have a valid government ID ready at delivery — we verify on every drop.\n  • ${LIMITS_SENTENCE}\n\nIf you ever have a question or run into trouble, just reply to this email.\n\n— The DankDash team`;
   return [
     {
       channel: 'email',

@@ -34,12 +34,36 @@ export type {
   RuleResult,
   Weekday,
 } from './types.js';
-export { computeCartTotals, totalsToSnapshot } from './cart-math.js';
+export {
+  capCategoryFor,
+  computeCartTotals,
+  totalsToSnapshot,
+  type CapCategory,
+} from './cart-math.js';
+export {
+  ageInYearsOn,
+  anniversaryOf,
+  compareCalendarDates,
+  formatCalendarDate,
+  isLicenseValidAt,
+  licenseInvalidFrom,
+  localCalendarDate,
+  toCalendarDate,
+  type CalendarDate,
+  type CalendarDateInput,
+} from './calendar.js';
+export {
+  productPotencyViolationMessage,
+  productPotencyViolations,
+  type ProductPotencyInput,
+  type ProductPotencyViolation,
+  type ProductPotencyViolationReason,
+} from './product-potency.js';
 export { pointInPolygon, type Coordinate } from './geo.js';
 export { evaluateCart } from './evaluate.js';
 export { checkAge } from './rules/check-age.js';
 export { checkGeofence } from './rules/check-geofence.js';
-export { checkHours } from './rules/check-hours.js';
+export { checkHours, checkHoursForScheduledOrder } from './rules/check-hours.js';
 export { checkKyc } from './rules/check-kyc.js';
 export { checkLicense } from './rules/check-license.js';
 export { checkPerTransactionLimits } from './rules/check-per-transaction-limits.js';

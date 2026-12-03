@@ -1409,6 +1409,52 @@ describe('CheckoutService.checkout — scheduled orders', () => {
     expect(rig.orders.rows.size).toBe(0);
     expect(rig.listings.decrementCalls).toHaveLength(0);
   });
+
+  describe('dispatch release inside sale hours (audit H-4)', () => {
+    // A store that declares 06:00 opening is capped to the statutory 08:00
+    // (MN_SALES_HOURS). Tue 2026-05-19 is CDT (UTC-5): 08:00 CT = 13:00Z.
+    const EARLY_HOURS = {
+      ...SAMPLE_HOURS,
+      tue: { open: '06:00', close: '23:00' },
+    };
+    const SLOT_AT_OPEN = '2026-05-19T13:00:00.000Z'; // Tue 08:00 CT
+    const SLOT_AFTER_LEAD = '2026-05-19T13:20:00.000Z'; // Tue 08:20 CT
+
+    beforeEach(() => {
+      rig.dispensaries.seed(makeDispensary({ hoursJson: EARLY_HOURS }));
+    });
+
+    it('rejects an 08:00 slot whose dispatch release (07:40) falls in the 02:00-08:00 ban', async () => {
+      const err = await rig.service
+        .checkout(USER_ID, CART_ID, {
+          deliveryAddressId: ADDRESS_ID,
+          driverTipCents: 0,
+          scheduledFor: SLOT_AT_OPEN,
+        })
+        .catch((e: unknown) => e);
+
+      expect(err).toBeInstanceOf(ValidationError);
+      expect((err as ValidationError).statusCode).toBe(422);
+      expect((err as ValidationError).details).toMatchObject({
+        code: 'SCHEDULED_BEFORE_DISPATCH_WINDOW',
+        scheduledFor: SLOT_AT_OPEN,
+        earliestScheduledFor: SLOT_AFTER_LEAD,
+      });
+      expect(rig.orders.rows.size).toBe(0);
+      expect(rig.listings.decrementCalls).toHaveLength(0);
+    });
+
+    it('accepts the first slot whose dispatch release is at the 08:00 opening', async () => {
+      const res = await rig.service.checkout(USER_ID, CART_ID, {
+        deliveryAddressId: ADDRESS_ID,
+        driverTipCents: 0,
+        scheduledFor: SLOT_AFTER_LEAD,
+      });
+
+      expect(res.order.scheduledFor).toBe(SLOT_AFTER_LEAD);
+      expect(rig.orders.rows.size).toBe(1);
+    });
+  });
 });
 
 describe('CheckoutService.checkout — cart guards', () => {

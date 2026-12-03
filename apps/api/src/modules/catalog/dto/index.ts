@@ -7,6 +7,7 @@ export {
 export {
   LabResultResponseSchema,
   NUMERIC_STRING,
+  PRODUCT_DECIMAL_STRING,
   ProductResponseSchema,
   ProductTypeSchema,
   StrainTypeSchema,

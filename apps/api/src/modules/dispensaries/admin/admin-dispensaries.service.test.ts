@@ -616,6 +616,26 @@ describe('AdminDispensariesService.activate', () => {
     ).rejects.toBeInstanceOf(ValidationError);
   });
 
+  it('judges licence expiry on the America/Chicago calendar (L-15)', async () => {
+    const id = '01935f3d-0000-7000-8000-000000000001';
+
+    // 22:00 CDT on May 18 is already May 19 in UTC. A licence expiring May 19
+    // is still valid in Minnesota, so activation succeeds.
+    const evening = makeRig();
+    evening.dispensaries.seed(makeDispensary({ licenseExpiresAt: '2026-05-19' }));
+    evening.staff.seed(id, [makeStaff()]);
+    const res = await evening.service.activate(id, new Date('2026-05-19T03:00:00.000Z'));
+    expect(res.status).toBe('active');
+
+    // 00:00 CDT on May 19: the expiry date has begun, activation is refused.
+    const midnight = makeRig();
+    midnight.dispensaries.seed(makeDispensary({ licenseExpiresAt: '2026-05-19' }));
+    midnight.staff.seed(id, [makeStaff()]);
+    await expect(
+      midnight.service.activate(id, new Date('2026-05-19T05:00:00.000Z')),
+    ).rejects.toBeInstanceOf(ValidationError);
+  });
+
   it('rejects activation when no owner is attached', async () => {
     const rig = makeRig();
     rig.dispensaries.seed(makeDispensary());

@@ -4,7 +4,6 @@ export {
   type CreateCategoryRequest,
 } from './create-category.dto.js';
 export {
-  BEVERAGE_LIMITS,
   CreateProductRequestDto,
   CreateProductRequestSchema,
   PatchProductRequestDto,

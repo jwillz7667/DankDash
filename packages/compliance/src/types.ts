@@ -13,6 +13,7 @@
  * as JSONB and downstream consumers (auditors, the iOS receipt view) only
  * read those numbers, never re-aggregate them.
  */
+import type { CalendarDateInput } from './calendar.js';
 import type { DispensaryHours } from '@dankdash/dispensaries';
 import type { Decimal } from 'decimal.js';
 import type { Polygon } from 'geojson';
@@ -97,13 +98,24 @@ export interface CartTotals {
 
 export interface EvaluationUser {
   readonly id: string;
-  readonly dateOfBirth: Date | null;
+  /**
+   * Calendar date of birth (Postgres `date`). Either the `YYYY-MM-DD` string
+   * or a `Date` whose UTC calendar fields carry the date (what
+   * `new Date('YYYY-MM-DD')` produces). Compared on the dispensary's
+   * calendar — see `calendar.ts`.
+   */
+  readonly dateOfBirth: CalendarDateInput | null;
   readonly kycVerifiedAt: Date | null;
 }
 
 export interface EvaluationDispensary {
   readonly id: string;
-  readonly licenseExpiresAt: Date;
+  /**
+   * Calendar expiry date of the MN OCM license (Postgres `date`), same
+   * encodings as `EvaluationUser.dateOfBirth`. The license is invalid from
+   * 00:00 on this date in `timezone`.
+   */
+  readonly licenseExpiresAt: CalendarDateInput;
   readonly hoursJson: DispensaryHours;
   readonly deliveryPolygon: Polygon;
   readonly timezone: string;
@@ -145,20 +157,20 @@ export interface EvaluationContext {
    */
   readonly now?: Date;
   /**
-   * Future-dated ("schedule for later") fulfillment target. When present,
-   * the time-of-sale rules — sale hours (Minn. Stat. § 342.27, subd. (d))
-   * and dispensary license validity — are evaluated at this instant rather
-   * than at `now`, because for a scheduled order the regulated act (the
-   * transfer/delivery) occurs at the scheduled time, not at checkout. The
-   * MN sale window must therefore hold at the SCHEDULED instant, not at the
-   * moment the order is placed (a 3 AM order for 10 AM delivery is legal).
+   * Future-dated ("schedule for later") fulfillment target. When present:
+   *
+   *   - sale hours (Minn. Stat. § 342.27, subd. (d)) must hold at BOTH `now`
+   *     (placement, when the customer is charged; the spec calls hours an
+   *     order-creation guard) AND `scheduledFor` (the transfer). A 3 AM
+   *     order for a 10 AM delivery fails, as does a noon order for 3 AM;
+   *   - dispensary license validity is checked at `scheduledFor` (validity
+   *     at the later instant implies validity at the earlier one).
    *
    * Identity rules (age, KYC), place (geofence), and cart-quantity limits
    * stay pinned to `now` — those must hold at the moment of the transaction
    * regardless of when it is fulfilled, and evaluating age at `now` is the
    * stricter, fail-safe choice (the mandatory ID scan at handoff re-gates
-   * age at delivery). Omitted (the default) = ASAP: `scheduledFor` collapses
-   * to `now` and every rule sees the same wall clock.
+   * age at delivery). Omitted (the default) = ASAP: every rule sees `now`.
    */
   readonly scheduledFor?: Date;
 }

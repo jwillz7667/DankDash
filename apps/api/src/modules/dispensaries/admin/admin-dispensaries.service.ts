@@ -44,7 +44,7 @@
  * so the iOS admin tool can refresh the local row from a single round-trip,
  * matching the public read DTO byte-for-byte (no parallel "admin shape").
  */
-import { MN_DEFAULT_TIMEZONE, MN_SALES_HOURS } from '@dankdash/compliance';
+import { isLicenseValidAt, MN_DEFAULT_TIMEZONE, MN_SALES_HOURS } from '@dankdash/compliance';
 import {
   DispensariesRepository,
   DispensaryStaffRepository,
@@ -250,12 +250,12 @@ export class AdminDispensariesService {
       // Idempotent activate — same projection as a fresh transition.
       return projectDispensary(existing, now);
     }
-    // license_expires_at is `YYYY-MM-DD`; comparing against the YYYY-MM-DD of
-    // `now` (UTC date) is a one-sided string compare and is exact for this
-    // column type. Comparing to the wall-clock date avoids treating an
-    // expiry "today" as already-expired across timezones.
-    const todayIsoDate = now.toISOString().slice(0, 10);
-    if (existing.licenseExpiresAt <= todayIsoDate) {
+    // license_expires_at is a calendar date. The compliance engine's
+    // isLicenseValidAt is the single definition of the boundary (invalid from
+    // 00:00 America/Chicago on the expiry date; audit L-15), so activation and
+    // the checkout-time license rule can never disagree. (A UTC date compare
+    // here used to treat Chicago evenings as the next day.)
+    if (!isLicenseValidAt(existing.licenseExpiresAt, now, MN_DEFAULT_TIMEZONE)) {
       throw new ValidationError('License has expired — cannot activate', {
         dispensaryId: id,
         licenseExpiresAt: existing.licenseExpiresAt,

@@ -17,12 +17,9 @@
  *     same patch; partial patches defer to the service.
  *   - isActive toggle accepted.
  */
+import { MN_BEVERAGE_LIMITS } from '@dankdash/compliance';
 import { describe, expect, it } from 'vitest';
-import {
-  BEVERAGE_LIMITS,
-  CreateProductRequestSchema,
-  PatchProductRequestSchema,
-} from './create-product.dto.js';
+import { CreateProductRequestSchema, PatchProductRequestSchema } from './create-product.dto.js';
 
 function makeCreateBody(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
@@ -102,7 +99,7 @@ describe('CreateProductRequestSchema', () => {
         makeCreateBody({
           productType: 'beverage',
           servingCount: 2,
-          thcMgPerServing: String(BEVERAGE_LIMITS.MAX_MG_PER_SERVING + 1),
+          thcMgPerServing: String(MN_BEVERAGE_LIMITS.thcMgPerServingMax.toNumber() + 1),
           thcMgPerUnit: '20.000',
         }),
       ),
@@ -114,7 +111,7 @@ describe('CreateProductRequestSchema', () => {
       CreateProductRequestSchema.parse(
         makeCreateBody({
           productType: 'beverage',
-          servingCount: BEVERAGE_LIMITS.MAX_SERVINGS + 1,
+          servingCount: MN_BEVERAGE_LIMITS.servingsPerContainerMax + 1,
           thcMgPerServing: '10.000',
           thcMgPerUnit: '30.000',
         }),
@@ -126,12 +123,12 @@ describe('CreateProductRequestSchema', () => {
     const parsed = CreateProductRequestSchema.parse(
       makeCreateBody({
         productType: 'beverage',
-        servingCount: BEVERAGE_LIMITS.MAX_SERVINGS,
-        thcMgPerServing: String(BEVERAGE_LIMITS.MAX_MG_PER_SERVING),
+        servingCount: MN_BEVERAGE_LIMITS.servingsPerContainerMax,
+        thcMgPerServing: String(MN_BEVERAGE_LIMITS.thcMgPerServingMax.toNumber()),
         thcMgPerUnit: '20.000',
       }),
     );
-    expect(parsed.servingCount).toBe(BEVERAGE_LIMITS.MAX_SERVINGS);
+    expect(parsed.servingCount).toBe(MN_BEVERAGE_LIMITS.servingsPerContainerMax);
   });
 
   it('does not apply the beverage cap to non-beverage product types', () => {
@@ -143,6 +140,81 @@ describe('CreateProductRequestSchema', () => {
       }),
     );
     expect(parsed.productType).toBe('edible');
+  });
+
+  it.each(['flower', 'preroll', 'infused_preroll', 'vape', 'concentrate'])(
+    'rejects a %s with an omitted or zero weight (it would escape the gram cap)',
+    (productType) => {
+      const omitted = makeCreateBody({ productType });
+      delete omitted['weightGramsPerUnit'];
+      const omittedResult = CreateProductRequestSchema.safeParse(omitted);
+      expect(omittedResult.success).toBe(false);
+      expect(omittedResult.error?.issues[0]?.path).toEqual(['weightGramsPerUnit']);
+
+      expect(
+        CreateProductRequestSchema.safeParse(
+          makeCreateBody({ productType, weightGramsPerUnit: '0.000' }),
+        ).success,
+      ).toBe(false);
+    },
+  );
+
+  it.each(['edible', 'tincture'])('rejects a %s with zero THC per unit', (productType) => {
+    const result = CreateProductRequestSchema.safeParse(
+      makeCreateBody({ productType, thcMgPerUnit: '0' }),
+    );
+    expect(result.success).toBe(false);
+    expect(result.error?.issues[0]?.path).toEqual(['thcMgPerUnit']);
+  });
+
+  it('accepts an exempt topical with zero weight and zero THC', () => {
+    const body = makeCreateBody({ productType: 'topical', thcMgPerUnit: '0' });
+    delete body['weightGramsPerUnit'];
+    expect(CreateProductRequestSchema.safeParse(body).success).toBe(true);
+  });
+
+  it('rejects a beverage whose thcMgPerUnit is not per-serving × servings', () => {
+    const result = CreateProductRequestSchema.safeParse(
+      makeCreateBody({
+        productType: 'beverage',
+        servingCount: 2,
+        thcMgPerServing: '10.000',
+        thcMgPerUnit: '1.000',
+      }),
+    );
+    expect(result.success).toBe(false);
+    expect(result.error?.issues.map((i) => i.path)).toEqual([['thcMgPerUnit']]);
+  });
+
+  it('rejects a beverage that omits its serving data', () => {
+    const result = CreateProductRequestSchema.safeParse(
+      makeCreateBody({ productType: 'beverage', thcMgPerUnit: '10.000' }),
+    );
+    expect(result.success).toBe(false);
+    expect(result.error?.issues.map((i) => i.path)).toEqual([
+      ['thcMgPerServing'],
+      ['servingCount'],
+    ]);
+  });
+
+  it('compares beverage potency exactly (no float rounding at the 10 mg cap)', () => {
+    expect(
+      CreateProductRequestSchema.safeParse(
+        makeCreateBody({
+          productType: 'beverage',
+          servingCount: 1,
+          thcMgPerServing: '10.0000000000000001',
+          thcMgPerUnit: '10.0000000000000001',
+        }),
+      ).success,
+    ).toBe(false);
+  });
+
+  it('reports a malformed numeric field as a field issue instead of crashing the refine', () => {
+    const result = CreateProductRequestSchema.safeParse(
+      makeCreateBody({ thcMgPerUnit: 'abc', thcMgPerServing: '1e3' }),
+    );
+    expect(result.success).toBe(false);
   });
 
   it('rejects imageKeys over the array length cap', () => {
@@ -177,9 +249,22 @@ describe('PatchProductRequestSchema', () => {
     expect(() =>
       PatchProductRequestSchema.parse({
         productType: 'beverage',
-        thcMgPerServing: String(BEVERAGE_LIMITS.MAX_MG_PER_SERVING + 1),
+        thcMgPerServing: String(MN_BEVERAGE_LIMITS.thcMgPerServingMax.toNumber() + 1),
       }),
     ).toThrow();
+  });
+
+  it('compares patch beverage potency exactly and tolerates a malformed value', () => {
+    expect(
+      PatchProductRequestSchema.safeParse({
+        productType: 'beverage',
+        thcMgPerServing: '10.0000000000000001',
+      }).success,
+    ).toBe(false);
+    expect(
+      PatchProductRequestSchema.safeParse({ productType: 'beverage', thcMgPerServing: 'x' })
+        .success,
+    ).toBe(false);
   });
 
   it('defers cap enforcement when only one of {productType, servingCount} is in the patch', () => {
@@ -197,5 +282,54 @@ describe('PatchProductRequestSchema', () => {
     expect(parsed.description).toBeNull();
     expect(parsed.strainType).toBeNull();
     expect(parsed.servingCount).toBeNull();
+  });
+});
+
+describe('product decimal precision matches NUMERIC(10,3) (audit H-1)', () => {
+  function issuePaths(result: { success: boolean; error?: { issues: { path: unknown[] }[] } }) {
+    return result.success ? [] : (result.error?.issues.map((i) => i.path.join('.')) ?? []);
+  }
+
+  it('rejects a weight that would round to 0.000 g on storage', () => {
+    const result = CreateProductRequestSchema.safeParse(
+      makeCreateBody({ weightGramsPerUnit: '0.0004' }),
+    );
+    expect(result.success).toBe(false);
+    expect(issuePaths(result)).toContain('weightGramsPerUnit');
+  });
+
+  it('rejects a beverage whose per-serving THC would round so the unit THC no longer matches', () => {
+    const result = CreateProductRequestSchema.safeParse(
+      makeCreateBody({
+        productType: 'beverage',
+        weightGramsPerUnit: undefined,
+        thcMgPerServing: '3.3335',
+        servingCount: 2,
+        thcMgPerUnit: '6.667',
+      }),
+    );
+    expect(result.success).toBe(false);
+    expect(issuePaths(result)).toContain('thcMgPerServing');
+  });
+
+  it('rejects more than 7 integer digits (NUMERIC(10,3) overflow)', () => {
+    const result = CreateProductRequestSchema.safeParse(
+      makeCreateBody({ thcMgPerUnit: '10000000' }),
+    );
+    expect(issuePaths(result)).toContain('thcMgPerUnit');
+  });
+
+  it('accepts exactly 3 decimal places and integers', () => {
+    expect(
+      CreateProductRequestSchema.safeParse(
+        makeCreateBody({ thcMgPerUnit: '9999999.999', weightGramsPerUnit: '1' }),
+      ).success,
+    ).toBe(true);
+  });
+
+  it('applies the same precision rule to patches', () => {
+    const result = PatchProductRequestSchema.safeParse({ weightGramsPerUnit: '1.2345' });
+    expect(issuePaths(result)).toContain('weightGramsPerUnit');
+    expect(PatchProductRequestSchema.safeParse({ weightGramsPerUnit: '1.234' }).success).toBe(true);
   });
 });

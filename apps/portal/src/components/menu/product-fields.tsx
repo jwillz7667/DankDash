@@ -6,11 +6,20 @@
  * create/patch payload mapper, and the field controls themselves.
  *
  * Numeric potency/weight ride as DECIMAL STRINGS end-to-end (the API stores
- * NUMERIC(10,3)); this form parses/formats them but never does float math. The
- * beverage caps mirrored here (≤10 mg THC/serving, ≤2 servings/container) are a
- * UX preview only — the server re-validates every write and is authoritative.
+ * NUMERIC(10,3)); this form compares them with decimal.js, never float math.
+ * The admission rules previewed here (positive weight / THC for capped types,
+ * the beverage caps and per-unit consistency) come from `@dankdash/compliance`
+ * (`productPotencyViolations`, `MN_BEVERAGE_LIMITS`), the same code the API
+ * runs. They are a UX preview only — the server re-validates every write and
+ * is authoritative.
  * Photos are managed by the editor via {@link ImageUploadField}, not here.
  */
+import {
+  MN_BEVERAGE_LIMITS,
+  productPotencyViolationMessage,
+  productPotencyViolations,
+} from '@dankdash/compliance';
+import { Decimal } from 'decimal.js';
 import { type ReactNode } from 'react';
 import {
   type CreateVendorProductInput,
@@ -43,8 +52,8 @@ export const STRAIN_TYPES: readonly StrainType[] = [
   'balanced',
 ];
 
-export const BEVERAGE_MAX_MG_PER_SERVING = 10;
-export const BEVERAGE_MAX_SERVINGS = 2;
+export const BEVERAGE_MAX_MG_PER_SERVING = MN_BEVERAGE_LIMITS.thcMgPerServingMax.toString();
+export const BEVERAGE_MAX_SERVINGS = MN_BEVERAGE_LIMITS.servingsPerContainerMax;
 
 const DECIMAL_RE = /^\d+(\.\d+)?$/u;
 const SELECT_CLASS =
@@ -131,20 +140,17 @@ export function validateProductForm(form: ProductFormState): string | null {
   if (form.servingCount.trim() !== '' && !/^\d+$/u.test(form.servingCount)) {
     return 'Servings per container must be a whole number or blank.';
   }
-  if (form.productType === 'beverage') {
-    if (
-      form.thcMgPerServing.trim() !== '' &&
-      Number.parseFloat(form.thcMgPerServing) > BEVERAGE_MAX_MG_PER_SERVING
-    ) {
-      return `Beverages cannot exceed ${BEVERAGE_MAX_MG_PER_SERVING}mg THC per serving.`;
-    }
-    if (
-      form.servingCount.trim() !== '' &&
-      Number.parseInt(form.servingCount, 10) > BEVERAGE_MAX_SERVINGS
-    ) {
-      return `Beverages cannot exceed ${BEVERAGE_MAX_SERVINGS} servings per container.`;
-    }
-  }
+  const violations = productPotencyViolations({
+    productType: form.productType,
+    weightGramsPerUnit: new Decimal(
+      form.weightGramsPerUnit.trim() === '' ? '0' : form.weightGramsPerUnit,
+    ),
+    thcMgPerUnit: new Decimal(form.thcMgPerUnit),
+    thcMgPerServing: form.thcMgPerServing.trim() === '' ? null : new Decimal(form.thcMgPerServing),
+    servingCount: form.servingCount.trim() === '' ? null : Number.parseInt(form.servingCount, 10),
+  });
+  const first = violations[0];
+  if (first !== undefined) return productPotencyViolationMessage(first);
   return null;
 }
 
@@ -338,7 +344,8 @@ export function ProductFields({
       {isBeverage ? (
         <p className="rounded-md border border-warning/30 bg-warning-soft px-3 py-2 text-xs text-warning">
           Beverages are capped at {BEVERAGE_MAX_MG_PER_SERVING}mg THC per serving and{' '}
-          {BEVERAGE_MAX_SERVINGS} servings per container (Minn. Stat. § 342.46).
+          {BEVERAGE_MAX_SERVINGS} servings per container, and THC per unit must equal THC per
+          serving × servings (Minn. Stat. § 342.27, subd. (e)).
         </p>
       ) : null}
 

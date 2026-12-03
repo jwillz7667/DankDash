@@ -9,10 +9,12 @@
  *
  *   patch()          — PATCH /v1/admin/products/:id. Empty bodies are
  *                      rejected here (not at the schema layer) so the
- *                      error message can be specific. When `productType`
- *                      changes to `beverage`, or when beverage cap fields
- *                      change, the persisted-row cross-check is run so a
- *                      partial patch cannot land an out-of-spec beverage.
+ *                      error message can be specific. The full admission
+ *                      rules (../product-admission.ts) run on the merged
+ *                      (persisted + patch) product so a partial patch can
+ *                      never land a 0 g flower or an out-of-spec beverage,
+ *                      and a product_type change on a product that has
+ *                      already been sold is a 409 PRODUCT_TYPE_LOCKED.
  *                      Returns 404 on soft-deleted or missing rows.
  *
  *   createLabResult()— POST /v1/admin/products/:id/lab-results. Pre-flights
@@ -37,7 +39,10 @@ import {
 import { ConflictError, NotFoundError, RepositoryError, ValidationError } from '@dankdash/types';
 import { Injectable } from '@nestjs/common';
 import {
-  BEVERAGE_LIMITS,
+  assertPatchedProductAdmissible,
+  assertProductTypeChangeAllowed,
+} from '../product-admission.js';
+import {
   type CreateLabResultRequest,
   type CreateProductRequest,
   type PatchProductRequest,
@@ -96,10 +101,11 @@ export class AdminProductsService {
         });
       }
     }
-    // Cross-check beverage CHECK constraints against the persisted row when
-    // only some of the relevant fields are in the patch — the schema's
-    // refine can only see what the patch carries.
-    this.enforceBeverageInvariants(existing, body);
+    // The schema can only see what the patch carries; re-run the full
+    // admission rules against the merged product, then the sold-type lock.
+    // DB CHECKs and triggers from migration 0027 back both.
+    assertPatchedProductAdmissible(existing, body);
+    await assertProductTypeChangeAllowed(this.products, existing, body.productType);
 
     const patchInput: Partial<Omit<NewProduct, 'id' | 'createdAt'>> = {
       ...(body.categoryId !== undefined ? { categoryId: body.categoryId } : {}),
@@ -160,28 +166,6 @@ export class AdminProductsService {
       throw new RepositoryError(`products ${productId} vanished mid-createLabResult`);
     }
     return projectProduct(product, labs);
-  }
-
-  private enforceBeverageInvariants(existing: Product, patch: PatchProductRequest): void {
-    const nextType = patch.productType ?? existing.productType;
-    if (nextType !== 'beverage') return;
-    const nextThcPerServing = patch.thcMgPerServing ?? existing.thcMgPerServing;
-    if (
-      nextThcPerServing !== null &&
-      Number.parseFloat(nextThcPerServing) > BEVERAGE_LIMITS.MAX_MG_PER_SERVING
-    ) {
-      throw new ValidationError(
-        `Beverages cannot exceed ${BEVERAGE_LIMITS.MAX_MG_PER_SERVING}mg THC per serving`,
-        { productId: existing.id, thcMgPerServing: nextThcPerServing },
-      );
-    }
-    const nextServingCount = patch.servingCount ?? existing.servingCount;
-    if (nextServingCount !== null && nextServingCount > BEVERAGE_LIMITS.MAX_SERVINGS) {
-      throw new ValidationError(
-        `Beverages cannot exceed ${BEVERAGE_LIMITS.MAX_SERVINGS} servings per container`,
-        { productId: existing.id, servingCount: nextServingCount },
-      );
-    }
   }
 }
 
