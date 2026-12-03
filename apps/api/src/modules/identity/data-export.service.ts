@@ -23,6 +23,7 @@ import {
   type FavoritesRepository,
   type NotificationPreferencesRepository,
   type Order,
+  type OrderDisputesRepository,
   type OrderItemsRepository,
   type OrdersRepository,
   type PaymentMethodsRepository,
@@ -46,6 +47,7 @@ export interface DataExportScopedRepos {
   readonly paymentTransactions: PaymentTransactionsRepository;
   readonly orders: OrdersRepository;
   readonly orderItems: OrderItemsRepository;
+  readonly orderDisputes: OrderDisputesRepository;
   readonly ageVerifications: AgeVerificationsRepository;
   readonly favorites: FavoritesRepository;
   readonly pushTokens: PushTokensRepository;
@@ -263,10 +265,17 @@ export class DataExportService {
 
     const out: DataExportOrder[] = [];
     for (const order of all) {
-      const [items, payments] = await Promise.all([
+      const [items, payments, dispute] = await Promise.all([
         repos.orderItems.listForOrder(order.id),
         repos.paymentTransactions.listForOrder(order.id),
+        repos.orderDisputes.findByOrderId(order.id),
       ]);
+      const rated =
+        order.ratedAt !== null ||
+        order.customerRating !== null ||
+        order.customerReview !== null ||
+        order.dispensaryRating !== null ||
+        order.driverRating !== null;
       out.push({
         id: order.id,
         shortCode: order.shortCode,
@@ -286,7 +295,30 @@ export class DataExportService {
         driverTipCents: order.driverTipCents,
         discountCents: order.discountCents,
         totalCents: order.totalCents,
+        promoCodeId: order.promoCodeId,
         deliveryAddressSnapshot: order.deliveryAddressSnapshot,
+        rating: rated
+          ? {
+              overall: order.customerRating,
+              review: order.customerReview,
+              dispensary: order.dispensaryRating,
+              driver: order.driverRating,
+              ratedAt: isoOrNull(order.ratedAt),
+            }
+          : null,
+        // Only disputes the subject opened are theirs to export.
+        dispute:
+          dispute?.openedByUserId === userId
+            ? {
+                id: dispute.id,
+                category: dispute.category,
+                description: dispute.description,
+                status: dispute.status,
+                resolutionNote: dispute.resolutionNote,
+                createdAt: iso(dispute.createdAt),
+                resolvedAt: isoOrNull(dispute.resolvedAt),
+              }
+            : null,
         items: items.map((item) => ({
           id: item.id,
           listingId: item.listingId,

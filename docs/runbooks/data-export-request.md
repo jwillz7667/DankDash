@@ -36,6 +36,9 @@ Included (the subject's own data):
 | `addresses`                                           | every address ever saved, including deleted ones, with coordinates                 |
 | `paymentMethods`                                      | type, bank name, last4, status (not the Aeropay processor reference)               |
 | `orders`                                              | every order with line items, delivery-address snapshot, payments                   |
+| `orders[].rating`                                     | the subject's overall/dispensary/driver ratings and review text                    |
+| `orders[].dispute`                                    | disputes the subject opened: category, description, status, resolution note        |
+| `orders[].promoCodeId`                                | the promo applied (the redemption); `discountCents` is the amount applied          |
 | `ageVerifications`                                    | context, provider, provider session id, outcome, document DOB                      |
 | `identityDocuments`                                   | type, issuing region, verification status (not the number hash)                    |
 | `sessions`                                            | sign-in sessions with IP address and user agent                                    |
@@ -109,3 +112,10 @@ Attorney General).
 - Operator tooling for subjects who cannot sign in.
 - Vendor-user back-office action history (`audit_log`) is not included.
 - Notification history (`notifications`) is not included.
+- Carts (`carts`, `cart_items`) are not included. Carts are transient
+  (they carry an `expires_at`) and are not records of a sale.
+- `promo_redemptions` rows are not exported as such; each one is 1:1 with an
+  order and is represented by `orders[].promoCodeId` plus
+  `orders[].discountCents`.
+- Disputes opened by someone other than the subject on the subject's order
+  are not included (they are the opener's data).

@@ -99,6 +99,30 @@ export const DataExportPaymentSchema = z
   })
   .strict();
 
+/** A dispute the subject opened on one of their own orders. */
+export const DataExportDisputeSchema = z
+  .object({
+    id: z.string().uuid(),
+    category: z.string(),
+    description: z.string(),
+    status: z.string(),
+    resolutionNote: z.string().nullable(),
+    createdAt: isoDateTime,
+    resolvedAt: nullableIsoDateTime,
+  })
+  .strict();
+
+/** Ratings and review text the subject left on an order (all customer-authored). */
+export const DataExportOrderRatingSchema = z
+  .object({
+    overall: z.number().int().nullable(),
+    review: z.string().nullable(),
+    dispensary: z.number().int().nullable(),
+    driver: z.number().int().nullable(),
+    ratedAt: nullableIsoDateTime,
+  })
+  .strict();
+
 export const DataExportOrderSchema = z
   .object({
     id: z.string().uuid(),
@@ -117,7 +141,13 @@ export const DataExportOrderSchema = z
     driverTipCents: z.number().int(),
     discountCents: z.number().int(),
     totalCents: z.number().int(),
+    /** Applied promo (the redemption); `discountCents` is the amount applied. */
+    promoCodeId: z.string().uuid().nullable(),
     deliveryAddressSnapshot: z.unknown(),
+    /** Null when the order was never rated. */
+    rating: DataExportOrderRatingSchema.nullable(),
+    /** Null unless the subject opened a dispute on this order. */
+    dispute: DataExportDisputeSchema.nullable(),
     items: z.array(DataExportOrderItemSchema),
     payments: z.array(DataExportPaymentSchema),
   })

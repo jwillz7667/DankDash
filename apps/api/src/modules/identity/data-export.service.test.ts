@@ -55,8 +55,22 @@ function order(i: number): Order {
     driverTipCents: 0,
     discountCents: 0,
     totalCents: 100,
+    promoCodeId: null,
     deliveryAddressSnapshot: {},
+    customerRating: null,
+    customerReview: null,
+    dispensaryRating: null,
+    driverRating: null,
+    ratedAt: null,
   } as unknown as Order;
+}
+
+const OTHER_USER = '01935f3d-0000-7000-8000-000000000002';
+
+interface DisputeFixture {
+  readonly orderId: string;
+  readonly openedByUserId: string;
+  readonly description: string;
 }
 
 interface Rig {
@@ -65,8 +79,17 @@ interface Rig {
   orderPages: number;
 }
 
-function rig(opts: { user: User | null; orderCount: number; favoriteCount: number }): Rig {
-  const allOrders = Array.from({ length: opts.orderCount }, (_, i) => order(i));
+function rig(opts: {
+  user: User | null;
+  orderCount: number;
+  favoriteCount: number;
+  orderOverrides?: Partial<Order>;
+  disputes?: readonly DisputeFixture[];
+}): Rig {
+  const allOrders = Array.from({ length: opts.orderCount }, (_, i) => ({
+    ...order(i),
+    ...opts.orderOverrides,
+  }));
   const state: Rig = {
     service: undefined as unknown as DataExportService,
     txOptions: [],
@@ -91,6 +114,26 @@ function rig(opts: { user: User | null; orderCount: number; favoriteCount: numbe
       },
     },
     orderItems: { listForOrder: () => Promise.resolve([]) },
+    orderDisputes: {
+      findByOrderId: (orderId: string) => {
+        const d = opts.disputes?.find((x) => x.orderId === orderId);
+        return Promise.resolve(
+          d === undefined
+            ? null
+            : {
+                id: '00000000-0000-7000-8000-0000000000d1',
+                orderId,
+                openedByUserId: d.openedByUserId,
+                category: 'missing_item',
+                description: d.description,
+                status: 'open',
+                resolutionNote: null,
+                createdAt: AT,
+                resolvedAt: null,
+              },
+        );
+      },
+    },
     ageVerifications: { listForUser: () => Promise.resolve([]) },
     favorites: {
       listForUser: (_: string, page: { limit: number; offset: number }) => {
@@ -150,6 +193,60 @@ describe('DataExportService.exportForUser', () => {
     const r = rig({ user: user(), orderCount: 0, favoriteCount: 0 });
     await r.service.exportForUser(USER_ID);
     expect(r.txOptions).toEqual([{ isolationLevel: 'repeatable read', accessMode: 'read only' }]);
+  });
+
+  it('exports ratings, review text and promo; omits rating for unrated orders', async () => {
+    const unrated = await rig({
+      user: user(),
+      orderCount: 1,
+      favoriteCount: 0,
+    }).service.exportForUser(USER_ID);
+    expect(unrated.orders[0]?.rating).toBeNull();
+    expect(unrated.orders[0]?.promoCodeId).toBeNull();
+
+    const promo = '00000000-0000-7000-8000-0000000000a1';
+    const r = rig({
+      user: user(),
+      orderCount: 1,
+      favoriteCount: 0,
+      orderOverrides: {
+        customerRating: 4,
+        customerReview: 'Driver was great',
+        dispensaryRating: 5,
+        driverRating: 3,
+        ratedAt: AT,
+        promoCodeId: promo,
+      },
+    });
+    const out = await r.service.exportForUser(USER_ID);
+    expect(out.orders[0]?.rating).toEqual({
+      overall: 4,
+      review: 'Driver was great',
+      dispensary: 5,
+      driver: 3,
+      ratedAt: AT.toISOString(),
+    });
+    expect(out.orders[0]?.promoCodeId).toBe(promo);
+  });
+
+  it('exports disputes the subject opened and not ones opened by someone else', async () => {
+    const r = rig({
+      user: user(),
+      orderCount: 2,
+      favoriteCount: 0,
+      disputes: [
+        { orderId: order(0).id, openedByUserId: USER_ID, description: 'Missing a pre-roll' },
+        { orderId: order(1).id, openedByUserId: OTHER_USER, description: 'Staff note' },
+      ],
+    });
+    const out = await r.service.exportForUser(USER_ID);
+    const byId = new Map(out.orders.map((o) => [o.id, o]));
+    expect(byId.get(order(0).id)?.dispute).toMatchObject({
+      description: 'Missing a pre-roll',
+      status: 'open',
+    });
+    expect(byId.get(order(1).id)?.dispute).toBeNull();
+    expect(JSON.stringify(out)).not.toContain('Staff note');
   });
 
   it.each([

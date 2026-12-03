@@ -30,6 +30,8 @@ interface ExportBody {
   readonly paymentMethods: readonly { readonly bankName: string | null }[];
   readonly orders: readonly {
     readonly id: string;
+    readonly rating: { readonly overall: number | null; readonly review: string | null } | null;
+    readonly dispute: { readonly description: string } | null;
     readonly items: readonly unknown[];
     readonly payments: readonly { readonly amountCents: number }[];
   }[];
@@ -108,6 +110,15 @@ describe('privacy — data export + account deletion', () => {
   it('exports the caller’s own data with no-store and no internal secrets', async () => {
     const orderId = await insertCanceledOrder();
     await seedDeviceTrail();
+    const pool = getPool();
+    await pool.sql`
+      UPDATE orders SET customer_rating = 2, customer_review = 'Bag arrived torn', rated_at = now()
+      WHERE id = ${orderId}
+    `;
+    await pool.sql`
+      INSERT INTO order_disputes (order_id, dispensary_id, opened_by_user_id, category, description)
+      VALUES (${orderId}, ${SEED_IDS.dispensary.mpls}, ${ALICE}, 'quality', 'Edibles were melted')
+    `;
     const token = signTokenFor(app, { userId: ALICE, role: 'customer' });
 
     const res = await app.inject({ method: 'GET', url: '/v1/me/export', headers: bearer(token) });
@@ -123,6 +134,8 @@ describe('privacy — data export + account deletion', () => {
     const order = body.orders.find((o) => o.id === orderId);
     expect(order?.items).toHaveLength(1);
     expect(order?.payments[0]?.amountCents).toBe(4700);
+    expect(order?.rating).toMatchObject({ overall: 2, review: 'Bag arrived torn' });
+    expect(order?.dispute?.description).toBe('Edibles were melted');
     expect(body.sessions.some((s) => s.ipAddress === '203.0.113.7')).toBe(true);
     expect(body.pushDevices).toHaveLength(1);
 

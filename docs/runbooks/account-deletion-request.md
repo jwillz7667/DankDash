@@ -56,14 +56,15 @@ Order of operations:
 
 ### Retained (by law, not deleted)
 
-| Record                                                         | Why                                      | Note                                                   |
-| -------------------------------------------------------------- | ---------------------------------------- | ------------------------------------------------------ |
-| `orders`, `order_items`                                        | OCM sale records (5 years per spec §8.2) | `delivery_address_snapshot` keeps the delivery address |
-| `order_events`, `order_status_history`                         | append-only audit trail                  | cannot be modified (DB triggers)                       |
-| `payment_transactions`, `ledger_entries`, `refunds`, `payouts` | IRS (7 years)                            | reference the anonymized user and payment-method rows  |
-| `age_verifications`, `user_id_documents`                       | age-verification proof                   | document numbers are stored only as HMAC hashes        |
-| `compliance_checks`, `metrc_transactions`                      | regulatory audit                         |                                                        |
-| `notifications`                                                | delivery log                             | not scrubbed today — see "Known gaps"                  |
+| Record                                                         | Why                                      | Note                                                                                                                     |
+| -------------------------------------------------------------- | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `orders`, `order_items`                                        | OCM sale records (5 years per spec §8.2) | `delivery_address_snapshot` keeps the delivery address; `customer_review` free text is kept as written (may contain PII) |
+| `order_disputes`                                               | refund / chargeback evidence             | `description` and `resolution_note` free text are kept as written (may contain PII)                                      |
+| `order_events`, `order_status_history`                         | append-only audit trail                  | cannot be modified (DB triggers)                                                                                         |
+| `payment_transactions`, `ledger_entries`, `refunds`, `payouts` | IRS (7 years)                            | reference the anonymized user and payment-method rows                                                                    |
+| `age_verifications`, `user_id_documents`                       | age-verification proof                   | document numbers are stored only as HMAC hashes                                                                          |
+| `compliance_checks`, `metrc_transactions`                      | regulatory audit                         |                                                                                                                          |
+| `notifications`                                                | delivery log                             | not scrubbed today — see "Known gaps"                                                                                    |
 
 Drivers: the `drivers` row (vehicle, insurance key, payout account ref) is
 **not** touched by `DELETE /v1/me`. See "Known gaps".
@@ -136,3 +137,14 @@ it with engineering if a hold is placed on an active user.
 - **Notification log.** `notifications` rows (rendered email/SMS bodies) are
   not scrubbed.
 - **Provider deletion calls.** No automated Persona/Veriff/Aeropay deletion.
+- **Free text on retained rows.** `orders.customer_review`,
+  `order_disputes.description` and `order_disputes.resolution_note` are kept
+  verbatim and can name the user or an address. Whether review text (no
+  statutory retention need) is blanked on deletion, and whether dispute
+  text is redacted once the dispute's refund window closes, is a
+  product/legal decision. Until then, a deletion request that asks for
+  these to be removed is escalated to legal.
+- **Carts.** Active `carts` / `cart_items` are not deleted by
+  `DELETE /v1/me`; they hold listing ids and quantities only. Carts carry an
+  `expires_at`, but no scheduled job deletes expired carts today
+  (`CartsRepository.deleteExpired` has no caller).
