@@ -196,11 +196,15 @@ export async function buildServer(options: BuildServerOptions): Promise<Realtime
       await closeRedisAdapter(adapterClients);
     }
     if (consumerClient.status !== 'end' && consumerClient.status !== 'wait') {
-      await consumerClient.quit().catch(() => undefined);
+      await consumerClient.quit().catch(() => {
+        consumerClient.disconnect();
+      });
     }
     if (options.streamClient === undefined) {
       if (streamClient.status !== 'end' && streamClient.status !== 'wait') {
-        await streamClient.quit().catch(() => undefined);
+        await streamClient.quit().catch(() => {
+          streamClient.disconnect();
+        });
       }
     }
   }

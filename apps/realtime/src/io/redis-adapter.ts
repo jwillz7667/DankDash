@@ -67,5 +67,8 @@ export async function closeRedisAdapter(clients: RedisAdapterClients): Promise<v
 
 async function safeQuit(client: Redis): Promise<void> {
   if (client.status === 'end' || client.status === 'wait') return;
-  await client.quit().catch(() => undefined);
+  // A failed QUIT (socket already broken) falls back to a hard close.
+  await client.quit().catch(() => {
+    client.disconnect();
+  });
 }

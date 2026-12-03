@@ -73,7 +73,10 @@ class RedisShutdown implements OnApplicationShutdown {
     // never connected (lazyConnect in tests) status is 'wait' and quit
     // throws; ignore that path.
     if (this.client.status === 'wait' || this.client.status === 'end') return;
-    await this.client.quit().catch(() => undefined);
+    // A failed QUIT (socket already broken) falls back to a hard close.
+    await this.client.quit().catch(() => {
+      this.client.disconnect();
+    });
   }
 }
 
