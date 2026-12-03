@@ -20,6 +20,7 @@ import {
   runPayoutReconciliationJob,
   type PayoutReconciliationJobDeps,
 } from '../../src/jobs/payout-reconciliation/payout-reconciliation.job.js';
+import { createJobPool } from './job-pool.js';
 
 const LOGGER = pino({ level: 'silent' });
 
@@ -55,6 +56,7 @@ class TestEnvNotSetError extends Error {
 }
 
 let pool: Pool;
+let jobPool: Pool;
 let payouts: PayoutsRepository;
 let aeropay: FakeAeropayReadClient;
 let deps: PayoutReconciliationJobDeps;
@@ -70,10 +72,13 @@ describe('runPayoutReconciliationJob — integration', () => {
       prepare: false,
       slowQueryThresholdMs: 10_000,
     });
-    payouts = new PayoutsRepository(pool.db);
+    // Job code runs as the production worker role in `system` context.
+    jobPool = createJobPool();
+    payouts = new PayoutsRepository(jobPool.db);
   }, 120_000);
 
   afterAll(async () => {
+    await jobPool.close();
     await pool.close();
   });
 

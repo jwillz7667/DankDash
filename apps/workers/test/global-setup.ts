@@ -12,10 +12,14 @@ let testDb: TestDatabase | undefined;
 export default async function (): Promise<() => Promise<void>> {
   testDb = await setupTestDb();
   process.env['TEST_DATABASE_URL'] = testDb.connectionString;
-  // Role with the production `dankdash_app` privileges (NOSUPERUSER
-  // NOBYPASSRLS, not the owner): job code under test connects as it with the
-  // workers' `system` RLS context, so the suites prove the jobs work with
-  // row-level security enforced (migration 0035).
+  // Production role layout (docs/runbooks/database-roles.md): the owner
+  // role takes every schema object (NOSUPERUSER NOBYPASSRLS, so FORCEd RLS
+  // binds it) and is what job code under test connects as, with the
+  // workers' `system` context (test/integration/job-pool.ts). The app role
+  // is created after it so it gets the runbook's default privileges on
+  // objects the owner creates later (rolled-over partitions).
+  const ownerRole = await testDb.createOwnerRole();
+  process.env['TEST_OWNER_DATABASE_URL'] = ownerRole.connectionString;
   const appRole = await testDb.createAppRole();
   process.env['TEST_APP_DATABASE_URL'] = appRole.connectionString;
   return async () => {

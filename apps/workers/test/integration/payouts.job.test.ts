@@ -33,6 +33,7 @@ import {
 import { pino } from 'pino';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { runPayoutJob, type PayoutJobDeps } from '../../src/jobs/payouts/payout.job.js';
+import { createJobPool } from './job-pool.js';
 
 const LOGGER = pino({ level: 'silent' });
 
@@ -91,19 +92,11 @@ describe('runPayoutJob — Phase 6.8 integration', () => {
       prepare: false,
       slowQueryThresholdMs: 10_000,
     });
-    // The job itself runs as the non-superuser app role in the workers'
-    // `system` RLS context, exactly as apps/workers/src/main.ts wires it;
-    // `pool` (superuser) only builds and inspects fixtures.
-    const appUrl = process.env['TEST_APP_DATABASE_URL'];
-    if (appUrl === undefined || appUrl.length === 0) throw new TestEnvNotSetError();
-    jobPool = createPool({
-      databaseUrl: appUrl,
-      logger: LOGGER,
-      maxConnections: 4,
-      prepare: false,
-      slowQueryThresholdMs: 10_000,
-      rlsContext: 'system',
-    });
+    // The job itself runs as the production worker role (non-superuser
+    // schema owner, bound by FORCEd RLS) in the `system` context, exactly as
+    // apps/workers/src/main.ts wires it; `pool` (superuser) only builds and
+    // inspects fixtures.
+    jobPool = createJobPool();
     aeropay = new FakeAeropayPayoutsClient();
     deps = {
       dispensaries: new DispensariesRepository(jobPool.db),
