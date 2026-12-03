@@ -2,7 +2,6 @@ import Foundation
 import ComposableArchitecture
 import DankDashDomain
 import DankDashNetwork
-import SocketIO
 
 /// Client for the `/customer` realtime namespace. Reducers depend on
 /// this struct rather than `SocketIO` directly so TestStore tests
@@ -11,23 +10,22 @@ import SocketIO
 /// The single persistent connection model is per-app-lifecycle: the
 /// first `subscribe` opens the socket, subsequent subscribes re-use it,
 /// and `disconnect` tears the whole thing down. Cancelling a subscribe
-/// stream unsubscribes the room but leaves the connection up — the
-/// next subscriber finds a warm socket.
+/// stream drops that subscriber but leaves the connection up — the next
+/// subscriber finds a warm socket.
 ///
-/// Reconnect / re-subscribe is built into the actor that backs `.live`
-/// (`RealtimeSocketConnection`); on reconnect every room that was
-/// subscribed at disconnect-time is resubscribed before the streams
-/// emit again.
+/// The server joins every `/customer` socket to its user's room on
+/// handshake and fans every order event for that user into it; there is
+/// no per-order subscribe on the wire. The actor routes each event to the
+/// subscribers of its `orderId`.
 public struct RealtimeClient: Sendable {
   /// Subscribe to events for one order. The stream yields exactly the
   /// `RealtimeOrderEvent` cases — unknown event names from a future
-  /// server release are silently dropped. Cancelling the stream
-  /// unsubscribes the order room.
+  /// server release are silently dropped. Cancelling the stream drops
+  /// the subscriber.
   public var subscribe: @Sendable (UUID) async -> AsyncThrowingStream<RealtimeOrderEvent, Error>
 
-  /// Drops the order subscription without cancelling the AsyncThrowingStream
-  /// directly. Either path works — the actor reconciles both. Tests use
-  /// this to assert the "stream cancellation emits unsubscribe" path.
+  /// Finishes every subscriber stream for the order without the caller
+  /// holding the stream.
   public var unsubscribe: @Sendable (UUID) async -> Void
 
   /// Closes the underlying connection and finishes every active stream.
@@ -50,9 +48,7 @@ public struct RealtimeClient: Sendable {
 public extension RealtimeClient {
   /// Production binding. Opens a single `SocketManager` against the
   /// `/customer` namespace, JWT in `auth.token`, with SocketIO's built-in
-  /// reconnect (exponential backoff capped at 30s) enabled. On reconnect
-  /// the actor re-emits `subscribe:order:<id>` for every order id with
-  /// an open continuation.
+  /// reconnect (exponential backoff capped at 30s) enabled.
   static func live(
     baseURL: URL,
     accessToken: @Sendable @escaping () async throws -> String
@@ -119,23 +115,29 @@ public extension DependencyValues {
 
 // MARK: - SocketIO-backed connection
 
-/// Actor that owns the single SocketIO connection and the map of
-/// subscriber continuations. Isolated to keep `SocketManager` and
-/// `SocketIOClient` (which are not `Sendable`) inside one actor context.
-/// Public surface is the three methods called by `RealtimeClient.live`.
+/// Actor that owns the single SocketIO connection and the subscriber
+/// registry. Library calls go through ``SocketIOHandle``, which confines
+/// them to the library's handle queue; the actor only holds the handle.
 actor RealtimeSocketConnection {
+  private typealias Continuation = AsyncThrowingStream<RealtimeOrderEvent, Error>.Continuation
+
   private let baseURL: URL
   private let accessTokenProvider: @Sendable () async throws -> String
 
-  /// SocketIO state. Lazily constructed on first subscribe so the simple
-  /// case ("user never opens Orders tab") doesn't open a socket.
-  private var manager: SocketManager?
-  private var socket: SocketIOClient?
+  /// Lazily created on first subscribe so the simple case ("user never
+  /// opens Orders tab") doesn't open a socket. `nil` again after a
+  /// teardown or a failed bootstrap, so the next subscribe retries.
+  private var handle: SocketIOHandle?
+  /// Bumped by every bootstrap and teardown. Async work started for an
+  /// older socket (token fetch, library callbacks) checks it and drops
+  /// itself instead of acting on the current one.
+  private var generation = 0
+  private var isConnected = false
+  private var backoff = RealtimeReconnectBackoff()
+  private var pendingBootstrap: Task<Void, Never>?
 
-  /// Open subscribers keyed by order id. The continuation is the source
-  /// of truth — terminating it (via `finish` or cancel) removes the
-  /// subscription.
-  private var continuations: [UUID: AsyncThrowingStream<RealtimeOrderEvent, Error>.Continuation] = [:]
+  /// Open subscribers, one entry per `subscribe` call.
+  private var subscribers = OrderSubscriptionRegistry<Continuation>()
 
   /// One token-refresh reconnect per connect cycle (reset on a
   /// successful handshake). Without the guard, an expired *refresh*
@@ -151,138 +153,181 @@ actor RealtimeSocketConnection {
   }
 
   func subscribe(orderId: UUID) -> AsyncThrowingStream<RealtimeOrderEvent, Error> {
-    AsyncThrowingStream { [weak self] continuation in
-      guard let self else {
-        continuation.finish()
-        return
-      }
-      Task { await self.storeContinuation(orderId: orderId, continuation: continuation) }
-      continuation.onTermination = { [weak self] _ in
-        guard let self else { return }
-        Task { await self.removeContinuation(orderId: orderId) }
-      }
+    // Register synchronously on the actor: the termination handler can
+    // only ever remove this subscription's own token.
+    let (stream, continuation) = AsyncThrowingStream<RealtimeOrderEvent, Error>.makeStream()
+    let token = UUID()
+    subscribers.insert(token: token, orderId: orderId, value: continuation)
+    continuation.onTermination = { [weak self] _ in
+      guard let self else { return }
+      Task { await self.removeSubscriber(token: token) }
     }
+    ensureConnected()
+    return stream
   }
 
   func unsubscribe(orderId: UUID) {
-    if let existing = continuations.removeValue(forKey: orderId) {
-      existing.finish()
+    for continuation in subscribers.removeAll(orderId: orderId) {
+      continuation.finish()
     }
-    emitUnsubscribe(orderId)
   }
 
   func shutdown() {
-    for (_, continuation) in continuations {
+    for continuation in subscribers.removeAll() {
       continuation.finish()
     }
-    continuations.removeAll()
-    socket?.disconnect()
-    socket = nil
-    manager = nil
+    tearDownSocket()
+    pendingBootstrap?.cancel()
+    pendingBootstrap = nil
+    backoff.reset()
   }
 
-  // MARK: - Continuation map
+  // MARK: - Subscribers
 
-  private func storeContinuation(
-    orderId: UUID,
-    continuation: AsyncThrowingStream<RealtimeOrderEvent, Error>.Continuation
-  ) {
-    if let previous = continuations[orderId] {
-      previous.finish()
+  private func removeSubscriber(token: UUID) {
+    subscribers.remove(token: token)
+  }
+
+  private func failAll(with error: RealtimeClientError) {
+    for continuation in subscribers.removeAll() {
+      continuation.finish(throwing: error)
     }
-    continuations[orderId] = continuation
-    ensureConnectedAndSubscribed(to: orderId)
   }
 
-  private func removeContinuation(orderId: UUID) {
-    continuations.removeValue(forKey: orderId)
-    emitUnsubscribe(orderId)
-  }
-
-  /// Emitting while disconnected makes socket.io-client-swift raise a
-  /// clientEvent `.error` ("Tried emitting when not connected") that the
-  /// error handler used to turn into a failAll — closing one order's
-  /// screen during a reconnect killed every other order's stream. A
-  /// disconnected socket holds no server-side rooms anyway, so the emit
-  /// is pointless; drop it.
-  private func emitUnsubscribe(_ orderId: UUID) {
-    guard socket?.status == .connected else { return }
-    socket?.emit("unsubscribe:order", orderId.uuidString.lowercased())
+  private func yield(_ event: RealtimeOrderEvent, generation eventGeneration: Int) {
+    guard eventGeneration == generation else { return }
+    for continuation in subscribers.values(for: event.orderId) {
+      continuation.yield(event)
+    }
   }
 
   // MARK: - SocketIO lifecycle
 
-  private func ensureConnectedAndSubscribed(to orderId: UUID) {
-    if manager == nil {
+  /// Opens the socket unless one is open or a retry is already scheduled.
+  /// After a failed bootstrap the next attempt waits out the backoff, so a
+  /// broken token source can't spin a tight reconnect loop.
+  private func ensureConnected() {
+    guard handle == nil, pendingBootstrap == nil else { return }
+    let delay = backoff.delay(from: Date())
+    guard delay > 0 else {
       bootstrap()
+      return
     }
-    if socket?.status == .connected {
-      socket?.emit("subscribe:order", orderId.uuidString.lowercased())
+    pendingBootstrap = Task { [weak self] in
+      do {
+        try await Task.sleep(for: .seconds(delay))
+      } catch {
+        return  // Cancelled by shutdown.
+      }
+      await self?.runPendingBootstrap()
     }
   }
 
+  private func runPendingBootstrap() {
+    pendingBootstrap = nil
+    guard handle == nil, !subscribers.isEmpty else { return }
+    bootstrap()
+  }
+
   private func bootstrap() {
-    // No `.connectParams` token — the server reads only
-    // `handshake.auth.token`, which `connect(withPayload:)` supplies.
-    let config: SocketIOClientConfiguration = [
-      .compress,
-      .reconnects(true),
-      .reconnectWait(1),
-      .reconnectWaitMax(30),
-      .forceWebsockets(true)
-    ]
-    let manager = SocketManager(socketURL: baseURL, config: config)
-    let socket = manager.socket(forNamespace: "/customer")
-    self.manager = manager
-    self.socket = socket
-    installHandlers(on: socket)
+    generation += 1
+    let current = generation
+    let handle = SocketIOHandle(
+      baseURL: baseURL,
+      namespace: "/customer",
+      queueLabel: "com.dankdash.realtime.customer"
+    )
+    self.handle = handle
+    isConnected = false
+    installHandlers(on: handle, generation: current)
 
     let provider = accessTokenProvider
     Task { [weak self] in
       do {
         let token = try await provider()
-        await self?.connect(with: token)
+        await self?.connect(with: token, generation: current)
       } catch {
-        await self?.failAll(with: .connectionFailed("no access token: \(error)"))
+        await self?.bootstrapFailed(generation: current, detail: "no access token: \(error)")
       }
     }
   }
 
-  private func connect(with token: String) {
-    socket?.connect(withPayload: ["token": token])
+  /// A bootstrap that never reached the handshake leaves nothing worth
+  /// keeping: drop the socket so the next `ensureConnected` builds a fresh
+  /// one (after the backoff), and fail the subscribers so the tracking
+  /// screen falls back to polling and resubscribes.
+  private func bootstrapFailed(generation failed: Int, detail: String) {
+    guard failed == generation else { return }
+    tearDownSocket()
+    backoff.recordFailure(at: Date())
+    failAll(with: .connectionFailed(detail))
   }
 
-  private func handleConnected() {
+  private func tearDownSocket() {
+    handle?.disconnect()
+    handle = nil
+    isConnected = false
+    generation += 1
+  }
+
+  private func connect(with token: String, generation target: Int) {
+    guard target == generation, let handle else { return }
+    handle.connect(token: token)
+  }
+
+  private func handleConnected(generation connected: Int) {
+    guard connected == generation else { return }
+    isConnected = true
     hasRetriedAuthThisCycle = false
-    resubscribeAll()
+    backoff.reset()
+  }
+
+  private func handleDisconnected(generation disconnected: Int) {
+    guard disconnected == generation else { return }
+    isConnected = false
   }
 
   /// `clientEvent: .error` carries everything from handshake rejections
   /// to library-internal emit complaints, so triage before failing
   /// subscriber streams.
-  private func handleSocketError(_ detail: String) {
+  private func handleSocketError(_ detail: String, generation errored: Int) {
+    guard errored == generation else { return }
     // Emit-while-disconnected noise: the reconnect machinery is already
     // on it, and the other orders' streams must survive.
     if detail.contains("Tried emitting when not connected") { return }
 
-    guard Self.isAuthRejection(detail), !hasRetriedAuthThisCycle else {
+    guard Self.isAuthRejection(detail) else {
+      failAll(with: .connectionFailed(detail))
+      return
+    }
+
+    guard !hasRetriedAuthThisCycle else {
+      // The refreshed token bounced too. The namespace middleware will
+      // never accept this socket, and `ensureConnected` only rebuilds when
+      // no socket exists, so keeping it would leave realtime dead until
+      // sign-out. Treat it like a failed bootstrap: drop the socket, back
+      // off, and let the next subscribe build a fresh one with a new token.
+      tearDownSocket()
+      backoff.recordFailure(at: Date())
+      hasRetriedAuthThisCycle = false
       failAll(with: .connectionFailed(detail))
       return
     }
 
     // The handshake bounced on a stale JWT (the access token outlives
     // its 15-min TTL whenever a tracking screen opens later). Mint a
-    // fresh one and reconnect — `connect(withPayload:)` replaces the
-    // library's stored connectPayload, so its own auto-reconnects carry
-    // the new token from here on.
+    // fresh one and reconnect — the new connect payload replaces the
+    // library's stored one, so its own auto-reconnects carry the new
+    // token from here on.
     hasRetriedAuthThisCycle = true
     let provider = accessTokenProvider
+    let current = generation
     Task { [weak self] in
       do {
         let token = try await provider()
-        await self?.connect(with: token)
+        await self?.connect(with: token, generation: current)
       } catch {
-        await self?.failAll(with: .connectionFailed("token refresh failed: \(error)"))
+        await self?.bootstrapFailed(generation: current, detail: "token refresh failed: \(error)")
       }
     }
   }
@@ -296,57 +341,52 @@ actor RealtimeSocketConnection {
       || detail.contains("UNAUTHENTICATED")
   }
 
-  private func failAll(with error: RealtimeClientError) {
-    for (_, continuation) in continuations {
-      continuation.finish(throwing: error)
-    }
-    continuations.removeAll()
-  }
-
-  private func resubscribeAll() {
-    guard let socket else { return }
-    for orderId in continuations.keys {
-      socket.emit("subscribe:order", orderId.uuidString.lowercased())
-    }
-  }
-
-  private func yield(_ event: RealtimeOrderEvent) {
-    continuations[event.orderId]?.yield(event)
-  }
-
   // MARK: - SocketIO handlers
 
-  private func installHandlers(on socket: SocketIOClient) {
-    socket.on(clientEvent: .connect) { [weak self] _, _ in
+  private func installHandlers(on socketHandle: SocketIOHandle, generation current: Int) {
+    socketHandle.on(.connect) { [weak self] _ in
       guard let self else { return }
-      Task { await self.handleConnected() }
+      Task { await self.handleConnected(generation: current) }
     }
-    socket.on(clientEvent: .error) { [weak self] data, _ in
+    socketHandle.on(.disconnect) { [weak self] _ in
+      guard let self else { return }
+      Task { await self.handleDisconnected(generation: current) }
+    }
+    socketHandle.on(.error) { [weak self] data in
       guard let self else { return }
       let detail = data.first.map { "\($0)" } ?? "unknown"
-      Task { await self.handleSocketError(detail) }
-    }
-    socket.on("order:status_changed") { [weak self] data, _ in
-      self?.handle(eventName: "order:status_changed", data: data)
-    }
-    socket.on("driver:location") { [weak self] data, _ in
-      self?.handle(eventName: "driver:location", data: data)
+      Task { await self.handleSocketError(detail, generation: current) }
     }
     // Server emits the ETA refresh as `customer:eta_updated` (see
     // packages/realtime-events REALTIME_EVENT_TYPES). There is no
     // `order:driver_assigned` event — driver assignment arrives as a
     // `order:status_changed` → `driver_assigned`, and OrderTracking
     // self-heals the driver profile with a one-shot detail refetch.
-    socket.on("customer:eta_updated") { [weak self] data, _ in
-      self?.handle(eventName: "customer:eta_updated", data: data)
+    for eventName in ["order:status_changed", "driver:location", "customer:eta_updated"] {
+      socketHandle.on(eventName) { [weak self] data in
+        self?.route(eventName: eventName, data: data, generation: current)
+      }
     }
   }
 
-  private nonisolated func handle(eventName: String, data: [Any]) {
+  private nonisolated func route(eventName: String, data: [Any], generation current: Int) {
     guard let dict = data.first as? [String: Any] else { return }
     guard let payload = try? JSONSerialization.data(withJSONObject: dict) else { return }
     guard let event = RealtimeEventParser.parse(name: eventName, payload: payload) else { return }
-    Task { [weak self] in await self?.yield(event) }
+    Task { [weak self] in await self?.yield(event, generation: current) }
+  }
+
+  // MARK: - Test hooks
+
+  var subscriberCount: Int { subscribers.count }
+
+  /// Whether a socket is held (open or connecting).
+  var hasSocket: Bool { handle != nil }
+
+  /// Feeds `detail` through the `clientEvent: .error` path of the current
+  /// socket, as the library would.
+  func simulateSocketError(_ detail: String) {
+    handleSocketError(detail, generation: generation)
   }
 }
 

@@ -1,13 +1,7 @@
 import Foundation
-import os
 import ComposableArchitecture
 import DankDashNetwork
 import DankDashStorage
-
-/// Subsystem-scoped logger for the token store. Only ever logs error
-/// *types* (a `KeychainError`/`BiometricAccessControlError`) — never the
-/// token bytes — so it carries no Restricted data.
-private let tokenStoreLog = Logger(subsystem: "com.dankdash", category: "TokenStore")
 
 /// `@DependencyClient`-style wrapper around the Keychain so reducers
 /// don't import Security directly and tests can stub the surface.
@@ -58,53 +52,23 @@ public extension TokenStore {
   /// native apps never gate on biometry.) The 30-day sliding refresh token
   /// keeps the user signed in indefinitely with periodic use.
   ///
-  /// `cache` is the process-lifetime home of the refresh token — `persist`
-  /// primes it and `loadRefresh` consults it first so a hot session avoids
-  /// even the cheap keychain round-trip.
-  static func live(
-    keychain: KeychainStore,
-    cache: SessionTokenCache
-  ) -> TokenStore {
+  /// Every read and write goes through the same ``KeychainAuthInterceptor``
+  /// the `APIClient` uses, so a login persist and a sign-out clear move the
+  /// one session generation that guards the refresh path.
+  static func live(interceptor: KeychainAuthInterceptor) -> TokenStore {
     TokenStore(
-      loadAccess: { try? keychain.optionalString(forAccount: AccountKey.access) },
-      loadRefresh: {
-        if let cached = await cache.currentRefreshToken() { return cached }
-        guard let token = try? keychain.optionalString(forAccount: AccountKey.refresh) else {
+      loadAccess: {
+        do {
+          return try await interceptor.accessToken()
+        } catch {
+          // `.unauthorized` is the "no stored token" signal; nothing to log.
           return nil
         }
-        await cache.setRefreshToken(token)
-        return token
       },
-      persist: { tokens in
-        do {
-          try keychain.setString(
-            tokens.accessToken,
-            forAccount: AccountKey.access,
-            protection: .afterFirstUnlock
-          )
-        } catch {
-          tokenStoreLog.error("Failed to persist access token: \(String(describing: error), privacy: .public)")
-        }
-        do {
-          try keychain.setString(
-            tokens.refreshToken,
-            forAccount: AccountKey.refresh,
-            protection: .afterFirstUnlock
-          )
-        } catch {
-          tokenStoreLog.error("Failed to persist refresh token: \(String(describing: error), privacy: .public)")
-        }
-        await cache.setRefreshToken(tokens.refreshToken)
-      },
-      clear: {
-        try? keychain.remove(account: AccountKey.access)
-        try? keychain.remove(account: AccountKey.refresh)
-        await cache.clear()
-      },
-      hasSession: {
-        keychain.contains(account: AccountKey.access)
-          && keychain.contains(account: AccountKey.refresh)
-      }
+      loadRefresh: { await interceptor.refreshToken() },
+      persist: { tokens in await interceptor.persist(tokens: tokens) },
+      clear: { await interceptor.clearTokens() },
+      hasSession: { interceptor.hasStoredSession() }
     )
   }
 

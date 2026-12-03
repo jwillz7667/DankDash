@@ -1,0 +1,27 @@
+// Release configuration for both iOS apps (DankDasher includes this file).
+// The production hosts the apps already shipped against.
+//
+// `//` starts a comment in an xcconfig, so every URL is written with `$()`
+// between the two slashes.
+
+DANKDASH_API_BASE_URL = https:/$()/dankdashapi-production.up.railway.app
+DANKDASH_REALTIME_BASE_URL = https:/$()/dankdashrealtime-production.up.railway.app
+// Must match the API's CHECKOUT_BASE_URL: the handoff exchange URL is
+// only opened when its host equals this one.
+DANKDASH_CHECKOUT_BASE_URL = https:/$()/app.dankdash.com/checkout
+// Aeropay redirects here after the hosted bank-link flow (consumer and
+// driver). checkout-web serves the page.
+DANKDASH_PAYMENT_LINK_RETURN_URL = https:/$()/app.dankdash.com/payment-methods/linked
+// One CDN host for both apps and every configuration.
+DANKDASH_CDN_BASE_URL = https:/$()/cdn.dankdash.business
+// Hosts the in-app Safari sheet may open (comma-separated; subdomains
+// included). The checkout host comes from DANKDASH_CHECKOUT_BASE_URL.
+DANKDASH_AEROPAY_HOSTS = aeropay.com
+DANKDASH_PERSONA_HOSTS = withpersona.com
+DANKDASH_ALLOW_LOOPBACK_HTTP = NO
+
+// No ATS exception ships: see Debug.xcconfig. The plist's
+// NSAppTransportSecurity block is preprocessed out here.
+INFOPLIST_PREPROCESS = YES
+INFOPLIST_OTHER_PREPROCESSOR_FLAGS = -traditional
+INFOPLIST_PREPROCESSOR_DEFINITIONS = DANKDASH_ALLOWS_LOCAL_NETWORKING=0

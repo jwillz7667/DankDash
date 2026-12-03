@@ -14,15 +14,36 @@ final class DriverApplicationDraftTests: XCTestCase {
     color: "Blue"
   )
 
-  private func makeDocument(slot: DocumentSlot) -> DraftDocument {
+  private func makeDocument(slot: DocumentSlot, uploaded: Bool = true) -> DraftDocument {
     DraftDocument(
       id: UUID(),
       slot: slot,
       localFileURL: URL(fileURLWithPath: "/tmp/\(slot.rawValue).jpg"),
       mimeType: "image/jpeg",
       capturedAt: Date(timeIntervalSince1970: 0),
-      sizeBytes: 1024
+      sizeBytes: 1024,
+      storageKey: uploaded ? "drivers/u1/documents/\(slot.uploadKind).jpg" : nil
     )
+  }
+
+  /// H-21: a document staged on the device but not acknowledged by the
+  /// server is still missing; the old check counted any picked file.
+  func test_validate_flagsDocumentThatWasNotUploaded() {
+    var documents = fullDocumentsMap
+    documents[.vehicleRegistration] = makeDocument(slot: .vehicleRegistration, uploaded: false)
+    let draft = DriverApplicationDraft(
+      vehicle: completeVehicle,
+      licenseNumber: "MN-12345678",
+      documents: documents
+    )
+    XCTAssertEqual(draft.validate(), [.documentMissing(.vehicleRegistration)])
+    XCTAssertFalse(draft.isReadyToSubmit)
+  }
+
+  func test_documentSlot_uploadKindsMatchContract() {
+    XCTAssertEqual(DocumentSlot.driversLicense.uploadKind, "license")
+    XCTAssertEqual(DocumentSlot.vehicleInsurance.uploadKind, "insurance")
+    XCTAssertEqual(DocumentSlot.vehicleRegistration.uploadKind, "registration")
   }
 
   private var fullDocumentsMap: [DocumentSlot: DraftDocument] {

@@ -38,7 +38,13 @@ public extension PaymentMethodAPIClient {
   /// Production binding. `returnURL` is the absolute URL Aeropay redirects
   /// to after the user completes the hosted bank-link flow; it's injected
   /// here so the API surface stays agnostic about the consumer host.
-  static func live(apiClient: APIClient, returnURL: URL) -> PaymentMethodAPIClient {
+  /// `hostedURLPolicy` restricts the Aeropay page the Safari sheet may
+  /// open.
+  static func live(
+    apiClient: APIClient,
+    returnURL: URL,
+    hostedURLPolicy: ExternalURLPolicy = .httpsOnly
+  ) -> PaymentMethodAPIClient {
     PaymentMethodAPIClient(
       listPaymentMethods: {
         let dto = try await apiClient.send(PaymentMethodsEndpoints.listPaymentMethods())
@@ -47,7 +53,7 @@ public extension PaymentMethodAPIClient {
       linkAeropay: {
         let body = LinkAeropayRequestDTO(returnUrl: returnURL.absoluteString)
         let dto = try await apiClient.send(PaymentMethodsEndpoints.linkAeropay(body: body))
-        guard let session = dto.link.toDomain() else {
+        guard let session = dto.link.toDomain(policy: hostedURLPolicy) else {
           throw PaymentMethodAPIError.malformedPayload("AeropayLinkSession")
         }
         return session

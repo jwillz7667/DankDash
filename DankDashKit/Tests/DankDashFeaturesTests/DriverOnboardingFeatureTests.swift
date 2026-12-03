@@ -119,7 +119,10 @@ final class DriverOnboardingFeatureTests: XCTestCase {
 
   // MARK: - Document picking
 
-  func test_documentPicked_savesToDraftAndUpdatesState() async {
+  /// H-21: a picked document is staged, uploaded through the presigned
+  /// PUT, marked uploaded only on the server's ack, and then deleted from
+  /// the device.
+  func test_documentPicked_uploadsThenMarksUploadedAndDeletesLocalCopy() async {
     let picked = PickedDocument(
       url: URL(fileURLWithPath: "/tmp/sample.pdf"),
       mimeType: "application/pdf",
@@ -128,6 +131,10 @@ final class DriverOnboardingFeatureTests: XCTestCase {
     )
     let savedURL = URL(fileURLWithPath: "/var/mobile/Containers/Data/Application/Drafts/license.pdf")
     let storedDocumentID = UUID(uuidString: "00000000-0000-0000-0000-0000000000aa")!
+    let key = "drivers/u1/documents/insurance-1.pdf"
+    let uploads = LockIsolated<[String]>([])
+    let removed = LockIsolated<[DocumentSlot]>([])
+    let writes = LockIsolated<[DriverApplicationDraft]>([])
 
     let store = TestStore(initialState: DriverOnboardingFeature.State(step: .documents)) {
       DriverOnboardingFeature()
@@ -136,31 +143,145 @@ final class DriverOnboardingFeatureTests: XCTestCase {
       $0.documentPickerClient = .test(picked)
       $0.documentDraftStoreClient = DocumentDraftStoreClient(
         saveDocument: { _, _, _, _, _, _, _ in savedURL },
-        removeDocument: { _, _ in },
+        removeDocument: { _, slot in removed.withValue { $0.append(slot) } },
         clear: { _ in },
         clearAll: {}
+      )
+      $0.driverDocumentUploadClient = DriverDocumentUploadClient { slot, fileURL, mimeType, size in
+        uploads.withValue { $0.append("\(slot.uploadKind) \(fileURL.lastPathComponent) \(mimeType) \(size)") }
+        return key
+      }
+      $0.driverApplicationDraftStoreClient = DriverApplicationDraftStoreClient(
+        read: { nil },
+        write: { draft in writes.withValue { $0.append(draft) } },
+        clear: {}
       )
       $0.uuid = .constant(storedDocumentID)
       $0.date = .constant(Date(timeIntervalSince1970: 1_700_000_000))
     }
 
+    let staged = DraftDocument(
+      id: storedDocumentID,
+      slot: .vehicleInsurance,
+      localFileURL: savedURL,
+      mimeType: "application/pdf",
+      capturedAt: Date(timeIntervalSince1970: 1_700_000_000),
+      sizeBytes: 4096
+    )
     await store.send(.documentRowTapped(.vehicleInsurance)) {
       $0.slotUploadStates[.vehicleInsurance] = .uploading
     }
     await store.receive(\.documentPicked)
     await store.receive(\.documentSaved) {
-      $0.draft.documents[.vehicleInsurance] = DraftDocument(
-        id: storedDocumentID,
-        slot: .vehicleInsurance,
-        localFileURL: savedURL,
-        mimeType: "application/pdf",
-        capturedAt: Date(timeIntervalSince1970: 1_700_000_000),
-        sizeBytes: 4096
-      )
+      $0.draft.documents[.vehicleInsurance] = staged
+      // Staged is not uploaded: the row keeps spinning.
+      $0.slotUploadStates[.vehicleInsurance] = .uploading
+    }
+    await store.receive(\.documentUploaded) {
+      $0.draft.documents[.vehicleInsurance]?.storageKey = key
       $0.draft.updatedAt = Date(timeIntervalSince1970: 1_700_000_000)
       $0.slotUploadStates[.vehicleInsurance] = .uploaded
     }
     await store.finish()
+
+    XCTAssertEqual(uploads.value, ["insurance license.pdf application/pdf 4096"])
+    XCTAssertEqual(removed.value, [.vehicleInsurance], "the device copy is deleted after the ack")
+    XCTAssertEqual(writes.value.last?.documents[.vehicleInsurance]?.storageKey, key)
+  }
+
+  func test_documentUploadFailed_dropsDocumentAndDeletesLocalCopy() async {
+    let picked = PickedDocument(
+      url: URL(fileURLWithPath: "/tmp/sample.heic"),
+      mimeType: "image/heic",
+      sizeBytes: 4096,
+      capturedAt: Date(timeIntervalSince1970: 1_700_000_000)
+    )
+    let savedURL = URL(fileURLWithPath: "/tmp/drafts/license.heic")
+    let removed = LockIsolated<[DocumentSlot]>([])
+    let store = TestStore(initialState: DriverOnboardingFeature.State(step: .documents)) {
+      DriverOnboardingFeature()
+    } withDependencies: {
+      Self.disableDependencies(&$0)
+      $0.documentPickerClient = .test(picked)
+      $0.documentDraftStoreClient = DocumentDraftStoreClient(
+        saveDocument: { _, _, _, _, _, _, _ in savedURL },
+        removeDocument: { _, slot in removed.withValue { $0.append(slot) } },
+        clear: { _ in },
+        clearAll: {}
+      )
+      $0.driverDocumentUploadClient = DriverDocumentUploadClient { _, _, mimeType, _ in
+        throw DriverDocumentUploadError.unsupportedContentType(mimeType)
+      }
+    }
+    store.exhaustivity = .off
+
+    await store.send(.documentRowTapped(.driversLicense))
+    await store.skipReceivedActions()
+    await store.finish()
+
+    XCTAssertNil(store.state.draft.documents[.driversLicense])
+    XCTAssertEqual(
+      store.state.slotUploadStates[.driversLicense],
+      .failed(reason: "Use a JPEG, PNG or PDF file.")
+    )
+    XCTAssertFalse(store.state.documentsCompleted)
+    XCTAssertEqual(removed.value, [.driversLicense])
+  }
+
+  func test_onAppear_hydration_dropsDocumentsThatNeverUploaded() async {
+    let localOnly = DraftDocument(
+      id: UUID(),
+      slot: .driversLicense,
+      localFileURL: URL(fileURLWithPath: "/tmp/drafts/license.jpg"),
+      mimeType: "image/jpeg",
+      capturedAt: Date(timeIntervalSince1970: 1_700_000_000),
+      sizeBytes: 4096
+    )
+    let uploaded = DraftDocument(
+      id: UUID(),
+      slot: .vehicleInsurance,
+      localFileURL: URL(fileURLWithPath: "/tmp/drafts/insurance.pdf"),
+      mimeType: "application/pdf",
+      capturedAt: Date(timeIntervalSince1970: 1_700_000_000),
+      sizeBytes: 4096,
+      storageKey: "drivers/u1/documents/insurance.pdf"
+    )
+    let stored = DriverApplicationDraft(
+      id: UUID(),
+      vehicle: Vehicle(make: "Honda", model: "Civic", year: 2021, plate: "ABC123", color: "Blue"),
+      licenseNumber: "D-1234567",
+      documents: [.driversLicense: localOnly, .vehicleInsurance: uploaded],
+      createdAt: Date(timeIntervalSince1970: 1_700_000_000),
+      updatedAt: Date(timeIntervalSince1970: 1_700_000_000)
+    )
+    let removed = LockIsolated<[DocumentSlot]>([])
+    let store = TestStore(initialState: DriverOnboardingFeature.State()) {
+      DriverOnboardingFeature()
+    } withDependencies: {
+      Self.disableDependencies(&$0)
+      $0.driverApplicationDraftStoreClient = DriverApplicationDraftStoreClient(
+        read: { stored },
+        write: { _ in },
+        clear: {}
+      )
+      $0.documentDraftStoreClient = DocumentDraftStoreClient(
+        saveDocument: { _, _, _, _, _, _, _ in URL(fileURLWithPath: "/dev/null") },
+        removeDocument: { _, slot in removed.withValue { $0.append(slot) } },
+        clear: { _ in },
+        clearAll: {}
+      )
+    }
+    store.exhaustivity = .off
+
+    await store.send(.onAppear)
+    await store.skipReceivedActions()
+    await store.finish()
+
+    XCTAssertNil(store.state.draft.documents[.driversLicense], "never uploaded: dropped")
+    XCTAssertEqual(store.state.draft.documents[.vehicleInsurance], uploaded)
+    XCTAssertEqual(store.state.slotUploadStates[.driversLicense], .idle)
+    XCTAssertEqual(store.state.slotUploadStates[.vehicleInsurance], .uploaded)
+    XCTAssertEqual(removed.value, [.driversLicense], "its staged bytes are deleted")
   }
 
   func test_documentPicked_cancelledLeavesSlotIdle() async {
@@ -524,7 +645,8 @@ final class DriverOnboardingFeatureTests: XCTestCase {
         localFileURL: URL(fileURLWithPath: "/tmp/\(slot.rawValue).pdf"),
         mimeType: "application/pdf",
         capturedAt: Date(timeIntervalSince1970: 1_700_000_000),
-        sizeBytes: 4096
+        sizeBytes: 4096,
+        storageKey: "drivers/u1/documents/\(slot.uploadKind).pdf"
       )
     }
     return DriverApplicationDraft(
@@ -590,6 +712,7 @@ final class DriverOnboardingFeatureTests: XCTestCase {
   static func disableDependencies(_ values: inout DependencyValues) {
     values.driverApplicationDraftStoreClient = .unimplemented
     values.documentDraftStoreClient = .unimplemented
+    values.driverDocumentUploadClient = .unimplemented
     values.documentPickerClient = .unimplemented
     values.driverOnboardingAPIClient = .unimplemented
     values.driverAppAPIClient = .unimplemented

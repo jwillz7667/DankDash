@@ -9,14 +9,13 @@ import Foundation
 ///
 /// Phase 20 introduces a single shape, the dispatch-offer hand-off:
 ///
-///   `dankdasher://offer/<orderId>` — APNs critical-alert push payload
-///   includes this URL so a cold-start from the lock screen lands the
-///   driver on the active-route surface for `orderId`. The reducer's
-///   ``DriverRootFeature/Action/startActiveRoute(orderId:)`` is the
-///   landing action.
+///   `dankdasher://offer/<orderId>` — a tapped offer push lands the
+///   driver on the offer's accept step for `orderId` (the shift home's
+///   offer sheet, or the open-pool Accept sheet). It never starts the
+///   route by itself: only an accepted offer does.
 public enum DriverDeepLinkRoute: Equatable, Sendable {
-  /// `dankdasher://offer/<orderId>` — APNs push hand-off to the active
-  /// delivery for `orderId`. The router accepts the order UUID in either
+  /// `dankdasher://offer/<orderId>` — APNs push hand-off to the offer
+  /// for `orderId`. The router accepts the order UUID in either
   /// the `host` slot (`dankdasher://offer/<uuid>`) or the first path
   /// component, because iOS occasionally normalizes single-segment hosts
   /// down to the path on cold-launch URL reconstruction.

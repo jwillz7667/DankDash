@@ -1,5 +1,4 @@
 import Foundation
-import os
 import ComposableArchitecture
 import DankDashNetwork
 import DankDashStorage
@@ -7,53 +6,71 @@ import DankDashFeatures
 
 /// Composition root for the DankDasher driver app. Mirrors the
 /// consumer's `AppEnvironment` shape — one shared `APIClient` with the
-/// production `LiveAuthInterceptor` and a per-target Keychain service
+/// shared `KeychainAuthInterceptor` and a per-target Keychain service
 /// name — and adds the driver-specific live bindings (location,
 /// battery, shift, heatmap, onboarding, document picker, session/draft
 /// stores). The reducers consume these via `@Dependency` so the
 /// composition is the only place that knows the live wiring.
+///
+/// Hosts come from ``AppConfiguration`` (`DankDasher/Config/*.xcconfig`,
+/// which include the consumer app's files so both apps share one set of
+/// hosts, CDN included).
 ///
 /// Keychain service is `com.dankdash.driver.auth` so a consumer app
 /// session on the same device doesn't collide with a driver session.
 /// The two binaries can both be installed during dogfooding without
 /// either flushing the other's tokens.
 struct AppEnvironment {
-  let apiBaseURL: URL
-  let realtimeBaseURL: URL
-  let cdnBaseURL: URL?
+  let configuration: AppConfiguration
   let keychain: KeychainStore
   /// Process-lifetime in-memory home of the refresh token, shared by the
   /// interceptor and `TokenStore.live` so a hot session skips the keychain
   /// round-trip on refresh.
   let sessionTokenCache: SessionTokenCache
+  /// The one auth interceptor for the process: the APIClient, the
+  /// reducers' `TokenStore` and sign-out all share its session generation.
+  let interceptor: KeychainAuthInterceptor
+  /// Terminal-401 fan-out from the APIClient to the root reducer.
+  let sessionEvents: SessionEventBroadcaster
   /// Shared APIClient. Built once during `.live` initialization so the
   /// reducer dependency graph and the ``DankDasherAppDelegate``
   /// APNs-registration path share the same instance — same baseURL,
   /// same auth interceptor, same in-flight refresh-token coordination.
   let apiClient: APIClient
+  /// APNs token owner. The app delegate forwards the APNs callbacks here;
+  /// the session client re-registers after sign-in and retires the
+  /// registration on sign-out, so offer pushes follow the signed-in driver.
+  let pushRegistrar: PushTokenRegistrar
 
   static let live: AppEnvironment = {
-    let base = Self.resolvedAPIBaseURL()
-    let realtime = Self.resolvedRealtimeBaseURL()
-    let cdn = Self.resolvedCDNBaseURL()
+    let configuration = loadConfiguration()
     let keychain = KeychainStore(service: "com.dankdash.driver.auth")
     let sessionTokenCache = SessionTokenCache()
-    let interceptor = LiveAuthInterceptor(
+    let interceptor = KeychainAuthInterceptor(
       keychain: keychain,
-      cache: sessionTokenCache
+      cache: sessionTokenCache,
+      logSubsystem: "Res.DankDasher"
     )
+    let sessionEvents = SessionEventBroadcaster()
     let apiClient = APIClient(
-      baseURL: base,
+      baseURL: configuration.apiBaseURL,
       session: URLSession(configuration: .ephemeral),
-      interceptor: interceptor
+      interceptor: interceptor,
+      sessionEvents: sessionEvents
+    )
+    let pushRegistrar = PushTokenRegistrar(
+      deviceIdKey: "com.dankdash.driver.deviceId.fallback",
+      appVariant: .driver,
+      apiClient: apiClient
     )
     return AppEnvironment(
-      apiBaseURL: base,
-      realtimeBaseURL: realtime,
-      cdnBaseURL: cdn,
+      configuration: configuration,
       keychain: keychain,
       sessionTokenCache: sessionTokenCache,
-      apiClient: apiClient
+      interceptor: interceptor,
+      sessionEvents: sessionEvents,
+      apiClient: apiClient,
+      pushRegistrar: pushRegistrar
     )
   }()
 
@@ -61,26 +78,37 @@ struct AppEnvironment {
     // Shared auth stack (same JWT public key, same refresh endpoint as
     // the consumer app — RS256 ES256 keys live on the server).
     dependencies.authAPIClient = .live(apiClient: apiClient)
-    dependencies.tokenStore = .live(
-      keychain: keychain,
-      cache: sessionTokenCache
+    dependencies.tokenStore = .live(interceptor: interceptor)
+    dependencies.sessionClient = .live(
+      apiClient: apiClient,
+      events: sessionEvents,
+      registerPushToken: { [pushRegistrar] in await pushRegistrar.registerCurrentToken() },
+      unregisterPushToken: { [pushRegistrar] in await pushRegistrar.unregister() },
+      forgetPushToken: { [pushRegistrar] in await pushRegistrar.forget() }
     )
-    dependencies.cdnBaseURL = cdnBaseURL
+    dependencies.cdnBaseURL = configuration.cdnBaseURL
 
     // Driver-specific read/write surface (Phase 8 + Phase 20 endpoints).
     dependencies.driverAppAPIClient = .live(apiClient: apiClient)
     dependencies.driverShiftAPIClient = .live(apiClient: apiClient)
     dependencies.driverHeatmapAPIClient = .live(apiClient: apiClient)
     dependencies.driverOnboardingAPIClient = .live(apiClient: apiClient)
+    // Presigned upload of onboarding documents to the private bucket; the
+    // PUT goes through its own session so no bearer token reaches storage.
+    dependencies.driverDocumentUploadClient = .live(apiClient: apiClient)
     dependencies.dispatchOfferAPIClient = .live(apiClient: apiClient)
     dependencies.offerSubscriptionClient = .live(apiClient: apiClient)
     dependencies.deliveriesAPIClient = .live(apiClient: apiClient)
     dependencies.driverOrdersAPIClient = .live(apiClient: apiClient)
     dependencies.driverIDScanAPIClient = .live(apiClient: apiClient)
     dependencies.driverCashoutAPIClient = .live(apiClient: apiClient)
+    // Aeropay redirects to a checkout-web page when the hosted bank-link
+    // flow finishes (the old dasher.dankdash.com path was served by
+    // nothing); the `bank_account.linked` webhook is the source of truth.
     dependencies.driverPayoutAccountAPIClient = .live(
       apiClient: apiClient,
-      returnURL: Self.resolvedBankLinkReturnURL()
+      returnURL: configuration.paymentLinkReturnURL,
+      hostedURLPolicy: configuration.aeropayURLPolicy
     )
     dependencies.hapticsClient = .live
 
@@ -117,7 +145,7 @@ struct AppEnvironment {
     // the handshake — a mid-shift route open would otherwise bounce off
     // the `/driver` middleware with TOKEN_EXPIRED.
     dependencies.driverRealtimeClient = .live(
-      baseURL: realtimeBaseURL,
+      baseURL: configuration.realtimeBaseURL,
       accessToken: { [apiClient] in try await apiClient.validAccessToken() }
     )
 
@@ -128,123 +156,14 @@ struct AppEnvironment {
     dependencies.pushNotificationClient = .live
   }
 
-  /// API base URL is overridable via the `DANKDASH_API_BASE_URL`
-  /// Info.plist key so CI + staging builds can point at a different
-  /// host without recompiling. Falls back to production for Release
-  /// and the local dev API for Debug.
-  private static func resolvedAPIBaseURL() -> URL {
-    if let override = Bundle.main.object(forInfoDictionaryKey: "DANKDASH_API_BASE_URL") as? String,
-       let url = URL(string: override) {
-      return url
-    }
-    #if DEBUG
-    return URL(string: "http://localhost:3000")!
-    #else
-    return URL(string: "https://api.dankdash.com")!
-    #endif
-  }
-
-  /// Socket.io endpoint for the `/driver` realtime namespace (Phase 22
-  /// activates it). The URL is resolved at composition time so the
-  /// Phase 20 client can pick it up without a second config pass.
-  private static func resolvedRealtimeBaseURL() -> URL {
-    if let override = Bundle.main.object(forInfoDictionaryKey: "DANKDASH_REALTIME_BASE_URL") as? String,
-       let url = URL(string: override) {
-      return url
-    }
-    #if DEBUG
-    return URL(string: "http://localhost:8081")!
-    #else
-    return URL(string: "https://realtime.dankdash.com")!
-    #endif
-  }
-
-  /// Absolute URL Aeropay redirects to after the driver finishes the hosted
-  /// bank-link flow. Overridable via `DANKDASH_BANK_LINK_RETURN_URL` so
-  /// staging can point at a different host; defaults to the driver web host.
-  /// The page itself just needs to exist for Safari to land on — the actual
-  /// state change happens server-side via the `bank_account.linked` webhook.
-  private static func resolvedBankLinkReturnURL() -> URL {
-    if let override = Bundle.main.object(forInfoDictionaryKey: "DANKDASH_BANK_LINK_RETURN_URL") as? String,
-       let url = URL(string: override) {
-      return url
-    }
-    return URL(string: "https://dasher.dankdash.com/payouts/bank/return")!
-  }
-
-  /// CDN base URL — same R2 bucket as the consumer app. Overridable
-  /// via `DANKDASH_CDN_BASE_URL`. `nil` means the CDN is not
-  /// configured for this build; downstream views degrade to
-  /// placeholders.
-  private static func resolvedCDNBaseURL() -> URL? {
-    if let override = Bundle.main.object(forInfoDictionaryKey: "DANKDASH_CDN_BASE_URL") as? String,
-       let url = URL(string: override) {
-      return url
-    }
-    return URL(string: "https://cdn.dankdash.com")
-  }
-}
-
-/// Production `AuthInterceptor` implementation: bearer-token injection
-/// and refresh-token retrieval go through the same Keychain entries
-/// `TokenStore.live` maps onto, so a token persisted by sign-in is
-/// the same one the APIClient injects on the next authenticated call.
-/// Both tokens are written with `.afterFirstUnlock`, so a signed-in
-/// driver stays signed in across relaunches and refreshes silently — no
-/// Face ID, no password. The 401-refresh path reads the in-memory cache
-/// first, then the keychain non-interactively.
-private actor LiveAuthInterceptor: AuthInterceptor {
-  private let keychain: KeychainStore
-  private let cache: SessionTokenCache
-  /// Logs only error *types* on persist failure — never token bytes.
-  private let log = Logger(subsystem: "Res.DankDasher", category: "AuthInterceptor")
-
-  init(keychain: KeychainStore, cache: SessionTokenCache) {
-    self.keychain = keychain
-    self.cache = cache
-  }
-
-  func accessToken() async throws -> String {
-    guard let token = try? keychain.optionalString(forAccount: TokenStore.AccountKey.access) else {
-      throw APIError.unauthorized
-    }
-    return token
-  }
-
-  func refreshToken() async -> String? {
-    if let cached = await cache.currentRefreshToken() { return cached }
-    guard let token = try? keychain.optionalString(forAccount: TokenStore.AccountKey.refresh) else {
-      return nil
-    }
-    await cache.setRefreshToken(token)
-    return token
-  }
-
-  func persist(tokens: TokenPairDTO) async {
+  /// A missing or malformed host is a build defect (the xcconfig is not
+  /// attached, or a value is wrong). Stop at launch instead of guessing a
+  /// host: a guess is how Debug builds ended up talking to production.
+  private static func loadConfiguration() -> AppConfiguration {
     do {
-      try keychain.setString(
-        tokens.accessToken,
-        forAccount: TokenStore.AccountKey.access,
-        protection: .afterFirstUnlock
-      )
+      return try AppConfiguration.load(from: Bundle.main.infoDictionary ?? [:])
     } catch {
-      log.error("Failed to persist access token: \(String(describing: error), privacy: .public)")
+      fatalError("DankDasher build configuration is invalid: \(error)")
     }
-    do {
-      try keychain.setString(
-        tokens.refreshToken,
-        forAccount: TokenStore.AccountKey.refresh,
-        protection: .afterFirstUnlock
-      )
-    } catch {
-      log.error("Failed to persist refresh token: \(String(describing: error), privacy: .public)")
-    }
-    await cache.setRefreshToken(tokens.refreshToken)
-  }
-
-  func clearTokens() async {
-    try? keychain.remove(account: TokenStore.AccountKey.access)
-    try? keychain.remove(account: TokenStore.AccountKey.refresh)
-    await cache.clear()
   }
 }

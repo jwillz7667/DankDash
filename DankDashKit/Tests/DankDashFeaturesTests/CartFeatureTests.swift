@@ -408,6 +408,32 @@ final class CartFeatureTests: XCTestCase {
     await store.receive(\.delegate.checkoutRequested)
   }
 
+  /// M-31: the tip picked in the cart used to be dropped at hand-off.
+  func test_checkoutTapped_carriesSelectedTipIntoDelegate() async {
+    let referenceDate = Date(timeIntervalSinceReferenceDate: 0)
+    let cart = makeCart(items: [makeCartItem()], expiresAt: referenceDate.addingTimeInterval(1_800))
+    let address = makeAddress()
+    let store = TestStore(
+      initialState: CartFeature.State(
+        serverCart: cart,
+        availableAddresses: [address],
+        selectedAddressId: address.id,
+        evaluation: makeEvaluation(passed: true)
+      )
+    ) {
+      CartFeature()
+    } withDependencies: {
+      $0.date = .constant(referenceDate)
+    }
+
+    await store.send(.tipSelected(500)) { $0.selectedTipCents = 500 }
+    await store.send(.checkoutTapped)
+    await store.receive({ action in
+      guard case let .delegate(.checkoutRequested(cartId, addressId, tip)) = action else { return false }
+      return cartId == cart.id && addressId == address.id && tip == 500
+    })
+  }
+
   func test_checkoutTapped_evaluationFailed_doesNothing() async {
     let referenceDate = Date(timeIntervalSinceReferenceDate: 0)
     let cart = makeCart(items: [makeCartItem()], expiresAt: referenceDate.addingTimeInterval(1_800))

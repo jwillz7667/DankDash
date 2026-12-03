@@ -128,7 +128,8 @@ struct ReviewView: View {
         .font(DankFont.body)
         .foregroundStyle(DankColor.Text.primary)
       Spacer()
-      if store.draft.documents[slot] != nil {
+      // "Ready" only once the server acknowledged the upload.
+      if store.draft.documents[slot]?.isUploaded == true {
         DankBadge("Ready", tone: .success)
       } else {
         DankBadge("Missing", tone: .danger)

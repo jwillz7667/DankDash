@@ -22,6 +22,8 @@
 		2F52C1F12FBAB05600BB1B87 /* Exceptions for "DankDash" folder in "DankDash" target */ = {
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
+				Config/Debug.xcconfig,
+				Config/Release.xcconfig,
 				Info.plist,
 			);
 			target = 2F52C1E32FBAB05400BB1B87 /* DankDash */;
@@ -161,6 +163,8 @@
 /* Begin XCBuildConfiguration section */
 		2F52C1F32FBAB05600BB1B87 /* Debug */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReferenceAnchor = 2F52C1E62FBAB05400BB1B87 /* DankDash */;
+			baseConfigurationReferenceRelativePath = Config/Debug.xcconfig;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
@@ -195,6 +199,8 @@
 		};
 		2F52C1F42FBAB05600BB1B87 /* Release */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReferenceAnchor = 2F52C1E62FBAB05400BB1B87 /* DankDash */;
+			baseConfigurationReferenceRelativePath = Config/Release.xcconfig;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;

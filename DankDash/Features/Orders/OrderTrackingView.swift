@@ -67,6 +67,22 @@ struct OrderTrackingView: View {
             onCall: callAction(driver: driver)
           )
         }
+
+        if let cancelError = store.cancelError {
+          errorBanner(cancelError)
+        }
+
+        // Only before the dispensary accepts: the server takes a customer
+        // cancel from `placed` alone.
+        if store.canCancel || store.isCancelling {
+          DankButton(
+            store.isCancelling ? "Canceling…" : "Cancel order",
+            style: .secondary,
+            size: .large,
+            action: { store.send(.cancelOrderTapped) }
+          )
+          .disabled(store.isCancelling)
+        }
       }
       .padding(.horizontal, DankSpacing.md)
       .padding(.vertical, DankSpacing.md)
@@ -74,6 +90,21 @@ struct OrderTrackingView: View {
     .background(DankColor.cream.ignoresSafeArea())
     .navigationTitle(navigationTitle)
     .navigationBarTitleDisplayMode(.inline)
+    .confirmationDialog(
+      "Cancel this order?",
+      isPresented: Binding(
+        get: { store.isConfirmingCancel },
+        set: { isPresented in
+          if !isPresented { store.send(.cancelConfirmationDismissed) }
+        }
+      ),
+      titleVisibility: .visible
+    ) {
+      Button("Cancel order", role: .destructive) { store.send(.cancelOrderConfirmed) }
+      Button("Keep order", role: .cancel) { store.send(.cancelConfirmationDismissed) }
+    } message: {
+      Text("You can cancel until the dispensary accepts the order.")
+    }
     .onAppear { store.send(.onAppear) }
     .onDisappear { store.send(.onDisappear) }
   }

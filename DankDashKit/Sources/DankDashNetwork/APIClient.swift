@@ -8,10 +8,19 @@ import Foundation
 /// **No retries beyond the auth refresh.** Other transient failures bubble
 /// to the caller; TCA reducers are the natural place to encode "retry on
 /// failure" UX policy.
+///
+/// **Session ownership.** Only authenticated endpoints can end the local
+/// session. A 401 that the refresh path cannot cure clears the tokens
+/// (guarded by the session generation captured when the request started,
+/// so a stale failure never wipes a newer session) and broadcasts on
+/// ``SessionEventBroadcaster`` so the root reducers tear the app down. A
+/// 401 from a public endpoint (wrong password on login) is just an error:
+/// it surfaces the server envelope and leaves any stored session alone.
 public actor APIClient {
   private let baseURL: URL
   private let session: URLSessionProtocol
   private let interceptor: AuthInterceptor
+  private let sessionEvents: SessionEventBroadcaster?
   private let encoder: JSONEncoder
   private let decoder: JSONDecoder
   private var refreshTask: Task<Void, Error>?
@@ -19,22 +28,29 @@ public actor APIClient {
   public init(
     baseURL: URL,
     session: URLSessionProtocol,
-    interceptor: AuthInterceptor
+    interceptor: AuthInterceptor,
+    sessionEvents: SessionEventBroadcaster? = nil
   ) {
     self.baseURL = baseURL
     self.session = session
     self.interceptor = interceptor
+    self.sessionEvents = sessionEvents
     self.encoder = APIClient.makeEncoder()
     self.decoder = APIClient.makeDecoder()
   }
 
   /// Convenience initializer that uses `URLSession.shared`. The actor
   /// wrapping makes `URLSession` callable across actors.
-  public init(baseURL: URL, interceptor: AuthInterceptor) {
+  public init(
+    baseURL: URL,
+    interceptor: AuthInterceptor,
+    sessionEvents: SessionEventBroadcaster? = nil
+  ) {
     self.init(
       baseURL: baseURL,
       session: URLSession.shared as URLSessionProtocol,
-      interceptor: interceptor
+      interceptor: interceptor,
+      sessionEvents: sessionEvents
     )
   }
 
@@ -50,7 +66,7 @@ public actor APIClient {
     return try decode(Response.self, from: data)
   }
 
-  /// Issues a request that has no body (e.g. logout). Returns when the
+  /// Issues a request whose response body is ignored. Returns when the
   /// server replies with any 2xx.
   public func sendIgnoringResponse(_ endpoint: Endpoint<Void>) async throws {
     _ = try await sendForData(endpoint, allowRetry: true)
@@ -65,13 +81,37 @@ public actor APIClient {
   /// it refreshes up-front through the same single-flight path the 401
   /// dance uses, then returns the rotated token.
   public func validAccessToken() async throws -> String {
+    let generation = await interceptor.sessionGeneration()
     let token = try await interceptor.accessToken()
     guard let expiresAt = Self.unverifiedExpiry(ofJWT: token),
           expiresAt.timeIntervalSinceNow < 60 else {
       return token
     }
-    try await performRefresh()
+    try await refreshOrInvalidate(generation: generation)
     return try await interceptor.accessToken()
+  }
+
+  /// Current session generation (see ``AuthInterceptor``). Sign-out
+  /// captures it before its best-effort server calls and hands it back to
+  /// ``endSession(ifGeneration:)``.
+  public func sessionGeneration() async -> UInt64 {
+    await interceptor.sessionGeneration()
+  }
+
+  /// The stored refresh token, for `POST /v1/auth/logout`.
+  public func currentRefreshToken() async -> String? {
+    await interceptor.refreshToken()
+  }
+
+  /// Ends the local session: cancels any in-flight refresh (its result is
+  /// discarded by the generation check even if the network call already
+  /// returned) and clears the tokens, unless a newer session started
+  /// since `generation` was read. Returns whether it cleared.
+  @discardableResult
+  public func endSession(ifGeneration generation: UInt64) async -> Bool {
+    refreshTask?.cancel()
+    refreshTask = nil
+    return await interceptor.clearTokens(ifGeneration: generation)
   }
 
   /// Reads the `exp` claim without verifying the signature — validation
@@ -99,7 +139,9 @@ public actor APIClient {
     allowRetry: Bool
   ) async throws -> Data {
     var request = try buildURLRequest(for: endpoint)
+    var generation: UInt64?
     if endpoint.requiresAuth {
+      generation = await interceptor.sessionGeneration()
       let accessToken = try await interceptor.accessToken()
       request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
     }
@@ -114,20 +156,25 @@ public actor APIClient {
     let status = httpResponse.statusCode
     if (200..<300).contains(status) { return data }
 
-    if status == 401, endpoint.requiresAuth, allowRetry {
-      try await performRefresh()
-      return try await sendForData(endpoint, allowRetry: false)
-    }
-    if status == 401 {
-      // The refresh attempt itself returned 401, or the call refuses to
-      // refresh — caller should clear tokens and route to login.
-      await interceptor.clearTokens()
+    if status == 401, let generation {
+      if allowRetry {
+        try await refreshOrInvalidate(generation: generation)
+        return try await sendForData(endpoint, allowRetry: false)
+      }
+      // The freshly refreshed token was rejected too: the server revoked
+      // the session. Terminal.
+      await invalidateSession(ifGeneration: generation)
       throw APIError.unauthorized
     }
 
+    // Public endpoints (login, register, password reset) and every non-401
+    // failure surface the server's envelope. A 401 here never touches the
+    // stored session: a wrong password on the login screen is not a reason
+    // to sign anyone out.
     if let envelope = try? decoder.decode(ErrorEnvelope.self, from: data) {
       throw APIError.server(status: status, envelope: envelope)
     }
+    if status == 401 { throw APIError.unauthorized }
     throw APIError.unexpectedStatus(status: status, data: data)
   }
 
@@ -141,6 +188,36 @@ public actor APIClient {
 
   // MARK: - Refresh dance
 
+  /// Runs the single-flight refresh. A terminal outcome (the refresh token
+  /// was rejected or is missing) ends the session the request started in
+  /// and rethrows; transport and 5xx failures rethrow without touching the
+  /// session so a flaky network never signs anyone out.
+  private func refreshOrInvalidate(generation: UInt64) async throws {
+    do {
+      try await performRefresh()
+    } catch let error as APIError where Self.isTerminalAuthFailure(error) {
+      await invalidateSession(ifGeneration: generation)
+      throw error
+    }
+  }
+
+  private static func isTerminalAuthFailure(_ error: APIError) -> Bool {
+    switch error {
+    case .unauthorized, .noRefreshToken: true
+    case .transport, .server, .unexpectedStatus, .decoding, .configuration: false
+    }
+  }
+
+  /// Clears the tokens if no newer session started since `generation`,
+  /// and tells the app only when this call actually ended the session.
+  private func invalidateSession(ifGeneration generation: UInt64) async {
+    refreshTask?.cancel()
+    refreshTask = nil
+    if await interceptor.clearTokens(ifGeneration: generation) {
+      await sessionEvents?.broadcast(.unauthorized)
+    }
+  }
+
   /// One refresh in flight at a time per actor instance. Concurrent
   /// callers await the same task and so learn the leader's real
   /// outcome — the previous flag-and-poll version let followers return
@@ -153,11 +230,16 @@ public actor APIClient {
     }
     let task = Task { try await refreshTokenPair() }
     refreshTask = task
-    defer { refreshTask = nil }
+    defer {
+      // `endSession` may have dropped or replaced the task meanwhile; only
+      // clear the slot while it still holds this one.
+      if refreshTask == task { refreshTask = nil }
+    }
     try await task.value
   }
 
   private func refreshTokenPair() async throws {
+    let generation = await interceptor.sessionGeneration()
     guard let refreshToken = await interceptor.refreshToken() else {
       throw APIError.noRefreshToken
     }
@@ -173,7 +255,7 @@ public actor APIClient {
       throw APIError.transport(URLError(.badServerResponse))
     }
     if http.statusCode == 401 {
-      await interceptor.clearTokens()
+      // The caller decides what this ends (see `refreshOrInvalidate`).
       throw APIError.unauthorized
     }
     guard (200..<300).contains(http.statusCode) else {
@@ -184,7 +266,15 @@ public actor APIClient {
     }
 
     let refreshed = try decode(RefreshResponseDTO.self, from: data)
-    await interceptor.persist(tokens: refreshed.tokens)
+    // Sign-out (or a new sign-in) while this refresh was on the wire bumps
+    // the generation, and the rotated pair belongs to a session that no
+    // longer exists: drop it instead of writing it back to the keychain.
+    if Task.isCancelled { throw APIError.unauthorized }
+    let persisted = await interceptor.persistRefreshed(
+      tokens: refreshed.tokens,
+      ifGeneration: generation
+    )
+    guard persisted else { throw APIError.unauthorized }
   }
 
   // MARK: - Encoding

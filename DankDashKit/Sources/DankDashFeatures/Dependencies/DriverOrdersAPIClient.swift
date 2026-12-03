@@ -27,14 +27,22 @@ public struct DriverOrdersAPIClient: Sendable {
   public var depart: @Sendable (UUID, DriverDepartRequestDTO) async throws -> ActiveRoute
   public var arrive: @Sendable (UUID, DriverArriveRequestDTO) async throws -> ActiveRoute
   public var deliveryConfirm: @Sendable (UUID, DriverDeliveryConfirmRequestDTO) async throws -> ActiveRoute
+  /// Post-custody exit (`POST /v1/driver/orders/:id/return`). The order
+  /// leaves this driver, so nothing is projected back.
+  public var returnToDispensary: @Sendable (UUID, DriverReturnToDispensaryRequestDTO) async throws -> Void
 
+  // `returnToDispensary` defaults to the "not stubbed" throw so fixtures
+  // that predate it stay short; anything that exercises it must stub it.
   public init(
     getOrder: @Sendable @escaping (UUID) async throws -> ActiveRoute,
     pickupConfirm: @Sendable @escaping (UUID, DriverPickupConfirmRequestDTO) async throws -> ActiveRoute,
     cancelDelivery: @Sendable @escaping (UUID, DriverCancelDeliveryRequestDTO) async throws -> UUID,
     depart: @Sendable @escaping (UUID, DriverDepartRequestDTO) async throws -> ActiveRoute,
     arrive: @Sendable @escaping (UUID, DriverArriveRequestDTO) async throws -> ActiveRoute,
-    deliveryConfirm: @Sendable @escaping (UUID, DriverDeliveryConfirmRequestDTO) async throws -> ActiveRoute
+    deliveryConfirm: @Sendable @escaping (UUID, DriverDeliveryConfirmRequestDTO) async throws -> ActiveRoute,
+    returnToDispensary: @Sendable @escaping (UUID, DriverReturnToDispensaryRequestDTO) async throws -> Void = {
+      _, _ in throw DriverAPIError.unimplemented("returnToDispensary")
+    }
   ) {
     self.getOrder = getOrder
     self.pickupConfirm = pickupConfirm
@@ -42,6 +50,7 @@ public struct DriverOrdersAPIClient: Sendable {
     self.depart = depart
     self.arrive = arrive
     self.deliveryConfirm = deliveryConfirm
+    self.returnToDispensary = returnToDispensary
   }
 }
 
@@ -99,6 +108,11 @@ public extension DriverOrdersAPIClient {
           throw DriverAPIError.malformedPayload("DriverOrderDetail")
         }
         return route
+      },
+      returnToDispensary: { orderId, body in
+        _ = try await apiClient.send(
+          DriverOrdersEndpoints.returnToDispensary(id: orderId, body: body)
+        )
       }
     )
   }

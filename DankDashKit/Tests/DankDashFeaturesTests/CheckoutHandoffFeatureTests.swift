@@ -16,7 +16,7 @@ final class CheckoutHandoffFeatureTests: XCTestCase {
     ) {
       CheckoutHandoffFeature()
     } withDependencies: {
-      $0.handoffAPIClient.createCheckoutHandoff = { cId, aId in
+      $0.handoffAPIClient.createCheckoutHandoff = { cId, aId, _ in
         await argsRecorder.record(cartId: cId, addrId: aId)
         return token
       }
@@ -37,6 +37,31 @@ final class CheckoutHandoffFeatureTests: XCTestCase {
     }
   }
 
+  /// M-31: the handoff request carries the tip picked in the cart.
+  func test_onAppear_forwardsDriverTipToHandoffRequest() async {
+    let tips = LockIsolated<[Int?]>([])
+    let token = makeHandoffToken(expiresAt: Date(timeIntervalSinceReferenceDate: 1_000))
+    let store = TestStore(
+      initialState: CheckoutHandoffFeature.State(
+        cartId: UUID(),
+        deliveryAddressId: UUID(),
+        driverTipCents: 1_000
+      )
+    ) {
+      CheckoutHandoffFeature()
+    } withDependencies: {
+      $0.handoffAPIClient.createCheckoutHandoff = { _, _, tip in
+        tips.withValue { $0.append(tip) }
+        return token
+      }
+      $0.date.now = Date(timeIntervalSinceReferenceDate: 100)
+    }
+
+    await store.send(.onAppear) { $0.status = .requesting }
+    await store.receive(\.handoffReceived) { $0.status = .readyToOpen(token) }
+    XCTAssertEqual(tips.value, [1_000])
+  }
+
   func test_onAppear_isIdempotent_whenAlreadyRequesting() async {
     let store = TestStore(
       initialState: CheckoutHandoffFeature.State(
@@ -47,7 +72,7 @@ final class CheckoutHandoffFeatureTests: XCTestCase {
     ) {
       CheckoutHandoffFeature()
     } withDependencies: {
-      $0.handoffAPIClient.createCheckoutHandoff = { _, _ in
+      $0.handoffAPIClient.createCheckoutHandoff = { _, _, _ in
         XCTFail("should not fire while requesting")
         return makeHandoffToken()
       }
@@ -199,7 +224,7 @@ final class CheckoutHandoffFeatureTests: XCTestCase {
     ) {
       CheckoutHandoffFeature()
     } withDependencies: {
-      $0.handoffAPIClient.createCheckoutHandoff = { cId, aId in
+      $0.handoffAPIClient.createCheckoutHandoff = { cId, aId, _ in
         await argsRecorder.record(cartId: cId, addrId: aId)
         return token
       }
@@ -229,7 +254,7 @@ final class CheckoutHandoffFeatureTests: XCTestCase {
     ) {
       CheckoutHandoffFeature()
     } withDependencies: {
-      $0.handoffAPIClient.createCheckoutHandoff = { _, _ in
+      $0.handoffAPIClient.createCheckoutHandoff = { _, _, _ in
         XCTFail("should not retry from completed")
         return makeHandoffToken()
       }
@@ -263,7 +288,7 @@ final class CheckoutHandoffFeatureTests: XCTestCase {
     ) {
       CheckoutHandoffFeature()
     } withDependencies: {
-      $0.handoffAPIClient.createCheckoutHandoff = { _, _ in token }
+      $0.handoffAPIClient.createCheckoutHandoff = { _, _, _ in token }
       $0.date.now = Date(timeIntervalSinceReferenceDate: 100)
     }
 

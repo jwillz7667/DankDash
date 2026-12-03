@@ -364,6 +364,214 @@ final class APIClientTests: XCTestCase {
     XCTAssertNil(cleared)
   }
 
+  // MARK: - Session ownership (M-22, L-23)
+
+  /// A wrong password on the public login endpoint is a plain error: the
+  /// envelope surfaces and a stored session (another account on the same
+  /// device, or a session the app is re-authenticating) is untouched.
+  func test_publicEndpoint401_surfacesEnvelope_andKeepsStoredSession() async throws {
+    URLProtocolMock.handler = { request in
+      XCTAssertEqual(request.url?.path, "/v1/auth/login")
+      let response = HTTPURLResponse(url: request.url!, statusCode: 401, httpVersion: nil, headerFields: nil)!
+      let envelope = """
+      { "error": { "code": "AUTH_INVALID_CREDENTIALS", "message": "Wrong email or password.", "details": {} } }
+      """.data(using: .utf8)!
+      return (response, envelope)
+    }
+
+    do {
+      _ = try await client.send(
+        AuthEndpoints.login(.init(email: "you@dankdash.test", password: "wrong-password"))
+      )
+      XCTFail("expected throw")
+    } catch let error as APIError {
+      guard case let .server(status, envelope) = error else {
+        return XCTFail("expected .server, got \(error)")
+      }
+      XCTAssertEqual(status, 401)
+      XCTAssertEqual(envelope.error.code, "AUTH_INVALID_CREDENTIALS")
+    }
+
+    let access = try await interceptor.accessToken()
+    XCTAssertEqual(access, "initial.access", "A public-endpoint 401 must not clear the stored session.")
+    let refresh = await interceptor.refreshToken()
+    XCTAssertEqual(refresh, "initial.refresh")
+  }
+
+  func test_refreshRejection_broadcastsInvalidation() async throws {
+    let events = SessionEventBroadcaster()
+    client = APIClient(
+      baseURL: baseURL,
+      session: session as URLSessionProtocol,
+      interceptor: interceptor,
+      sessionEvents: events
+    )
+    let invalidations = await events.invalidations()
+    URLProtocolMock.handler = { request in
+      // Both the original call and the refresh are rejected.
+      let response = HTTPURLResponse(url: request.url!, statusCode: 401, httpVersion: nil, headerFields: nil)!
+      let envelope = """
+      { "error": { "code": "AUTH_REFRESH_REVOKED", "message": "revoked", "details": {} } }
+      """.data(using: .utf8)!
+      return (response, envelope)
+    }
+
+    do {
+      _ = try await client.send(MeEndpoints.current())
+      XCTFail("expected throw")
+    } catch let error as APIError {
+      guard case .unauthorized = error else {
+        return XCTFail("expected .unauthorized, got \(error)")
+      }
+    }
+
+    var iterator = invalidations.makeAsyncIterator()
+    let reason = await iterator.next()
+    XCTAssertEqual(reason, .unauthorized)
+    let refresh = await interceptor.refreshToken()
+    XCTAssertNil(refresh)
+  }
+
+  /// The server revoked the session: the refresh succeeds but the rotated
+  /// access token is rejected too. That second 401 is terminal.
+  func test_retryStill401AfterRefresh_clearsSessionAndBroadcasts() async throws {
+    let events = SessionEventBroadcaster()
+    client = APIClient(
+      baseURL: baseURL,
+      session: session as URLSessionProtocol,
+      interceptor: interceptor,
+      sessionEvents: events
+    )
+    let invalidations = await events.invalidations()
+    URLProtocolMock.handler = { request in
+      if request.url?.path == "/v1/auth/refresh" {
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        return (response, Self.refreshedTokensBody)
+      }
+      let response = HTTPURLResponse(url: request.url!, statusCode: 401, httpVersion: nil, headerFields: nil)!
+      return (response, nil)
+    }
+
+    do {
+      _ = try await client.send(MeEndpoints.current())
+      XCTFail("expected throw")
+    } catch let error as APIError {
+      guard case .unauthorized = error else {
+        return XCTFail("expected .unauthorized, got \(error)")
+      }
+    }
+
+    var iterator = invalidations.makeAsyncIterator()
+    let reason = await iterator.next()
+    XCTAssertEqual(reason, .unauthorized)
+    let refresh = await interceptor.refreshToken()
+    XCTAssertNil(refresh)
+  }
+
+  /// M-22 root cause: a refresh in flight when the user signs out used to
+  /// write the rotated pair back after the clear, so the next launch found
+  /// a session and silently signed the user back in.
+  func test_refreshResolvingAfterSignOut_doesNotRepersistTokens() async throws {
+    let interceptor = InMemoryAuthInterceptor(access: "stale.access", refresh: "initial.refresh")
+    let scripted = ScriptedSession { request in
+      if request.url?.path == "/v1/auth/refresh" {
+        // The user signs out while the refresh is on the wire.
+        await interceptor.clearTokens()
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        return (Self.refreshedTokensBody, response)
+      }
+      let response = HTTPURLResponse(url: request.url!, statusCode: 401, httpVersion: nil, headerFields: nil)!
+      return (Data(), response)
+    }
+    let client = APIClient(baseURL: baseURL, session: scripted, interceptor: interceptor)
+
+    do {
+      _ = try await client.send(MeEndpoints.current())
+      XCTFail("expected throw")
+    } catch let error as APIError {
+      guard case .unauthorized = error else {
+        return XCTFail("expected .unauthorized, got \(error)")
+      }
+    }
+
+    let refresh = await interceptor.refreshToken()
+    XCTAssertNil(refresh, "The rotated pair belongs to a session that ended; it must not be written back.")
+    do {
+      _ = try await interceptor.accessToken()
+      XCTFail("expected no access token after sign-out")
+    } catch {
+      XCTAssertEqual(String(describing: error), "unauthorized")
+    }
+  }
+
+  func test_endSession_clearsOnlyWhenGenerationUnchanged() async throws {
+    let generation = await client.sessionGeneration()
+    // A new sign-in persists a fresh pair and bumps the generation.
+    await interceptor.persist(tokens: TokenPairDTO(
+      accessToken: "next.access",
+      refreshToken: "next.refresh",
+      accessTokenExpiresAt: "2026-01-15T10:15:00.000Z",
+      refreshTokenExpiresAt: "2026-02-14T10:00:00.000Z"
+    ))
+
+    let clearedStale = await client.endSession(ifGeneration: generation)
+    XCTAssertFalse(clearedStale, "A sign-out that started before the new sign-in must not wipe it.")
+    let stillThere = await interceptor.refreshToken()
+    XCTAssertEqual(stillThere, "next.refresh")
+
+    let current = await client.sessionGeneration()
+    let cleared = await client.endSession(ifGeneration: current)
+    XCTAssertTrue(cleared)
+    let gone = await interceptor.refreshToken()
+    XCTAssertNil(gone)
+  }
+
+  func test_logoutEndpoint_sendsRefreshTokenBodyWithBearer() async throws {
+    URLProtocolMock.handler = { request in
+      XCTAssertEqual(request.url?.path, "/v1/auth/logout")
+      XCTAssertEqual(request.httpMethod, "POST")
+      XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer initial.access")
+      let response = HTTPURLResponse(url: request.url!, statusCode: 204, httpVersion: nil, headerFields: nil)!
+      return (response, nil)
+    }
+
+    let result = try await client.send(AuthEndpoints.logout(LogoutRequestDTO(refreshToken: "initial.refresh")))
+
+    XCTAssertEqual(result, EmptyResponse())
+    let body = URLProtocolMock.capturedRequests.first.flatMap(Self.bodyData(of:))
+    let json = body.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: String] }
+    XCTAssertEqual(json, ["refreshToken": "initial.refresh"])
+  }
+
+  func test_pushTokenEndpoints_registerDecodesIdAndDeleteTargetsIt() async throws {
+    URLProtocolMock.handler = { request in
+      let response: HTTPURLResponse
+      switch (request.httpMethod, request.url?.path) {
+      case ("POST", "/v1/me/push-tokens"):
+        response = HTTPURLResponse(url: request.url!, statusCode: 201, httpVersion: nil, headerFields: nil)!
+        let body = """
+        { "pushToken": { "id": "01935f3d-0000-7000-8000-0000000000aa", "deviceId": "d", "platform": "ios",
+          "appVariant": "consumer", "isActive": true,
+          "createdAt": "2026-05-01T00:00:00.000Z", "updatedAt": "2026-05-01T00:00:00.000Z" } }
+        """.data(using: .utf8)!
+        return (response, body)
+      case ("DELETE", "/v1/me/push-tokens/01935f3d-0000-7000-8000-0000000000aa"):
+        response = HTTPURLResponse(url: request.url!, statusCode: 204, httpVersion: nil, headerFields: nil)!
+        return (response, nil)
+      default:
+        XCTFail("unexpected \(request.httpMethod ?? "?") \(request.url?.path ?? "?")")
+        response = HTTPURLResponse(url: request.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!
+        return (response, nil)
+      }
+    }
+
+    let registered = try await client.send(NotificationsEndpoints.registerDevice(
+      body: RegisterDeviceRequestDTO(apnsToken: String(repeating: "a", count: 64), deviceId: UUID(), appVariant: .consumer)
+    ))
+    XCTAssertEqual(registered.pushToken.id, "01935f3d-0000-7000-8000-0000000000aa")
+    _ = try await client.send(NotificationsEndpoints.deregisterDevice(id: registered.pushToken.id))
+  }
+
   func test_unverifiedExpiry_decodesBase64urlPayload() {
     let exp = Date(timeIntervalSince1970: 1_750_000_000)
     let decoded = APIClient.unverifiedExpiry(ofJWT: Self.jwt(expiringAt: exp))
@@ -378,6 +586,32 @@ final class APIClientTests: XCTestCase {
   }
 
   // MARK: - Fixtures
+
+  private static let refreshedTokensBody = """
+  { "tokens": {
+    "accessToken": "refreshed.access",
+    "refreshToken": "refreshed.refresh",
+    "accessTokenExpiresAt": "2026-01-15T10:15:00.000Z",
+    "refreshTokenExpiresAt": "2026-02-14T10:00:00.000Z",
+    "tokenType": "Bearer"
+  }}
+  """.data(using: .utf8)!
+
+  /// `URLProtocol` usually hands the body over as a stream; read either.
+  private static func bodyData(of request: URLRequest) -> Data? {
+    if let body = request.httpBody { return body }
+    guard let stream = request.httpBodyStream else { return nil }
+    stream.open()
+    defer { stream.close() }
+    var data = Data()
+    var buffer = [UInt8](repeating: 0, count: 1024)
+    while stream.hasBytesAvailable {
+      let read = stream.read(&buffer, maxLength: buffer.count)
+      guard read > 0 else { break }
+      data.append(buffer, count: read)
+    }
+    return data
+  }
 
   /// Unsigned JWT-shaped token whose payload carries only `exp`.
   /// `unverifiedExpiry` never checks the signature, so a fake third
@@ -423,6 +657,16 @@ final class APIClientTests: XCTestCase {
     "tokenType": "Bearer"
   }
   """
+}
+
+/// `URLSessionProtocol` driven by an async closure, so a test can perform
+/// actor work (e.g. sign out) while a request is "on the wire".
+private struct ScriptedSession: URLSessionProtocol {
+  let handler: @Sendable (URLRequest) async throws -> (Data, URLResponse)
+
+  func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+    try await handler(request)
+  }
 }
 
 /// Thread-safe Int counter so concurrent test handlers can increment

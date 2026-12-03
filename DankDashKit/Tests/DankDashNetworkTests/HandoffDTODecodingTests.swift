@@ -8,6 +8,20 @@ final class HandoffDTODecodingTests: XCTestCase {
 
   // MARK: - Request encoding
 
+  func test_handoffRequest_encodesDriverTipCents_andOmitsItWhenNil() throws {
+    let withTip = CheckoutHandoffRequestDTO(cartId: UUID(), deliveryAddressId: UUID(), driverTipCents: 500)
+    let withTipJSON = try XCTUnwrap(
+      try JSONSerialization.jsonObject(with: encoder.encode(withTip)) as? [String: Any]
+    )
+    XCTAssertEqual(withTipJSON["driverTipCents"] as? Int, 500)
+
+    let withoutTip = CheckoutHandoffRequestDTO(cartId: UUID(), deliveryAddressId: UUID())
+    let withoutTipJSON = try XCTUnwrap(
+      try JSONSerialization.jsonObject(with: encoder.encode(withoutTip)) as? [String: Any]
+    )
+    XCTAssertNil(withoutTipJSON["driverTipCents"], "nil is omitted: the server schema is strict")
+  }
+
   func test_handoffRequest_lowercasesBothUUIDs() throws {
     let cartId = UUID(uuidString: "0190B7A4-9C00-72F5-A6B0-1C6F77CE0010")!
     let addressId = UUID(uuidString: "0190B7A4-9C00-72F5-A6B0-1C6F77CE0030")!

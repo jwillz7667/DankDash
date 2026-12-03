@@ -1,0 +1,2 @@
+// DankDasher Release: same hosts as the consumer app, single source of truth.
+#include "../../DankDash/Config/Release.xcconfig"

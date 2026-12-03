@@ -931,6 +931,77 @@ final class OrderTrackingFeatureTests: XCTestCase {
     // Driver already present → no self-heal effect, so nothing else fires.
   }
 
+  // MARK: - Customer cancel
+
+  func test_cancel_placedOrder_confirmsThenCallsCancelAndMarksCanceled() async {
+    let orderId = UUID()
+    let now = Date(timeIntervalSince1970: 1_700_000_500)
+    let cancelled = LockIsolated<[UUID]>([])
+    let store = TestStore(
+      initialState: OrderTrackingFeature.State(
+        orderId: orderId,
+        order: makeOrder(id: orderId, status: .placed)
+      )
+    ) {
+      OrderTrackingFeature()
+    } withDependencies: {
+      $0.ordersAPIClient.cancelOrder = { id in
+        cancelled.withValue { $0.append(id) }
+        return .canceled
+      }
+      $0.date.now = now
+    }
+
+    XCTAssertTrue(store.state.canCancel)
+    await store.send(.cancelOrderTapped) { $0.isConfirmingCancel = true }
+    await store.send(.cancelOrderConfirmed) {
+      $0.isConfirmingCancel = false
+      $0.isCancelling = true
+    }
+    await store.receive(\.cancelOrderResponse.success) {
+      $0.isCancelling = false
+      $0.order = makeOrder(id: orderId, status: .placed).withStatus(.canceled, at: now)
+    }
+    XCTAssertEqual(cancelled.value, [orderId])
+    XCTAssertFalse(store.state.canCancel)
+  }
+
+  func test_cancel_afterAcceptance_isNotOffered() async {
+    let orderId = UUID()
+    let store = TestStore(
+      initialState: OrderTrackingFeature.State(
+        orderId: orderId,
+        order: makeOrder(id: orderId, status: .accepted)
+      )
+    ) {
+      OrderTrackingFeature()
+    }
+
+    XCTAssertFalse(store.state.canCancel, "the order machine only takes CUSTOMER_CANCEL from placed")
+    await store.send(.cancelOrderTapped)
+  }
+
+  func test_cancel_serverRejects_surfacesReason() async {
+    let orderId = UUID()
+    var initial = OrderTrackingFeature.State(
+      orderId: orderId,
+      order: makeOrder(id: orderId, status: .placed)
+    )
+    initial.isConfirmingCancel = true
+    let store = TestStore(initialState: initial) {
+      OrderTrackingFeature()
+    } withDependencies: {
+      $0.ordersAPIClient.cancelOrder = { _ in throw OrdersAPIError.malformedPayload("too late") }
+    }
+    store.exhaustivity = .off
+
+    await store.send(.cancelOrderConfirmed)
+    await store.receive(\.cancelOrderResponse.failure)
+    XCTAssertFalse(store.state.isCancelling)
+    XCTAssertNotNil(store.state.cancelError)
+    XCTAssertEqual(store.state.order?.status, .placed)
+  }
+
   func test_onAppear_isIdempotent_whenAlreadyLoading() async {
     let orderId = UUID()
     let store = TestStore(

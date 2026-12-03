@@ -162,6 +162,24 @@ changed shape; these are new headers and error codes clients should handle.
   other user's active row with the same `apnsToken`.
 - `DELETE /v1/me/push-tokens/:id` deactivates (unchanged). iOS calls it on sign-out before
   `/v1/auth/logout`, then re-registers after every sign-in.
+- After a terminal 401 (no session left) iOS cannot send the DELETE; it only forgets the stored
+  row id. The row is deactivated by the next sign-in's re-registration of the same `apnsToken`
+  (rule above), so the server needs no extra cleanup path for it.
+- Dispatch-offer push (owner: notifications, sent to `appVariant: 'driver'` rows only). The
+  custom data sits at the top level of the APNs payload, next to `aps`, as strings:
+  ```json
+  {
+    "aps": { "alert": { "title": "New delivery offer", "body": "..." }, "sound": "default" },
+    "type": "dispatch.offer",
+    "orderId": "<order uuid>",
+    "offerId": "<dispatch_offers uuid>",
+    "deepLink": "dankdasher://offer/<order uuid>"
+  }
+  ```
+  `deepLink` is what DankDasher routes on (`DriverPushRouter`); `type` + `orderId` is its
+  fallback when `deepLink` is missing or unparseable. The alert text carries no customer name,
+  address or product detail. Emit exactly this shape; the client's other accepted aliases
+  (`url`, `kind`, `category`, `dispatch_offer`, `offer`, `offer.new`) are tolerance, not contract.
 
 ## Driver documents (owner: driver-lifecycle; ios client side)
 
@@ -240,6 +258,25 @@ changed shape; these are new headers and error codes clients should handle.
   wedged on a finished order: clears `current_order_id` and sets status `online` (open shift) or
   `offline`. `409 DRIVER_BUSY_WITH_ORDER` while the held order is still active (product in the
   car).
+- iOS sends the return `reason` as free text (≤ 280 chars, currently
+  `"ID verification did not pass at handoff"`) and treats any 2xx as success, so the server
+  schema should be `z.string().min(1).max(280)` (not an enum) and the response body is free.
+
+## iOS hosts and Aeropay return page (owner: ios; consumer: checkout-web)
+
+- Both iOS apps read their hosts from `DankDash/Config/{Debug,Release}.xcconfig` (the driver app
+  includes the same files). Release: API `dankdashapi-production.up.railway.app`, realtime
+  `dankdashrealtime-production.up.railway.app`, checkout `app.dankdash.com`, CDN
+  `cdn.dankdash.business` (one CDN host for both apps).
+- The consumer Aeropay link (`POST /v1/payment-methods/aeropay/link`) and the driver bank link
+  both send `returnUrl = <checkout-web origin>/payment-methods/linked`
+  (`https://app.dankdash.com/payment-methods/linked` in Release,
+  `http://localhost:3002/payment-methods/linked` in Debug). **checkout-web must serve a static,
+  unauthenticated page at `/payment-methods/linked`** ("Bank account linked, return to the
+  app"); nothing served it before. The webhook stays the source of truth.
+- The checkout handoff `exchangeUrl` must be on the host of the API's `CHECKOUT_BASE_URL`, which
+  must equal the iOS checkout host above; iOS refuses to open any other host. Aeropay hosted
+  pages must be on `aeropay.com` (or a subdomain), Persona pages on `withpersona.com`.
 
 ## Order events (owner: order-events)
 

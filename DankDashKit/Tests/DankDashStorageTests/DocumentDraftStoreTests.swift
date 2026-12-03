@@ -51,6 +51,47 @@ final class DocumentDraftStoreTests: XCTestCase {
     XCTAssertTrue(entry.storedFilename.hasSuffix(".jpg"))
   }
 
+  /// H-21: Restricted ID images used to land in device / iCloud backups.
+  func test_saveDocument_excludesFileManifestAndFoldersFromBackup() throws {
+    let draftId = UUID()
+    let source = try makeSourceFile(bytes: 256, ext: "jpg")
+
+    let stored = try store.saveDocument(
+      draftId: draftId,
+      documentId: UUID(),
+      slot: "drivers_license",
+      sourceFileURL: source,
+      mimeType: "image/jpeg",
+      capturedAt: Date(timeIntervalSince1970: 1_700_000_000),
+      sizeBytes: 256
+    )
+
+    XCTAssertTrue(store.isExcludedFromBackup(stored), "document bytes")
+    XCTAssertTrue(store.isExcludedFromBackup(stored.deletingLastPathComponent()), "draft folder")
+    XCTAssertTrue(store.isExcludedFromBackup(directory), "store root")
+    let manifest = stored.deletingLastPathComponent().appendingPathComponent("manifest.json")
+    XCTAssertTrue(store.isExcludedFromBackup(manifest), "manifest")
+  }
+
+  func test_removeDocument_deletesTheBytes() throws {
+    let draftId = UUID()
+    let source = try makeSourceFile(bytes: 256, ext: "jpg")
+    let stored = try store.saveDocument(
+      draftId: draftId,
+      documentId: UUID(),
+      slot: "vehicle_insurance",
+      sourceFileURL: source,
+      mimeType: "image/jpeg",
+      capturedAt: Date(timeIntervalSince1970: 1_700_000_000),
+      sizeBytes: 256
+    )
+
+    try store.removeDocument(draftId: draftId, slot: "vehicle_insurance")
+
+    XCTAssertFalse(FileManager.default.fileExists(atPath: stored.path))
+    XCTAssertEqual(try store.readManifest(draftId: draftId), [])
+  }
+
   func test_saveDocument_replacesPreviousFileWhenSameSlotIsResubmitted() throws {
     let draftId = UUID()
     let firstSource = try makeSourceFile(bytes: 512, ext: "jpg")

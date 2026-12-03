@@ -1,4 +1,8 @@
 import Foundation
+import os
+
+/// Error types only; never paths, filenames or document contents.
+private let documentStoreLog = Logger(subsystem: "com.dankdash", category: "DocumentDraftStore")
 
 /// Errors surfaced by ``DocumentDraftStore``. Mirrors the typed-error
 /// idiom in ``OrderCache`` so callers can distinguish "not there"
@@ -44,11 +48,17 @@ public struct StoredDocumentManifestEntry: Codable, Sendable, Equatable {
   }
 }
 
-/// File-backed store for driver-application documents (driver's
-/// license, insurance, vehicle registration). The presigned-URL upload
-/// endpoint isn't built yet (Phase 19 deferred) so documents live in
-/// the app's sandbox until that endpoint lands; this store is the
-/// staging area in the meantime.
+/// File-backed staging area for driver-application documents (driver's
+/// license, insurance, vehicle registration) between the picker and the
+/// presigned upload. These are Restricted images, so every file and
+/// manifest written here:
+///
+///   - gets `FileProtectionType.complete` (unreadable while the device is
+///     locked, not just before first unlock), and
+///   - is excluded from device and iCloud backups (as is the directory).
+///
+/// Nothing is meant to stay: the onboarding reducer removes a document as
+/// soon as its upload is acknowledged, and sign-out clears everything.
 ///
 /// Layout under `<directory>/`:
 ///
@@ -122,7 +132,10 @@ public struct DocumentDraftStore: @unchecked Sendable {
     }
     do {
       try fileManager.copyItem(at: sourceFileURL, to: destination)
+      try protect(destination)
     } catch {
+      // Never leave a partially protected copy of an ID image behind.
+      removeLoggingFailure(destination, context: "partial copy")
       throw DocumentDraftStoreError.writeFailed(destination, underlying: error)
     }
 
@@ -132,10 +145,7 @@ public struct DocumentDraftStore: @unchecked Sendable {
     // the old file is cleaned up so we don't leak disk space across
     // re-uploads.
     for previous in manifest where previous.slot == slot && previous.storedFilename != storedFilename {
-      let previousURL = draftDir.appendingPathComponent(previous.storedFilename)
-      if fileManager.fileExists(atPath: previousURL.path) {
-        try? fileManager.removeItem(at: previousURL)
-      }
+      removeLoggingFailure(draftDir.appendingPathComponent(previous.storedFilename), context: "replaced document")
     }
     manifest.removeAll { $0.slot == slot }
     manifest.append(
@@ -211,6 +221,20 @@ public struct DocumentDraftStore: @unchecked Sendable {
 
   // MARK: - Internals
 
+  /// Best-effort delete on a cleanup path that already has a primary
+  /// outcome (the thrown write error, or the new document). A failure is
+  /// logged by error type, never by path, because the file is an ID image.
+  private func removeLoggingFailure(_ url: URL, context: StaticString) {
+    guard fileManager.fileExists(atPath: url.path) else { return }
+    do {
+      try fileManager.removeItem(at: url)
+    } catch {
+      documentStoreLog.error(
+        "Removing \(String(describing: context), privacy: .public) failed: \(String(describing: type(of: error)), privacy: .public)"
+      )
+    }
+  }
+
   private func draftDirectory(draftId: UUID) -> URL {
     directory.appendingPathComponent(draftId.uuidString.lowercased(), isDirectory: true)
   }
@@ -219,10 +243,35 @@ public struct DocumentDraftStore: @unchecked Sendable {
     let url = draftDirectory(draftId: draftId)
     do {
       try fileManager.createDirectory(at: url, withIntermediateDirectories: true)
+      try excludeFromBackup(directory)
+      try excludeFromBackup(url)
     } catch {
       throw DocumentDraftStoreError.directoryCreationFailed(url, underlying: error)
     }
     return url
+  }
+
+  /// Complete file protection plus backup exclusion for one file.
+  private func protect(_ url: URL) throws {
+    #if os(iOS) || os(tvOS) || os(watchOS) || os(visionOS)
+    try fileManager.setAttributes(
+      [.protectionKey: FileProtectionType.complete],
+      ofItemAtPath: url.path
+    )
+    #endif
+    try excludeFromBackup(url)
+  }
+
+  private func excludeFromBackup(_ url: URL) throws {
+    var values = URLResourceValues()
+    values.isExcludedFromBackup = true
+    var mutableURL = url
+    try mutableURL.setResourceValues(values)
+  }
+
+  /// Whether `url` is marked excluded from backups. Test hook.
+  public func isExcludedFromBackup(_ url: URL) -> Bool {
+    (try? url.resourceValues(forKeys: [.isExcludedFromBackupKey]))?.isExcludedFromBackup == true
   }
 
   private func writeManifest(_ entries: [StoredDocumentManifestEntry], draftId: UUID) throws {
@@ -234,7 +283,12 @@ public struct DocumentDraftStore: @unchecked Sendable {
       throw DocumentDraftStoreError.encodingFailed(underlying: error)
     }
     do {
+      #if os(iOS) || os(tvOS) || os(watchOS) || os(visionOS)
+      try data.write(to: url, options: [.atomic, .completeFileProtection])
+      #else
       try data.write(to: url, options: [.atomic])
+      #endif
+      try excludeFromBackup(url)
     } catch {
       throw DocumentDraftStoreError.writeFailed(url, underlying: error)
     }

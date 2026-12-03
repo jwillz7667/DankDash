@@ -11,6 +11,19 @@ import Foundation
 /// ships, the same DTO + endpoint factory route the submission
 /// without a follow-up touch.
 public enum DriverOnboardingEndpoints {
+  /// `POST /v1/driver/applications/document-uploads` — presigned PUT for
+  /// one onboarding document into the private bucket.
+  public static func createDocumentUpload(
+    body: DriverDocumentUploadRequestDTO
+  ) -> Endpoint<DriverDocumentUploadResponseDTO> {
+    Endpoint(
+      method: .POST,
+      path: "v1/driver/applications/document-uploads",
+      body: AnyEncodableBody(body),
+      requiresAuth: true
+    )
+  }
+
   public static func submitApplication(body: DriverApplicationRequestDTO) -> Endpoint<DriverApplicationResponseDTO> {
     Endpoint(
       method: .POST,

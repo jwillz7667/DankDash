@@ -181,6 +181,11 @@ public struct DriverShiftFeature: Sendable {
     // Dispatch offer subscription
     case offerReceived(DispatchOffer)
     case offerStreamFinished
+
+    /// `dankdasher://offer/<orderId>` (a tapped offer push). Opens the
+    /// offer's accept step; it never starts a route by itself.
+    case offerDeepLinkOpened(orderId: UUID)
+    case offerDeepLinkResolved(orderId: UUID, Result<DispatchOffer?, ShiftErrorBox>)
     case presentedOffer(DispatchOfferFeature.Action)
     case offerSheetDismissed
 
@@ -214,7 +219,10 @@ public struct DriverShiftFeature: Sendable {
     }
   }
 
-  public enum CancelID: Hashable, Sendable {
+  /// Every long-lived effect this feature starts. `CaseIterable` so the
+  /// root's sign-out teardown can cancel all of them: the shift state is a
+  /// non-optional `Scope`, so resetting it does not cancel anything.
+  public enum CancelID: Hashable, Sendable, CaseIterable {
     case locationStream
     case heatmapTimer
     case heartbeatTimer
@@ -264,7 +272,15 @@ public struct DriverShiftFeature: Sendable {
   public static let idleLocationPublishInterval: TimeInterval = 30
   public static let idleLocationPublishDistanceMeters: Double = 150
 
-  public init() {}
+  /// Demand heatmap overlay. Off by default: the backend has no
+  /// `GET /v1/driver/heatmap` route, so polling it every 60s only burned a
+  /// request (and a 404) per minute per online driver. Flip on once the
+  /// endpoint ships.
+  public let isDemandHeatmapEnabled: Bool
+
+  public init(isDemandHeatmapEnabled: Bool = false) {
+    self.isDemandHeatmapEnabled = isDemandHeatmapEnabled
+  }
 
   public var body: some ReducerOf<Self> {
     Reduce { state, action in
@@ -353,7 +369,10 @@ public struct DriverShiftFeature: Sendable {
 
       case .authorizationProbeCompleted(let status):
         state.locationAuth = status
-        return .none
+        // Authorization can change in Settings mid-shift. Losing Always
+        // silences significant-change monitoring, so re-pick the mode.
+        guard state.isOnline else { return .none }
+        return reconcileLocationMode(state: &state)
 
       case .toggleOnlineTapped:
         guard state.isShiftToggleInteractive else { return .none }
@@ -425,6 +444,11 @@ public struct DriverShiftFeature: Sendable {
       case .authorizationRequestCompleted(let status):
         state.isShowingLocationRationale = false
         state.locationAuth = status
+        // Already on shift (a late result): never start a second shift,
+        // just re-pick the location mode for the new grant.
+        if state.isOnline {
+          return reconcileLocationMode(state: &state)
+        }
         switch status {
         case .authorized, .authorizedWhenInUse, .authorizedAlways:
           // While-Using is enough to start: foreground tracking works now,
@@ -567,6 +591,11 @@ public struct DriverShiftFeature: Sendable {
 
       case .locationReceived(let coord):
         state.currentCoordinate = coord
+        // Driver coordinates only reach disk while a shift is running: the
+        // snapshot exists to resume an active shift after a relaunch. A fix
+        // that lands after going offline or signing out is kept in memory
+        // for the map and nowhere else.
+        guard state.isOnline else { return .none }
         let sessionEffect: Effect<Action> = .run { [sessionStore, now] _ in
           await sessionStore.updateHeartbeat(coord.latitude, coord.longitude, now)
         }
@@ -578,8 +607,7 @@ public struct DriverShiftFeature: Sendable {
         // `drivers.current_location` without burning battery/radio. The
         // socket opens lazily on first emit; the server resolves the (null)
         // active delivery from the JWT and persists the point regardless.
-        guard state.isOnline,
-              state.driver?.isOnActiveDelivery != true,
+        guard state.driver?.isOnActiveDelivery != true,
               shouldPublishIdleLocation(state: state, coordinate: coord)
         else {
           return sessionEffect
@@ -599,21 +627,16 @@ public struct DriverShiftFeature: Sendable {
         return .none
 
       case .batterySnapshotChanged(let snapshot):
+        let wasThrottling = state.batterySnapshot.shouldThrottleForBattery
         state.batterySnapshot = snapshot
-        let nextMode: LocationUpdateMode = snapshot.shouldThrottleForBattery
-          ? .significantChange
-          : .standard(accuracy: .balanced)
-        guard nextMode != state.locationMode, state.isOnline else {
-          state.locationMode = nextMode
-          return .none
+        if snapshot.shouldThrottleForBattery, !wasThrottling,
+           !Self.allowsSignificantChange(state.locationAuth), state.isOnline {
+          state.errorBanner = Self.batterySaverNeedsAlwaysMessage
         }
-        state.locationMode = nextMode
-        return .run { [locationClient, nextMode] _ in
-          await locationClient.setUpdateMode(nextMode)
-        }
+        return reconcileLocationMode(state: &state)
 
       case .heatmapTick:
-        guard let coord = state.currentCoordinate else { return .none }
+        guard isDemandHeatmapEnabled, let coord = state.currentCoordinate else { return .none }
         return .run { [heatmapAPI] send in
           do {
             let cells = try await heatmapAPI.getHeatmap(near: coord)
@@ -729,6 +752,48 @@ public struct DriverShiftFeature: Sendable {
         // dependency closed the stream). Cleanup is handled by the
         // `.toggleOnlineTapped` / `.shiftEnded` paths; nothing to do
         // here except acknowledge the terminal yield.
+        return .none
+
+      case .offerDeepLinkOpened(let orderId):
+        // Already accepted (e.g. the push was tapped after accepting in
+        // the app): go back to that delivery.
+        if state.driver?.currentOrderId == orderId {
+          return .send(.delegate(.resumeActiveDelivery(orderId: orderId)))
+        }
+        if state.presentedOffer?.offer.orderId == orderId { return .none }
+        // Open-pool order on the board: open its Accept sheet.
+        if let delivery = state.availableDeliveries.first(where: { $0.orderId == orderId }) {
+          return .send(.deliveryPinTapped(delivery))
+        }
+        // Targeted offer: fetch the authoritative pending list. The push
+        // payload is never trusted to mount the sheet on its own.
+        return .run { [offerSubscription] send in
+          do {
+            let offers = try await offerSubscription.fetchPending()
+            let match = offers.first { $0.orderId == orderId }
+            await send(.offerDeepLinkResolved(orderId: orderId, .success(match)))
+          } catch {
+            await send(.offerDeepLinkResolved(orderId: orderId, .failure(ShiftErrorBox(error))))
+          }
+        }
+        .cancellable(id: CancelID.offerFetch, cancelInFlight: true)
+
+      case .offerDeepLinkResolved(_, .success(let offer?)):
+        // The driver tapped this offer explicitly, so it is shown even if
+        // the shift snapshot has not reloaded yet after a cold launch; the
+        // server re-checks eligibility on accept. Never stack sheets.
+        guard state.presentedOffer == nil else { return .none }
+        state.presentedOffer = DispatchOfferFeature.State(offer: offer)
+        return .none
+
+      case .offerDeepLinkResolved(_, .success(nil)):
+        state.errorBanner = "That offer is no longer available."
+        return .none
+
+      case .offerDeepLinkResolved(_, .failure(let box)):
+        state.errorBanner = box.userFacingMessage().isEmpty
+          ? "Couldn't load that offer. Try again."
+          : box.userFacingMessage()
         return .none
 
       case .dispatchEventReceived(let event):
@@ -918,6 +983,55 @@ public struct DriverShiftFeature: Sendable {
     }
   }
 
+  // MARK: - Battery saver
+
+  static let batterySaverNeedsAlwaysMessage =
+    "Battery is low. Allow \"Always\" location access in Settings so DankDasher can save power while you're online."
+
+  /// Significant-change monitoring only delivers fixes with Always
+  /// authorization. Under While-Using it goes silent, so a low-battery
+  /// driver would stop reporting position entirely; standard updates stay
+  /// on instead.
+  static func preferredLocationMode(
+    battery: BatterySnapshot,
+    authorization: LocationAuthorizationStatus
+  ) -> LocationUpdateMode {
+    battery.shouldThrottleForBattery && allowsSignificantChange(authorization)
+      ? .significantChange
+      : .standard(accuracy: .balanced)
+  }
+
+  /// Re-picks the location mode from the current battery and authorization
+  /// and, while online, hands a change to CoreLocation. Runs on every
+  /// battery change and every authorization result, so a grant or a
+  /// downgrade made in Settings mid-shift takes effect.
+  private func reconcileLocationMode(state: inout State) -> Effect<Action> {
+    let nextMode = Self.preferredLocationMode(battery: state.batterySnapshot, authorization: state.locationAuth)
+    guard nextMode != state.locationMode, state.isOnline else {
+      state.locationMode = nextMode
+      return .none
+    }
+    let leavingSignificantChange = state.locationMode == .significantChange
+    state.locationMode = nextMode
+    if leavingSignificantChange, state.batterySnapshot.shouldThrottleForBattery {
+      // Always was revoked while the battery saver ran.
+      state.errorBanner = Self.batterySaverNeedsAlwaysMessage
+    }
+    return .run { [locationClient, nextMode] _ in
+      await locationClient.setUpdateMode(nextMode)
+    }
+  }
+
+  /// `startMonitoringSignificantLocationChanges` requires Always
+  /// authorization. The collapsed `.authorized` case may be While-Using,
+  /// so it does not qualify.
+  static func allowsSignificantChange(_ status: LocationAuthorizationStatus) -> Bool {
+    switch status {
+    case .authorizedAlways: true
+    case .authorized, .authorizedWhenInUse, .denied, .restricted, .notDetermined: false
+    }
+  }
+
   // MARK: - Idle location publish gate
 
   /// Decide whether an incoming fix warrants an online-idle publish.
@@ -1081,7 +1195,7 @@ public struct DriverShiftFeature: Sendable {
   private func startSideEffects(currentCoordinate: Coordinate?) -> Effect<Action> {
     .merge(
       observeLocationStream(),
-      startHeatmapTimer(seededCoordinate: currentCoordinate),
+      isDemandHeatmapEnabled ? startHeatmapTimer(seededCoordinate: currentCoordinate) : .none,
       startHeartbeatTimer(),
       observeOfferStream(),
       observeDispatchEvents(),

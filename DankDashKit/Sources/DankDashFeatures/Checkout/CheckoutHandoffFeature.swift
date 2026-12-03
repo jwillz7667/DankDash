@@ -33,15 +33,20 @@ public struct CheckoutHandoffFeature: Sendable {
   public struct State: Equatable, Sendable {
     public let cartId: UUID
     public let deliveryAddressId: UUID
+    /// Tip picked in the cart, forwarded in the handoff so checkout-web
+    /// opens with the same amount. `nil` lets the web page choose.
+    public let driverTipCents: Int?
     public var status: Status
 
     public init(
       cartId: UUID,
       deliveryAddressId: UUID,
+      driverTipCents: Int? = nil,
       status: Status = .idle
     ) {
       self.cartId = cartId
       self.deliveryAddressId = deliveryAddressId
+      self.driverTipCents = driverTipCents
       self.status = status
     }
 
@@ -197,9 +202,10 @@ public struct CheckoutHandoffFeature: Sendable {
     state.status = .requesting
     let cartId = state.cartId
     let deliveryAddressId = state.deliveryAddressId
+    let driverTipCents = state.driverTipCents
     return .run { [handoffAPIClient] send in
       do {
-        let token = try await handoffAPIClient.createCheckoutHandoff(cartId, deliveryAddressId)
+        let token = try await handoffAPIClient.createCheckoutHandoff(cartId, deliveryAddressId, driverTipCents)
         await send(.handoffReceived(.success(token)))
       } catch {
         await send(.handoffReceived(.failure(EquatableError(error))))

@@ -1,7 +1,11 @@
 import Foundation
+import os
 import ComposableArchitecture
 import DankDashDomain
 import DankDashNetwork
+
+/// Error types only; never document paths, contents or license numbers.
+private let onboardingLog = Logger(subsystem: "com.dankdash", category: "DriverOnboarding")
 
 /// Driver-self onboarding flow. The flow is four screens, plus a
 /// terminal "pending review" screen the user lands on once submission
@@ -110,8 +114,9 @@ public struct DriverOnboardingFeature: Sendable {
       !licenseNumberInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    /// Every slot has a document the server acknowledged.
     public var documentsCompleted: Bool {
-      DocumentSlot.allCases.allSatisfy { draft.documents[$0] != nil }
+      DocumentSlot.allCases.allSatisfy { draft.documents[$0]?.isUploaded == true }
     }
 
     public var canSubmitApplication: Bool {
@@ -178,6 +183,8 @@ public struct DriverOnboardingFeature: Sendable {
     case documentPickFailed(slot: DocumentSlot, error: PickerErrorBox)
     case documentSaved(slot: DocumentSlot, document: DraftDocument)
     case documentSaveFailed(slot: DocumentSlot, error: DraftErrorBox)
+    case documentUploaded(slot: DocumentSlot, documentId: UUID, storageKey: String)
+    case documentUploadFailed(slot: DocumentSlot, documentId: UUID, error: UploadErrorBox)
     case documentRemoveTapped(DocumentSlot)
 
     // Submission
@@ -198,6 +205,7 @@ public struct DriverOnboardingFeature: Sendable {
 
   @Dependency(\.driverApplicationDraftStoreClient) var draftStore
   @Dependency(\.documentDraftStoreClient) var documentStore
+  @Dependency(\.driverDocumentUploadClient) var documentUploader
   @Dependency(\.documentPickerClient) var documentPicker
   @Dependency(\.driverOnboardingAPIClient) var onboardingAPI
   @Dependency(\.driverAppAPIClient) var driverAppAPI
@@ -230,9 +238,20 @@ public struct DriverOnboardingFeature: Sendable {
           let stored = await draftStore.read()
           await send(.draftHydrated(stored))
         }
+        .cancellable(id: CancelID.hydration, cancelInFlight: true)
 
-      case .draftHydrated(let stored):
-        guard let stored else { return .none }
+      case .draftHydrated(let hydrated):
+        guard var stored = hydrated else { return .none }
+        // Only documents the server acknowledged survive a relaunch. A
+        // draft entry without a storage key is a local file that never
+        // finished uploading (or predates real uploads): drop it and its
+        // bytes, and let the driver pick it again.
+        let unfinished = DocumentSlot.allCases.filter { slot in
+          stored.documents[slot] != nil && stored.documents[slot]?.isUploaded != true
+        }
+        for slot in unfinished {
+          stored.documents.removeValue(forKey: slot)
+        }
         state.draft = stored
         state.makeInput = stored.vehicle.make ?? ""
         state.modelInput = stored.vehicle.model ?? ""
@@ -240,11 +259,20 @@ public struct DriverOnboardingFeature: Sendable {
         state.plateInput = stored.vehicle.plate ?? ""
         state.colorInput = stored.vehicle.color ?? ""
         state.licenseNumberInput = stored.licenseNumber
-        // Mark already-uploaded slots so the document list reflects the
-        // resumed state when the user returns.
+        // Mark uploaded slots so the document list reflects the resumed
+        // state when the user returns.
         for slot in DocumentSlot.allCases {
-          state.slotUploadStates[slot] = stored.documents[slot] != nil ? .uploaded : .idle
+          state.slotUploadStates[slot] = stored.documents[slot]?.isUploaded == true ? .uploaded : .idle
         }
+        let cleanup: Effect<Action> = unfinished.isEmpty
+          ? .none
+          : .run { [draftId = stored.id, draft = stored] _ in
+            for slot in unfinished {
+              await removeLocalDocument(draftId: draftId, slot: slot)
+            }
+            await persistDraft(draft)
+          }
+          .cancellable(id: CancelID.persistence)
         // Resume at the furthest step the draft data supports.
         if stored.documents.count == DocumentSlot.allCases.count {
           state.step = .review
@@ -253,7 +281,7 @@ public struct DriverOnboardingFeature: Sendable {
         } else {
           state.step = .vehicle
         }
-        return .none
+        return cleanup
 
       case .makeChanged(let value):
         state.makeInput = value
@@ -295,8 +323,9 @@ public struct DriverOnboardingFeature: Sendable {
         state.draft.updatedAt = now
         state.step = .documents
         return .run { [draft = state.draft] _ in
-          try? await draftStore.write(draft)
+          await persistDraft(draft)
         }
+        .cancellable(id: CancelID.persistence)
 
       case .documentsContinueTapped:
         guard state.documentsCompleted else {
@@ -320,6 +349,7 @@ public struct DriverOnboardingFeature: Sendable {
             await send(.documentPickFailed(slot: slot, error: PickerErrorBox(error)))
           }
         }
+        .cancellable(id: CancelID.pick)
 
       case let .documentPicked(slot, picked):
         let draftId = state.draft.id
@@ -339,6 +369,13 @@ public struct DriverOnboardingFeature: Sendable {
               captured,
               size
             )
+            // The copy is not cancellable. If the session ended while it
+            // ran, the sign-out wipe may already be done: delete this
+            // draft's folder so no ID image outlives the session.
+            guard !Task.isCancelled else {
+              await clearLocalDraftFolder(draftId)
+              return
+            }
             let doc = DraftDocument(
               id: documentId,
               slot: slot,
@@ -352,6 +389,7 @@ public struct DriverOnboardingFeature: Sendable {
             await send(.documentSaveFailed(slot: slot, error: DraftErrorBox(error)))
           }
         }
+        .cancellable(id: CancelID.saveDocument)
 
       case let .documentPickFailed(slot, box):
         switch box.kind {
@@ -367,16 +405,52 @@ public struct DriverOnboardingFeature: Sendable {
         return .none
 
       case let .documentSaved(slot, doc):
+        // Staged on the device (protected, excluded from backups). It is
+        // not "uploaded" until the storage PUT succeeds, so the slot stays
+        // in `.uploading` and the draft isn't persisted with it yet.
         state.draft.documents[slot] = doc
-        state.draft.updatedAt = now
-        state.slotUploadStates[slot] = .uploaded
-        return .run { [draft = state.draft] _ in
-          try? await draftStore.write(draft)
+        state.slotUploadStates[slot] = .uploading
+        let documentId = doc.id
+        let fileURL = doc.localFileURL
+        let mimeType = doc.mimeType
+        let sizeBytes = doc.sizeBytes
+        return .run { [documentUploader] send in
+          do {
+            let key = try await documentUploader.upload(slot, fileURL, mimeType, sizeBytes)
+            await send(.documentUploaded(slot: slot, documentId: documentId, storageKey: key))
+          } catch {
+            await send(.documentUploadFailed(slot: slot, documentId: documentId, error: UploadErrorBox(error)))
+          }
         }
+        .cancellable(id: CancelID.upload)
 
       case let .documentSaveFailed(slot, box):
         state.slotUploadStates[slot] = .failed(reason: box.userFacingMessage())
         return .none
+
+      case let .documentUploaded(slot, documentId, storageKey):
+        // Ignore a late result for a document that was replaced or removed.
+        guard state.draft.documents[slot]?.id == documentId else { return .none }
+        state.draft.documents[slot]?.storageKey = storageKey
+        state.draft.updatedAt = now
+        state.slotUploadStates[slot] = .uploaded
+        // The server has the file: the device copy has no further use.
+        return .run { [draft = state.draft] _ in
+          await removeLocalDocument(draftId: draft.id, slot: slot)
+          await persistDraft(draft)
+        }
+        .cancellable(id: CancelID.persistence)
+
+      case let .documentUploadFailed(slot, documentId, box):
+        guard state.draft.documents[slot]?.id == documentId else { return .none }
+        state.draft.documents.removeValue(forKey: slot)
+        state.slotUploadStates[slot] = .failed(reason: box.userFacingMessage())
+        // Don't keep an ID image around for a retry: the driver re-picks.
+        let draftId = state.draft.id
+        return .run { _ in
+          await removeLocalDocument(draftId: draftId, slot: slot)
+        }
+        .cancellable(id: CancelID.persistence)
 
       case .documentRemoveTapped(let slot):
         state.draft.documents.removeValue(forKey: slot)
@@ -384,9 +458,10 @@ public struct DriverOnboardingFeature: Sendable {
         state.slotUploadStates[slot] = .idle
         let draftId = state.draft.id
         return .run { [draft = state.draft] _ in
-          try? await documentStore.removeDocument(draftId, slot)
-          try? await draftStore.write(draft)
+          await removeLocalDocument(draftId: draftId, slot: slot)
+          await persistDraft(draft)
         }
+        .cancellable(id: CancelID.persistence)
 
       case .backTapped:
         switch state.step {
@@ -410,14 +485,22 @@ public struct DriverOnboardingFeature: Sendable {
             await send(.submissionResponse(.failure(SubmissionErrorBox(error))))
           }
         }
+        .cancellable(id: CancelID.submission, cancelInFlight: true)
 
       case .submissionResponse(.success(let submission)):
         state.isSubmittingDraft = false
         state.submission = submission
         state.queuedForOps = false
         state.step = .pending
+        let draftId = state.draft.id
         return .merge(
-          .run { _ in try? await draftStore.clear() },
+          .run { _ in
+            await clearPersistedDraft()
+            // Belt and braces: uploads already deleted each file, but the
+            // draft's staging folder goes too.
+            await clearLocalDraftFolder(draftId)
+          }
+          .cancellable(id: CancelID.persistence),
           pollingEffect()
         )
 
@@ -445,6 +528,7 @@ public struct DriverOnboardingFeature: Sendable {
             await send(.pendingPollResponse(.failure(PollErrorBox(error))))
           }
         }
+        .cancellable(id: CancelID.pollRequest, cancelInFlight: true)
 
       case .pendingPollResponse(.success(let driver)):
         state.driver = driver
@@ -466,8 +550,55 @@ public struct DriverOnboardingFeature: Sendable {
         return .none
 
       case .delegate(.onboardingComplete):
-        return .cancel(id: PollCancelID.poll)
+        return .merge(
+          .cancel(id: CancelID.poll),
+          .cancel(id: CancelID.pollRequest)
+        )
       }
+    }
+  }
+
+  /// Deletes a staged document's bytes. Failures are logged by error type
+  /// only (never the path or contents).
+  private func removeLocalDocument(draftId: UUID, slot: DocumentSlot) async {
+    do {
+      try await documentStore.removeDocument(draftId, slot)
+    } catch {
+      onboardingLog.error("Removing a staged document failed: \(String(describing: type(of: error)), privacy: .public)")
+    }
+  }
+
+  /// Deletes one draft's whole staging folder.
+  private func clearLocalDraftFolder(_ draftId: UUID) async {
+    do {
+      try await documentStore.clear(draftId)
+    } catch {
+      onboardingLog.error("Clearing staged documents failed: \(String(describing: type(of: error)), privacy: .public)")
+    }
+  }
+
+  /// Persists the application draft, which carries the license number
+  /// (Restricted). A write that was already running when sign-out
+  /// cancelled the effect is undone, so it cannot land after the
+  /// sign-out wipe and leave the draft on disk.
+  private func persistDraft(_ draft: DriverApplicationDraft) async {
+    guard !Task.isCancelled else { return }
+    do {
+      try await draftStore.write(draft)
+    } catch {
+      onboardingLog.error("Draft write failed: \(String(describing: type(of: error)), privacy: .public)")
+      return
+    }
+    if Task.isCancelled {
+      await clearPersistedDraft()
+    }
+  }
+
+  private func clearPersistedDraft() async {
+    do {
+      try await draftStore.clear()
+    } catch {
+      onboardingLog.error("Clearing the application draft failed: \(String(describing: type(of: error)), privacy: .public)")
     }
   }
 
@@ -481,11 +612,30 @@ public struct DriverOnboardingFeature: Sendable {
         await send(.pendingPollTriggered)
       }
     }
-    .cancellable(id: PollCancelID.poll, cancelInFlight: true)
+    .cancellable(id: CancelID.poll, cancelInFlight: true)
   }
 
-  public enum PollCancelID: Hashable, Sendable {
+  /// Every long-lived or disk-touching effect this feature starts. The
+  /// feature is mounted with a plain `Scope`, so resetting its state on
+  /// sign-out cancels nothing: ``DriverRootFeature`` cancels all of these
+  /// before it wipes the staged documents and the application draft.
+  public enum CancelID: Hashable, Sendable, CaseIterable {
+    /// The 30s pending-review loop.
     case poll
+    /// One `GET /v1/driver/me` from the pending screen.
+    case pollRequest
+    /// The draft read on appear.
+    case hydration
+    /// The document / photo picker.
+    case pick
+    /// Copying a picked document into the staging folder.
+    case saveDocument
+    /// Presign plus storage PUT.
+    case upload
+    /// Draft writes and staged-file deletes.
+    case persistence
+    /// `POST /v1/driver/applications`.
+    case submission
   }
 }
 
@@ -511,6 +661,49 @@ public struct PickerErrorBox: Error, Equatable, Sendable {
       }
     } else {
       self.kind = .underlying(String(describing: error))
+    }
+  }
+}
+
+/// Equatable wrapper for a failed document upload.
+public struct UploadErrorBox: Error, Equatable, Sendable {
+  public enum Kind: Equatable, Sendable {
+    case unsupportedType
+    case invalidSize
+    case transport
+    case server(message: String)
+    case other
+  }
+
+  public let kind: Kind
+
+  public init(_ error: Error) {
+    if let uploadError = error as? DriverDocumentUploadError {
+      switch uploadError {
+      case .unsupportedContentType: self.kind = .unsupportedType
+      case .invalidSize: self.kind = .invalidSize
+      case .invalidUploadURL, .sizeMismatch, .uploadRejected, .unimplemented: self.kind = .other
+      }
+      return
+    }
+    if let apiError = error as? APIError {
+      switch apiError {
+      case .transport: self.kind = .transport
+      case .server(_, let envelope): self.kind = .server(message: envelope.error.message)
+      case .unauthorized, .noRefreshToken, .unexpectedStatus, .decoding, .configuration: self.kind = .other
+      }
+      return
+    }
+    self.kind = .other
+  }
+
+  public func userFacingMessage() -> String {
+    switch kind {
+    case .unsupportedType: "Use a JPEG, PNG or PDF file."
+    case .invalidSize: "That file is too large. The limit is 10 MB."
+    case .transport: "Couldn't reach DankDash. Check your connection and try again."
+    case .server(let message): message
+    case .other: "Upload failed. Try again."
     }
   }
 }

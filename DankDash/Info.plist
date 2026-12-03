@@ -4,8 +4,13 @@
 <dict>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>DankDash uses your location to show dispensaries that deliver to you. We never share it with third parties.</string>
-	<key>NSFaceIDUsageDescription</key>
-	<string>DankDash uses Face ID to unlock your securely stored sign-in so only you can resume your session.</string>
+#if DANKDASH_ALLOWS_LOCAL_NETWORKING
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+#endif
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>remote-notification</string>
@@ -24,10 +29,20 @@
 		</dict>
 	</array>
 	<key>DANKDASH_API_BASE_URL</key>
-	<string>https://dankdashapi-production.up.railway.app</string>
+	<string>$(DANKDASH_API_BASE_URL)</string>
 	<key>DANKDASH_REALTIME_BASE_URL</key>
-	<string>https://dankdashrealtime-production.up.railway.app</string>
+	<string>$(DANKDASH_REALTIME_BASE_URL)</string>
+	<key>DANKDASH_CHECKOUT_BASE_URL</key>
+	<string>$(DANKDASH_CHECKOUT_BASE_URL)</string>
+	<key>DANKDASH_PAYMENT_LINK_RETURN_URL</key>
+	<string>$(DANKDASH_PAYMENT_LINK_RETURN_URL)</string>
 	<key>DANKDASH_CDN_BASE_URL</key>
-	<string>https://cdn.dankdash.business</string>
+	<string>$(DANKDASH_CDN_BASE_URL)</string>
+	<key>DANKDASH_AEROPAY_HOSTS</key>
+	<string>$(DANKDASH_AEROPAY_HOSTS)</string>
+	<key>DANKDASH_PERSONA_HOSTS</key>
+	<string>$(DANKDASH_PERSONA_HOSTS)</string>
+	<key>DANKDASH_ALLOW_LOOPBACK_HTTP</key>
+	<string>$(DANKDASH_ALLOW_LOOPBACK_HTTP)</string>
 </dict>
 </plist>

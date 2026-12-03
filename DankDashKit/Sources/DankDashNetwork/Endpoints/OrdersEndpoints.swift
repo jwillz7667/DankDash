@@ -44,6 +44,22 @@ public enum OrdersEndpoints {
     )
   }
 
+  /// `POST /v1/orders/:id/cancel`. Customer cancel; the order machine
+  /// only accepts `CUSTOMER_CANCEL` from `placed` (before the dispensary
+  /// accepts), so any later state answers 422. Returns the transition
+  /// (`{ id, status, statusChangedAt }`).
+  public static func cancelOrder(
+    id: UUID,
+    body: CancelOrderRequestDTO
+  ) -> Endpoint<OrderTransitionResponseDTO> {
+    Endpoint(
+      method: .POST,
+      path: "v1/orders/\(id.uuidString.lowercased())/cancel",
+      body: AnyEncodableBody(body),
+      requiresAuth: true
+    )
+  }
+
   /// `POST /v1/orders/:id/rate`. Post-delivery rating; allowed only when
   /// the order is `delivered` or `disputed` (the server rejects others).
   /// Returns the full order projection (with `ratedAt` stamped), so the

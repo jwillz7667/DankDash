@@ -30,7 +30,13 @@ public extension DriverPayoutAccountAPIClient {
   /// Production binding. `returnURL` is the absolute URL Aeropay redirects to
   /// after the hosted bank-link flow completes; injected here so the API
   /// surface stays agnostic about the driver host.
-  static func live(apiClient: APIClient, returnURL: URL) -> DriverPayoutAccountAPIClient {
+  /// `hostedURLPolicy` restricts the Aeropay page the Safari sheet may
+  /// open.
+  static func live(
+    apiClient: APIClient,
+    returnURL: URL,
+    hostedURLPolicy: ExternalURLPolicy = .httpsOnly
+  ) -> DriverPayoutAccountAPIClient {
     DriverPayoutAccountAPIClient(
       getStatus: {
         let dto = try await apiClient.send(DriverPayoutAccountEndpoints.bankAccountStatus())
@@ -39,7 +45,7 @@ public extension DriverPayoutAccountAPIClient {
       startLink: {
         let body = StartDriverBankLinkRequestDTO(returnUrl: returnURL.absoluteString)
         let dto = try await apiClient.send(DriverPayoutAccountEndpoints.startBankLink(body: body))
-        guard let session = dto.link.toDomain() else {
+        guard let session = dto.link.toDomain(policy: hostedURLPolicy) else {
           throw DriverAPIError.malformedPayload("AeropayLinkSession")
         }
         return session

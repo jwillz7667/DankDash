@@ -194,6 +194,35 @@ public extension OrderResponseDTO {
   }
 }
 
+/// Request body for `POST /v1/orders/:id/cancel` (`CancelOrderRequestSchema`,
+/// strict). `reason` is optional free text (1–500 chars); `nil` is omitted.
+public struct CancelOrderRequestDTO: Encodable, Sendable, Equatable {
+  public let reason: String?
+
+  public init(reason: String? = nil) {
+    let trimmed = reason?.trimmingCharacters(in: .whitespacesAndNewlines)
+    if let trimmed, !trimmed.isEmpty {
+      self.reason = String(trimmed.prefix(500))
+    } else {
+      self.reason = nil
+    }
+  }
+}
+
+/// `TransitionResponse` returned by customer order transitions
+/// (`{ id, status, statusChangedAt }`).
+public struct OrderTransitionResponseDTO: Decodable, Sendable, Equatable {
+  public let id: String
+  public let status: String
+  public let statusChangedAt: String
+
+  public init(id: String, status: String, statusChangedAt: String) {
+    self.id = id
+    self.status = status
+    self.statusChangedAt = statusChangedAt
+  }
+}
+
 /// Request body for `POST /v1/orders/:id/rate` (`RateOrderRequestSchema`).
 /// Every field is optional, but the server requires **at least one** to
 /// be present (`.strict()` + `.refine`). All four are `Optional`, so the

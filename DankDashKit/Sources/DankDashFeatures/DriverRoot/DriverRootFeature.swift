@@ -1,7 +1,12 @@
 import Foundation
+import os
 import ComposableArchitecture
 import DankDashDomain
 import DankDashNetwork
+
+/// Logs failures of best-effort teardown steps. Error descriptions only;
+/// never coordinates, document contents or tokens.
+private let driverRootLog = Logger(subsystem: "com.dankdash", category: "DriverRoot")
 
 /// Top-level navigation reducer for the **DankDasher** driver app.
 /// Mirrors ``RootFeature`` from the consumer side but routes
@@ -52,6 +57,12 @@ public struct DriverRootFeature: Sendable {
     public var idScan: IDScanFeature.State?
     public var deliveryComplete: DeliveryCompleteFeature.State?
     public var driverLoadError: String?
+
+    /// Verification attempts used per order. The ID-scan screen is
+    /// recreated every time the route requests it, so its own counter
+    /// used to restart at zero on each re-entry; this ledger seeds it.
+    /// The server's 409 `ID_SCAN_ATTEMPTS_EXHAUSTED` is the real cap.
+    public var idScanAttemptsByOrder: [UUID: Int] = [:]
 
     /// Parsed-but-not-yet-handled deep link. The dispatch-offer push
     /// hand-off in Phase 20 lands here via `dankdasher://offer/<id>`;
@@ -145,6 +156,11 @@ public struct DriverRootFeature: Sendable {
 
     case signOutTapped
 
+    /// The API layer ended the session on its own (a 401 the refresh path
+    /// could not cure). Tokens are already cleared; the root runs the same
+    /// local teardown as sign-out, minus the server calls.
+    case sessionInvalidated
+
     /// Surface for `SwiftUI.View.onOpenURL`. Phase 19 stashes the URL
     /// without parsing — Phase 20 will introduce a
     /// `DriverDeepLinkRouter` and replace this with route parsing.
@@ -155,11 +171,18 @@ public struct DriverRootFeature: Sendable {
   @Dependency(\.tokenStore) var tokens
   @Dependency(\.driverAppAPIClient) var driverAppAPI
   @Dependency(\.driverRealtimeClient) var driverRealtime
+  @Dependency(\.sessionClient) var session
+  @Dependency(\.backgroundLocationClient) var locationClient
+  @Dependency(\.driverShiftAPIClient) var shiftAPI
+  @Dependency(\.driverSessionStoreClient) var sessionStore
+  @Dependency(\.documentDraftStoreClient) var documentStore
+  @Dependency(\.driverApplicationDraftStoreClient) var applicationDraftStore
 
   public init() {}
 
   private enum CancelID: Hashable {
     case loadDriver
+    case sessionInvalidations
   }
 
   public var body: some ReducerOf<Self> {
@@ -180,16 +203,33 @@ public struct DriverRootFeature: Sendable {
     }
 
     Reduce { state, action in
+      // The ID-scan child has already run for this action (`ifLet` runs
+      // the child first); record its attempt count before any delegate
+      // branch below discards the child state.
+      if case .idScan = action, let scan = state.idScan {
+        state.idScanAttemptsByOrder[scan.orderId] = scan.attempts
+      }
       switch action {
       case .onAppear:
         guard case .bootstrapping = state.screen else { return .none }
-        return .run { send in
-          // Presence probe only (no decrypt). A stored session loads the
-          // driver straight away — the tokens are non-interactive keychain
-          // items, so persistence needs no unlock gate.
-          let hasSession = await tokens.hasSession()
-          await send(.bootstrapResolved(hasSession: hasSession))
-        }
+        return .merge(
+          .run { send in
+            // Presence probe only (no decrypt). A stored session loads the
+            // driver straight away — the tokens are non-interactive keychain
+            // items, so persistence needs no unlock gate.
+            let hasSession = await tokens.hasSession()
+            await send(.bootstrapResolved(hasSession: hasSession))
+          },
+          // App-lifetime subscription: a terminal 401 anywhere (a heartbeat,
+          // a route poll) tears the whole driver session down, location and
+          // timers included, not just the request that failed.
+          .run { send in
+            for await _ in await session.invalidations() {
+              await send(.sessionInvalidated)
+            }
+          }
+          .cancellable(id: CancelID.sessionInvalidations, cancelInFlight: true)
+        )
 
       case .bootstrapResolved(let hasSession):
         guard hasSession else {
@@ -222,7 +262,8 @@ public struct DriverRootFeature: Sendable {
         state.signedInUser = user
         state.screen = .loadingDriver
         state.driverLoadError = nil
-        return loadDriver()
+        // Offer pushes go to the driver who is signed in on this device.
+        return .merge(loadDriver(), .run { _ in await session.didSignIn() })
 
       case .login:
         return .none
@@ -231,7 +272,7 @@ public struct DriverRootFeature: Sendable {
         state.signedInUser = user
         state.screen = .loadingDriver
         state.driverLoadError = nil
-        return loadDriver()
+        return .merge(loadDriver(), .run { _ in await session.didSignIn() })
 
       case .signUp:
         return .none
@@ -359,6 +400,7 @@ public struct DriverRootFeature: Sendable {
         state.idScan = IDScanFeature.State(
           orderId: orderId,
           idScan: handoff,
+          attempts: state.idScanAttemptsByOrder[orderId] ?? 0,
           route: state.activeRoute?.route
         )
         state.screen = .idScan
@@ -399,18 +441,31 @@ public struct DriverRootFeature: Sendable {
         return .none
 
       case .idScan(.delegate(.dismissed)),
-           .idScan(.delegate(.escalatedContactSupport)),
-           .idScan(.delegate(.escalatedReturnToDispensary)):
+           .idScan(.delegate(.escalatedContactSupport)):
         state.idScan = nil
         state.activeRoute = nil
         state.deliveryComplete = nil
         state.screen = .shift
         return .none
 
+      case .idScan(.delegate(.escalatedReturnToDispensary(let orderId))):
+        // The server recorded DRIVER_RETURNED: the order is no longer
+        // this driver's and the driver is free. Pop home and refetch the
+        // shift so the pill and offer stream reflect it immediately.
+        state.idScanAttemptsByOrder[orderId] = nil
+        state.idScan = nil
+        state.activeRoute = nil
+        state.deliveryComplete = nil
+        state.screen = .shift
+        return .send(.shift(.onAppear))
+
       case .idScan:
         return .none
 
       case .deliveryComplete(.delegate(.completed)):
+        if let orderId = state.deliveryComplete?.orderId {
+          state.idScanAttemptsByOrder[orderId] = nil
+        }
         state.deliveryComplete = nil
         state.idScan = nil
         state.activeRoute = nil
@@ -439,31 +494,19 @@ public struct DriverRootFeature: Sendable {
         return .none
 
       case .signOutTapped:
-        state.signedInUser = nil
-        state.driver = nil
-        state.driverLoadError = nil
-        state.login = .init()
-        state.signUp = .init()
-        state.forgotPassword = nil
-        state.authScreen = .login
-        state.onboarding = .init()
-        state.shift = .init()
-        state.earnings = nil
-        state.activeRoute = nil
-        state.idScan = nil
-        state.deliveryComplete = nil
-        state.pendingDeepLinkURL = nil
-        state.screen = .auth
-        return .merge(
-          .cancel(id: CancelID.loadDriver),
-          .run { _ in
-            // Tear the socket down with the tokens — a connection
-            // authenticated as the previous driver must not survive into
-            // the next sign-in (its auto-reconnect replays the old JWT).
-            await driverRealtime.disconnect()
-            await tokens.clear()
-          }
-        )
+        // Capture the shift before the reset wipes it: an online driver's
+        // server shift is ended explicitly instead of lingering until the
+        // 45-minute stale-shift expiry.
+        let endShiftAt = Self.endShiftCoordinate(for: state.shift)
+        Self.resetToSignedOut(&state)
+        return sessionTeardown(endShiftAt: endShiftAt, revokeServerSession: true)
+
+      case .sessionInvalidated:
+        guard state.screen != .auth, state.screen != .bootstrapping else { return .none }
+        Self.resetToSignedOut(&state)
+        // No tokens left: the server shift can't be ended from here, and
+        // the stale-shift expiry closes it. Everything local still stops.
+        return sessionTeardown(endShiftAt: nil, revokeServerSession: false)
 
       case .deepLinkReceived(let url):
         // Stash the URL first so a deep link arriving during
@@ -485,7 +528,10 @@ public struct DriverRootFeature: Sendable {
           // bootstrap path inspects `pendingDeepLinkURL` and re-fires.
           guard state.screen == .shift else { return .none }
           state.pendingDeepLinkURL = nil
-          return .send(.startActiveRoute(orderId: orderId))
+          // An offer link opens the offer's accept step on the shift
+          // home. It used to start the active route directly, skipping
+          // the accept the server requires.
+          return .send(.shift(.offerDeepLinkOpened(orderId: orderId)))
         }
 
       case .deepLinkConsumed:
@@ -508,6 +554,91 @@ public struct DriverRootFeature: Sendable {
     .ifLet(\.deliveryComplete, action: \.deliveryComplete) {
       DeliveryCompleteFeature()
     }
+  }
+
+  // MARK: - Session teardown
+
+  /// Resets every session-scoped slice of state to the signed-out
+  /// baseline and routes to sign-in. Child effects are cancelled by
+  /// ``sessionTeardown(endShiftAt:revokeServerSession:)``.
+  private static func resetToSignedOut(_ state: inout State) {
+    state.signedInUser = nil
+    state.driver = nil
+    state.driverLoadError = nil
+    state.login = .init()
+    state.signUp = .init()
+    state.forgotPassword = nil
+    state.authScreen = .login
+    state.onboarding = .init()
+    state.shift = .init()
+    state.earnings = nil
+    state.activeRoute = nil
+    state.idScan = nil
+    state.deliveryComplete = nil
+    state.idScanAttemptsByOrder = [:]
+    state.pendingDeepLinkURL = nil
+    state.screen = .auth
+  }
+
+  /// Where to end the server shift on sign-out, or `nil` when the driver
+  /// is offline (nothing to end). Mirrors the go-offline toggle, which
+  /// sends a zero fix when no location has arrived yet.
+  static func endShiftCoordinate(for shift: DriverShiftFeature.State) -> Coordinate? {
+    guard shift.isOnline else { return nil }
+    return shift.currentCoordinate ?? Coordinate(latitude: 0, longitude: 0)
+  }
+
+  /// Stops everything a signed-in driver session runs, in order:
+  ///
+  ///   1. cancel every shift effect (location stream, heartbeat, offer
+  ///      and dispatch streams, board polling, battery observer), every
+  ///      onboarding effect (pending-review poll, picker, document save,
+  ///      upload, draft writes) and the root's driver load. Both children
+  ///      are plain `Scope`s, so resetting their state cancels none of
+  ///      them, and a surviving onboarding effect could write an ID image
+  ///      after step 4 or hand the next user `.onboardingComplete`;
+  ///   2. stop CoreLocation and drop the `/driver` socket;
+  ///   3. end the server shift if one was open (needs a live session, so
+  ///      it runs before the sign-out);
+  ///   4. clear the resumable shift snapshot (last lat/lng), the onboarding
+  ///      document files and the application draft (license number);
+  ///   5. on a voluntary sign-out, retire the push registration, revoke
+  ///      the server session and clear the keychain; after a terminal 401
+  ///      (no session left), forget the push registration id instead.
+  private func sessionTeardown(endShiftAt: Coordinate?, revokeServerSession: Bool) -> Effect<Action> {
+    let cancellations: [Effect<Action>] = DriverShiftFeature.CancelID.allCases.map { Effect<Action>.cancel(id: $0) }
+      + DriverOnboardingFeature.CancelID.allCases.map { Effect<Action>.cancel(id: $0) }
+    return .merge(
+      .merge(cancellations),
+      .cancel(id: CancelID.loadDriver),
+      .run { [locationClient, driverRealtime, shiftAPI, sessionStore, documentStore, applicationDraftStore, session] _ in
+        await locationClient.endUpdates()
+        await driverRealtime.disconnect()
+        if let endShiftAt {
+          do {
+            _ = try await shiftAPI.endShift(endShiftAt)
+          } catch {
+            driverRootLog.error("End shift on sign-out failed: \(String(describing: error), privacy: .public)")
+          }
+        }
+        await sessionStore.clear()
+        do {
+          try await documentStore.clearAll()
+        } catch {
+          driverRootLog.error("Clearing onboarding documents failed: \(String(describing: type(of: error)), privacy: .public)")
+        }
+        do {
+          try await applicationDraftStore.clear()
+        } catch {
+          driverRootLog.error("Clearing application draft failed: \(String(describing: type(of: error)), privacy: .public)")
+        }
+        if revokeServerSession {
+          await session.signOut()
+        } else {
+          await session.didInvalidate()
+        }
+      }
+    )
   }
 
   // MARK: - Effect helpers

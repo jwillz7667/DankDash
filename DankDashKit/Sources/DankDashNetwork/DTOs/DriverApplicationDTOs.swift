@@ -1,13 +1,44 @@
 import Foundation
 import DankDashDomain
 
+/// Body for `POST /v1/driver/applications/document-uploads`. The server
+/// answers with a presigned PUT into the private bucket, signed for
+/// exactly `contentLength` bytes (max 10 MiB).
+public struct DriverDocumentUploadRequestDTO: Encodable, Sendable, Equatable {
+  /// Content types the server accepts for onboarding documents.
+  public static let allowedContentTypes: Set<String> = ["image/jpeg", "image/png", "application/pdf"]
+  /// Server-side ceiling (10 MiB).
+  public static let maxContentLength = 10 * 1024 * 1024
+
+  public let kind: String
+  public let contentType: String
+  public let contentLength: Int
+
+  public init(slot: DocumentSlot, contentType: String, contentLength: Int) {
+    self.kind = slot.uploadKind
+    self.contentType = contentType
+    self.contentLength = contentLength
+  }
+}
+
+/// Response of `POST /v1/driver/applications/document-uploads`.
+public struct DriverDocumentUploadResponseDTO: Decodable, Sendable, Equatable {
+  public let uploadUrl: String
+  public let key: String
+  public let expiresAt: String
+
+  public init(uploadUrl: String, key: String, expiresAt: String) {
+    self.uploadUrl = uploadUrl
+    self.key = key
+    self.expiresAt = expiresAt
+  }
+}
+
 /// Document attached to a driver application. `kind` is the wire-side
 /// document-kind discriminator (matches the iOS `DocumentSlot` raw
 /// values: `drivers_license`, `vehicle_insurance`, `vehicle_registration`).
-/// `storageKey` is the upload manifest reference that becomes a
-/// presigned-URL handle once the presigned-upload endpoint lands; until
-/// then it's a sandbox-relative path the reducer materializes via the
-/// `DocumentDraftStore`.
+/// `storageKey` is the object key the presigned upload returned; the
+/// server checks its prefix, existence and size before persisting it.
 public struct DriverApplicationDocumentDTO: Encodable, Sendable, Equatable {
   public let kind: String
   public let storageKey: String
@@ -57,9 +88,10 @@ public struct DriverApplicationRequestDTO: Encodable, Sendable, Equatable {
 
 public extension DriverApplicationRequestDTO {
   /// Constructs a wire-ready request from an iOS-side draft. Returns
-  /// nil if the draft isn't `isReadyToSubmit` — by then the review
-  /// screen's "Submit" button should be disabled, so a nil here is a
-  /// logic bug worth catching at the boundary.
+  /// nil if the draft isn't `isReadyToSubmit` (which includes every
+  /// document having been uploaded) — by then the review screen's
+  /// "Submit" button should be disabled, so a nil here is a logic bug
+  /// worth catching at the boundary.
   static func from(_ draft: DriverApplicationDraft) -> DriverApplicationRequestDTO? {
     guard draft.isReadyToSubmit else { return nil }
     guard
@@ -73,11 +105,13 @@ public extension DriverApplicationRequestDTO {
     var documents: [DriverApplicationDocumentDTO] = []
     documents.reserveCapacity(draft.documents.count)
     for slot in DocumentSlot.allCases {
-      guard let doc = draft.documents[slot] else { return nil }
+      // Never send a local filename as a storage key: a document without a
+      // server key was not uploaded.
+      guard let doc = draft.documents[slot], let storageKey = doc.storageKey else { return nil }
       documents.append(
         DriverApplicationDocumentDTO(
           kind: slot,
-          storageKey: doc.localFileURL.lastPathComponent,
+          storageKey: storageKey,
           mimeType: doc.mimeType,
           sizeBytes: doc.sizeBytes
         )

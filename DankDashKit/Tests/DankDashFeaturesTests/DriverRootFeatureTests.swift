@@ -3,6 +3,7 @@ import Foundation
 import ComposableArchitecture
 import DankDashDomain
 import DankDashNetwork
+import DankDashStorage
 @testable import DankDashFeatures
 
 @MainActor
@@ -141,10 +142,10 @@ final class DriverRootFeatureTests: XCTestCase {
 
   // MARK: - Deep links across bootstrap
 
-  func test_deepLinkDuringBootstrap_survivesAndReplaysIntoActiveRoute() async {
+  func test_deepLinkDuringBootstrap_survivesAndReplaysIntoOfferSheet() async {
     // Cold-start APNs path: an offer push arrives while the app is still
     // bootstrapping a stored session. It must stash (no gate to pass) and
-    // replay into the active route once the driver record loads.
+    // replay into the offer's accept step once the driver record loads.
     let orderId = UUID(uuidString: "11111111-2222-3333-4444-555555555555")!
     let url = URL(string: "dankdasher://offer/\(orderId.uuidString)")!
     let driver = Self.passedDriver()
@@ -164,6 +165,7 @@ final class DriverRootFeatureTests: XCTestCase {
         getEarnings: { _ in throw DriverAPIError.unimplemented("getEarnings") },
         getShifts: { throw DriverAPIError.unimplemented("getShifts") }
       )
+      $0.offerSubscriptionClient = Self.pendingOffers([Self.offer(orderId: orderId)])
     }
     store.exhaustivity = .off
 
@@ -174,8 +176,9 @@ final class DriverRootFeatureTests: XCTestCase {
     await store.send(.onAppear)
     await store.skipReceivedActions()
 
-    XCTAssertEqual(store.state.screen, .activeRoute)
-    XCTAssertEqual(store.state.activeRoute?.orderId, orderId)
+    XCTAssertEqual(store.state.screen, .shift)
+    XCTAssertNil(store.state.activeRoute, "an offer link never starts the route without accept")
+    XCTAssertEqual(store.state.shift.presentedOffer?.offer.orderId, orderId)
     XCTAssertNil(store.state.pendingDeepLinkURL, "stashed URL consumed on replay")
   }
 
@@ -378,10 +381,140 @@ final class DriverRootFeatureTests: XCTestCase {
 
   // MARK: - Sign out
 
+  /// M-22: sign-out while online used to leave CoreLocation, the heartbeat
+  /// and offer streams running and the server shift open. The teardown now
+  /// stops every shift effect, ends the shift while the session is still
+  /// valid, wipes the local shift snapshot and onboarding files, and only
+  /// then revokes the server session.
+  func test_signOutTapped_whileOnline_runsFullShiftTeardownInOrder() async {
+    let calls = LockIsolated<[String]>([])
+    let coordinate = Coordinate(latitude: 44.98, longitude: -93.27)
+    let driver = Self.passedDriver(currentStatus: .online)
+    var shift = DriverShiftFeature.State(
+      driver: driver,
+      activeShift: DriverShift(
+        id: UUID(uuidString: "00000000-0000-0000-0000-0000000000c1")!,
+        driverId: driver.id,
+        startedAt: Date(timeIntervalSince1970: 1_700_000_000),
+        endedAt: nil,
+        startingLocation: nil,
+        endingLocation: nil,
+        totalMiles: nil,
+        totalDeliveries: 0,
+        totalEarningsCents: 0
+      ),
+      currentCoordinate: coordinate
+    )
+    shift.lastIdlePublishAt = Date(timeIntervalSince1970: 1_700_000_000)
+    let store = TestStore(
+      initialState: DriverRootFeature.State(
+        screen: .shift,
+        signedInUser: Self.user(),
+        driver: driver,
+        shift: shift
+      )
+    ) {
+      DriverRootFeature()
+    } withDependencies: {
+      Self.disableDependencies(&$0)
+      $0.backgroundLocationClient.endUpdates = { calls.withValue { $0.append("endUpdates") } }
+      $0.driverRealtimeClient.disconnect = { calls.withValue { $0.append("disconnect") } }
+      $0.driverShiftAPIClient.endShift = { coord in
+        calls.withValue { $0.append("endShift:\(coord.latitude)") }
+        throw DriverAPIError.unimplemented("endShift result not needed")
+      }
+      $0.driverSessionStoreClient.clear = { calls.withValue { $0.append("sessionStore.clear") } }
+      $0.documentDraftStoreClient.clearAll = { calls.withValue { $0.append("documents.clearAll") } }
+      $0.driverApplicationDraftStoreClient.clear = { calls.withValue { $0.append("draft.clear") } }
+      $0.sessionClient = SessionClient(
+        didSignIn: {},
+        signOut: { calls.withValue { $0.append("signOut") } },
+        discardLocalSession: {},
+        invalidations: { AsyncStream { $0.finish() } }
+      )
+    }
+    store.exhaustivity = .off
+
+    await store.send(.signOutTapped)
+    await store.finish()
+
+    XCTAssertEqual(store.state.screen, .auth)
+    XCTAssertNil(store.state.shift.activeShift)
+    XCTAssertEqual(calls.value, [
+      "endUpdates",
+      "disconnect",
+      "endShift:44.98",
+      "sessionStore.clear",
+      "documents.clearAll",
+      "draft.clear",
+      "signOut",
+    ])
+  }
+
+  func test_sessionInvalidated_tearsDownLocallyWithoutServerCalls() async {
+    let calls = LockIsolated<[String]>([])
+    let (invalidations, continuation) = AsyncStream<SessionInvalidationReason>.makeStream()
+    let driver = Self.passedDriver(currentStatus: .online)
+    let store = TestStore(initialState: DriverRootFeature.State()) {
+      DriverRootFeature()
+    } withDependencies: {
+      Self.disableDependencies(&$0)
+      $0.backgroundLocationClient.endUpdates = { calls.withValue { $0.append("endUpdates") } }
+      $0.driverRealtimeClient.disconnect = { calls.withValue { $0.append("disconnect") } }
+      $0.driverShiftAPIClient.endShift = { _ in
+        calls.withValue { $0.append("endShift") }
+        throw DriverAPIError.unimplemented("endShift")
+      }
+      $0.driverSessionStoreClient.clear = { calls.withValue { $0.append("sessionStore.clear") } }
+      $0.sessionClient = SessionClient(
+        didSignIn: {},
+        signOut: { calls.withValue { $0.append("signOut") } },
+        discardLocalSession: {},
+        invalidations: { invalidations },
+        didInvalidate: { calls.withValue { $0.append("didInvalidate") } }
+      )
+      $0.driverAppAPIClient = DriverAppAPIClient(
+        getMe: { driver },
+        getCurrentRoute: { throw DriverAPIError.unimplemented("getCurrentRoute") },
+        getEarnings: { _ in throw DriverAPIError.unimplemented("getEarnings") },
+        getShifts: { throw DriverAPIError.unimplemented("getShifts") }
+      )
+      $0.tokenStore = TokenStore(
+        loadAccess: { "access" },
+        loadRefresh: { "refresh" },
+        persist: { _ in },
+        clear: {}
+      )
+    }
+    store.exhaustivity = .off
+
+    await store.send(.onAppear)
+    await store.receive(\.driverLoaded.success)
+    XCTAssertEqual(store.state.screen, .shift)
+
+    continuation.yield(.unauthorized)
+    await store.receive(\.sessionInvalidated)
+    continuation.finish()
+    await store.finish()
+
+    XCTAssertEqual(store.state.screen, .auth)
+    XCTAssertNil(store.state.signedInUser)
+    XCTAssertEqual(
+      calls.value.filter { $0 != "documents.clearAll" && $0 != "draft.clear" },
+      ["endUpdates", "disconnect", "sessionStore.clear", "didInvalidate"],
+      "No endShift and no server sign-out: the session is already gone. The push registration id is forgotten (M-20)."
+    )
+  }
+
+  func test_endShiftCoordinate_offlineShift_isNil() {
+    XCTAssertNil(DriverRootFeature.endShiftCoordinate(for: DriverShiftFeature.State()))
+  }
+
   func test_signOutTapped_clearsStateAndTokens() async {
     let driver = Self.passedDriver()
     let storage = TokenStorage()
     let disconnected = DisconnectRecorder()
+    let signedOut = LockIsolated(0)
     let store = TestStore(
       initialState: DriverRootFeature.State(
         screen: .shift,
@@ -404,11 +537,21 @@ final class DriverRootFeatureTests: XCTestCase {
         clear: { await storage.clear() }
       )
       $0.driverRealtimeClient.disconnect = { await disconnected.record() }
+      $0.sessionClient = SessionClient(
+        didSignIn: {},
+        signOut: {
+          signedOut.withValue { $0 += 1 }
+          await storage.clear()
+        },
+        discardLocalSession: {},
+        invalidations: { AsyncStream { $0.finish() } }
+      )
     }
     store.exhaustivity = .off
 
     await store.send(.signOutTapped)
     await store.finish()
+    XCTAssertEqual(signedOut.value, 1, "Sign-out goes through the session client (push DELETE + logout).")
     XCTAssertNil(store.state.signedInUser)
     XCTAssertNil(store.state.driver)
     XCTAssertNil(store.state.driverLoadError)
@@ -429,6 +572,139 @@ final class DriverRootFeatureTests: XCTestCase {
     )
   }
 
+  /// M-22 / H-21: onboarding is a plain `Scope`, so resetting its state
+  /// used to cancel nothing. The pending-review poll kept calling
+  /// `GET /v1/driver/me` (and could hand `.onboardingComplete` to the next
+  /// session), and a document save that was still copying wrote the ID
+  /// image after the sign-out wipe. Both now stop, and a copy that could
+  /// not be interrupted is deleted once it lands.
+  func test_signOutTapped_cancelsOnboardingPollAndInFlightDocumentSave() async throws {
+    let fileManager = FileManager.default
+    let root = fileManager.temporaryDirectory
+      .appendingPathComponent("driver-root-\(UUID().uuidString)", isDirectory: true)
+    try fileManager.createDirectory(at: root, withIntermediateDirectories: true)
+    addTeardownBlock { try FileManager.default.removeItem(at: root) }
+    let source = root.appendingPathComponent("license.jpg")
+    let bytes = Data(repeating: 0xD8, count: 1_024)
+    try bytes.write(to: source)
+    let staging = root.appendingPathComponent("staging", isDirectory: true)
+    let realDocuments = DocumentDraftStoreClient.live(store: DocumentDraftStore(directory: staging))
+
+    let clock = TestClock()
+    let pendingDriver = Self.passedDriver(backgroundCheckPassedAt: nil)
+    let clearedDriver = Self.passedDriver()
+    let sessionEnded = LockIsolated(false)
+    let getMeCalls = LockIsolated(0)
+    let uploads = LockIsolated(0)
+    let saveGate = LockIsolated<CheckedContinuation<Void, Never>?>(nil)
+    let (saveStarted, saveStartedContinuation) = AsyncStream<Void>.makeStream()
+    let (saveFinished, saveFinishedContinuation) = AsyncStream<Void>.makeStream()
+    let (teardownDone, teardownDoneContinuation) = AsyncStream<Void>.makeStream()
+
+    let store = TestStore(
+      initialState: DriverRootFeature.State(
+        screen: .onboarding,
+        signedInUser: Self.user(),
+        driver: pendingDriver,
+        onboarding: DriverOnboardingFeature.State(driver: pendingDriver)
+      )
+    ) {
+      DriverRootFeature()
+    } withDependencies: {
+      Self.disableDependencies(&$0)
+      $0.continuousClock = clock
+      $0.uuid = .incrementing
+      $0.driverAppAPIClient = DriverAppAPIClient(
+        getMe: {
+          getMeCalls.withValue { $0 += 1 }
+          // An admin clears the check right after sign-out: a surviving
+          // poll would route the signed-out app to the shift home.
+          return sessionEnded.value ? clearedDriver : pendingDriver
+        },
+        getCurrentRoute: { throw DriverAPIError.unimplemented("getCurrentRoute") },
+        getEarnings: { _ in throw DriverAPIError.unimplemented("getEarnings") },
+        getShifts: { throw DriverAPIError.unimplemented("getShifts") }
+      )
+      $0.documentDraftStoreClient = DocumentDraftStoreClient(
+        saveDocument: { draftId, documentId, slot, url, mimeType, capturedAt, size in
+          // A file copy does not observe cancellation: hold it until the
+          // sign-out wipe is done, then let it write.
+          await withCheckedContinuation { continuation in
+            saveGate.setValue(continuation)
+            saveStartedContinuation.yield()
+          }
+          let stored = try await realDocuments.saveDocument(draftId, documentId, slot, url, mimeType, capturedAt, size)
+          saveFinishedContinuation.yield()
+          return stored
+        },
+        removeDocument: realDocuments.removeDocument,
+        clear: realDocuments.clear,
+        clearAll: realDocuments.clearAll
+      )
+      $0.driverDocumentUploadClient = DriverDocumentUploadClient { _, _, _, _ in
+        uploads.withValue { $0 += 1 }
+        return "driver-applications/u1/license/k.jpg"
+      }
+      $0.driverApplicationDraftStoreClient = DriverApplicationDraftStoreClient(
+        read: { nil },
+        write: { _ in },
+        clear: {}
+      )
+      $0.backgroundLocationClient.endUpdates = {}
+      $0.driverRealtimeClient.disconnect = {}
+      $0.driverSessionStoreClient.clear = {}
+      $0.sessionClient = SessionClient(
+        didSignIn: {},
+        signOut: { teardownDoneContinuation.yield() },
+        discardLocalSession: {},
+        invalidations: { AsyncStream { $0.finish() } }
+      )
+    }
+    store.exhaustivity = .off
+
+    await store.send(.onboarding(.onAppear))
+    await store.receive(\.onboarding.pendingPollResponse.success)
+    await store.send(.onboarding(.documentPicked(
+      slot: .driversLicense,
+      document: PickedDocument(
+        url: source,
+        mimeType: "image/jpeg",
+        sizeBytes: bytes.count,
+        capturedAt: Date(timeIntervalSince1970: 1_700_000_000)
+      )
+    )))
+    var started = saveStarted.makeAsyncIterator()
+    _ = await started.next()
+
+    let pollsBeforeSignOut = getMeCalls.value
+    sessionEnded.setValue(true)
+    await store.send(.signOutTapped)
+    var teardown = teardownDone.makeAsyncIterator()
+    _ = await teardown.next()
+
+    // The copy lands after the wipe.
+    saveGate.value?.resume()
+    var finished = saveFinished.makeAsyncIterator()
+    _ = await finished.next()
+    var leftovers = Self.regularFiles(under: staging)
+    for _ in 0..<100 where !leftovers.isEmpty {
+      try await Task.sleep(for: .milliseconds(20))
+      leftovers = Self.regularFiles(under: staging)
+    }
+
+    // Three poll intervals pass with nobody signed in.
+    await clock.advance(by: .seconds(90))
+    await store.finish()
+
+    XCTAssertEqual(leftovers, [], "no ID image outlives the session")
+    XCTAssertEqual(getMeCalls.value, pollsBeforeSignOut, "the pending-review poll stopped at sign-out")
+    XCTAssertEqual(uploads.value, 0, "nothing is uploaded after sign-out")
+    XCTAssertEqual(store.state.screen, .auth)
+    XCTAssertNil(store.state.driver)
+    XCTAssertTrue(store.state.onboarding.draft.documents.isEmpty)
+    XCTAssertEqual(store.state.onboarding.step, .welcome)
+  }
+
   // MARK: - Deep link
 
   func test_deepLinkReceived_stashesURL() async {
@@ -446,24 +722,46 @@ final class DriverRootFeatureTests: XCTestCase {
     }
   }
 
-  func test_deepLinkReceived_offerURLWhileOnShift_routesToActiveRoute() async {
+  /// L-23: `dankdasher://offer/<id>` used to start the active route with no
+  /// accept call. It now opens the offer's accept sheet.
+  func test_deepLinkReceived_offerURLWhileOnShift_opensOfferAcceptStep() async {
     let orderId = UUID(uuidString: "11111111-2222-3333-4444-555555555555")!
     let url = URL(string: "dankdasher://offer/\(orderId.uuidString)")!
     let store = TestStore(initialState: DriverRootFeature.State(screen: .shift)) {
       DriverRootFeature()
     } withDependencies: {
       Self.disableDependencies(&$0)
+      $0.offerSubscriptionClient = Self.pendingOffers([Self.offer(orderId: orderId)])
     }
     store.exhaustivity = .off
 
     await store.send(.deepLinkReceived(url))
     await store.skipReceivedActions()
-    XCTAssertEqual(store.state.screen, .activeRoute)
-    XCTAssertEqual(store.state.activeRoute?.orderId, orderId)
+    XCTAssertEqual(store.state.screen, .shift)
+    XCTAssertNil(store.state.activeRoute)
+    XCTAssertEqual(store.state.shift.presentedOffer?.offer.orderId, orderId)
     XCTAssertNil(
       store.state.pendingDeepLinkURL,
       "consumed on successful route — must not replay on next bootstrap"
     )
+  }
+
+  func test_deepLinkReceived_offerNoLongerPending_bannersOnShift() async {
+    let orderId = UUID()
+    let url = URL(string: "dankdasher://offer/\(orderId.uuidString)")!
+    let store = TestStore(initialState: DriverRootFeature.State(screen: .shift)) {
+      DriverRootFeature()
+    } withDependencies: {
+      Self.disableDependencies(&$0)
+      $0.offerSubscriptionClient = Self.pendingOffers([])
+    }
+    store.exhaustivity = .off
+
+    await store.send(.deepLinkReceived(url))
+    await store.skipReceivedActions()
+    XCTAssertNil(store.state.activeRoute)
+    XCTAssertNil(store.state.shift.presentedOffer)
+    XCTAssertEqual(store.state.shift.errorBanner, "That offer is no longer available.")
   }
 
   func test_deepLinkReceived_offerURLWhileBootstrapping_stashesUntilShiftLands() async {
@@ -518,13 +816,15 @@ final class DriverRootFeatureTests: XCTestCase {
         getEarnings: { _ in throw DriverAPIError.unimplemented("getEarnings") },
         getShifts: { throw DriverAPIError.unimplemented("getShifts") }
       )
+      $0.offerSubscriptionClient = Self.pendingOffers([Self.offer(orderId: orderId)])
     }
     store.exhaustivity = .off
 
     await store.send(.driverLoaded(.success(driver)))
     await store.skipReceivedActions()
-    XCTAssertEqual(store.state.screen, .activeRoute)
-    XCTAssertEqual(store.state.activeRoute?.orderId, orderId)
+    XCTAssertEqual(store.state.screen, .shift)
+    XCTAssertNil(store.state.activeRoute)
+    XCTAssertEqual(store.state.shift.presentedOffer?.offer.orderId, orderId)
     XCTAssertNil(store.state.pendingDeepLinkURL, "stashed URL consumed on replay")
   }
 
@@ -641,6 +941,39 @@ final class DriverRootFeatureTests: XCTestCase {
     XCTAssertEqual(store.state.activeRoute?.orderId, orderId)
     XCTAssertNil(store.state.idScan)
     XCTAssertNil(store.state.deliveryComplete)
+  }
+
+  /// M-24: leaving the scan screen and coming back used to reset the
+  /// attempt counter to zero.
+  func test_idScanReentry_keepsAttemptsUsedForTheOrder() async {
+    let orderId = UUID()
+    let handoff = DeliveryHandoff(orderId: orderId, passed: false, verificationId: nil, scannedAt: nil)
+    let store = TestStore(
+      initialState: DriverRootFeature.State(
+        screen: .idScan,
+        activeRoute: ActiveRouteFeature.State(orderId: orderId),
+        idScan: IDScanFeature.State(orderId: orderId, idScan: handoff)
+      )
+    ) {
+      DriverRootFeature()
+    } withDependencies: {
+      Self.disableDependencies(&$0)
+    }
+    store.exhaustivity = .off
+
+    // Two failed attempts on the scan screen.
+    await store.send(.idScan(.sdkOutcomeReceived(.error(reason: "camera failed"))))
+    await store.send(.idScan(.sdkOutcomeReceived(.error(reason: "camera failed"))))
+    XCTAssertEqual(store.state.idScanAttemptsByOrder[orderId], 2)
+
+    // Back out, then the route is re-entered and requests the scan again.
+    await store.send(.idScan(.backTapped))
+    await store.skipReceivedActions()
+    XCTAssertNil(store.state.idScan)
+    await store.send(.startActiveRoute(orderId: orderId))
+    await store.send(.activeRoute(.delegate(.requestedIdScan(orderId: orderId, idScan: handoff))))
+
+    XCTAssertEqual(store.state.idScan?.attempts, 2, "re-entry resumes the order's attempt count")
   }
 
   func test_activeRouteRequestedIdScan_routesToIdScan() async {
@@ -910,6 +1243,28 @@ final class DriverRootFeatureTests: XCTestCase {
     values.date = .constant(Date(timeIntervalSince1970: 1_700_000_000))
   }
 
+  nonisolated private static func offer(orderId: UUID) -> DispatchOffer {
+    DispatchOffer(
+      id: UUID(uuidString: "00000000-0000-0000-0000-0000000000f1")!,
+      orderId: orderId,
+      driverId: UUID(uuidString: "00000000-0000-0000-0000-0000000000d1")!,
+      offeredAt: Date(timeIntervalSince1970: 1_700_000_000),
+      expiresAt: Date(timeIntervalSince1970: 1_700_000_030),
+      payoutEstimateCents: 900,
+      distanceMiles: Decimal(string: "2.4")!,
+      status: .offered,
+      respondedAt: nil,
+      declineReason: nil
+    )
+  }
+
+  nonisolated private static func pendingOffers(_ offers: [DispatchOffer]) -> OfferSubscriptionClient {
+    OfferSubscriptionClient(
+      stream: { AsyncStream { $0.finish() } },
+      fetchPending: { offers }
+    )
+  }
+
   nonisolated private static func activeRoute(orderId: UUID) -> ActiveRoute {
     let now = Date(timeIntervalSince1970: 1_700_000_000)
     let order = Order(
@@ -989,6 +1344,22 @@ final class DriverRootFeatureTests: XCTestCase {
       createdAt: Date(timeIntervalSince1970: 1_700_000_000),
       updatedAt: Date(timeIntervalSince1970: 1_700_000_000)
     )
+  }
+
+  /// Names of the regular files anywhere under `directory`.
+  nonisolated private static func regularFiles(under directory: URL) -> [String] {
+    let fileManager = FileManager.default
+    guard let enumerator = fileManager.enumerator(at: directory, includingPropertiesForKeys: nil) else {
+      return []
+    }
+    var names: [String] = []
+    while let url = enumerator.nextObject() as? URL {
+      var isDirectory: ObjCBool = false
+      if fileManager.fileExists(atPath: url.path, isDirectory: &isDirectory), !isDirectory.boolValue {
+        names.append(url.lastPathComponent)
+      }
+    }
+    return names
   }
 
   nonisolated private static func user() -> UserSummaryDTO {

@@ -2,8 +2,8 @@ import Foundation
 
 /// Mirror of `TokenPairSchema` (apps/api/.../auth/dto/tokens.dto.ts).
 /// `accessToken` is the RS256 JWT (15-min TTL). `refreshToken` is the
-/// opaque value the server hashes; the iOS client holds it in the
-/// biometric-guarded keychain entry.
+/// opaque value the server hashes; the iOS client holds both in
+/// `.afterFirstUnlock` keychain items (no biometric gate).
 public struct TokenPairDTO: Codable, Sendable, Equatable {
   public let accessToken: String
   public let refreshToken: String
@@ -29,8 +29,12 @@ public struct TokenPairDTO: Codable, Sendable, Equatable {
 // MARK: - Login
 
 /// POST /v1/auth/login request body. `mfaCode` is the optional second-
-/// factor TOTP retried on the same endpoint after a `mfa_required`
-/// response.
+/// factor TOTP. MFA login is two calls to this same endpoint: the first
+/// (no `mfaCode`) answers `mfa_required`, the second re-sends the same
+/// email + password with the 6-digit code and answers `authenticated`.
+/// `POST /v1/auth/mfa/verify` is an authenticated step-up check and is
+/// never part of login. `nil` is omitted from the JSON body (the server
+/// schema is strict).
 public struct LoginRequestDTO: Codable, Sendable, Equatable {
   public let email: String
   public let password: String
@@ -45,8 +49,9 @@ public struct LoginRequestDTO: Codable, Sendable, Equatable {
 
 /// Discriminated union response from /v1/auth/login. The backend sends
 /// `status: "authenticated"` with a token pair, or `status: "mfa_required"`
-/// with an opaque challenge identifier the client must echo back on the
-/// follow-up call.
+/// with an opaque challenge identifier. The client only uses the challenge
+/// to know a code is required; the follow-up is the same login request
+/// with `mfaCode` set.
 public enum LoginResponseDTO: Sendable, Equatable {
   case authenticated(user: UserSummaryDTO, tokens: TokenPairDTO)
   case mfaRequired(challengeId: String, challengeExpiresAt: String)
@@ -137,25 +142,16 @@ public struct RefreshResponseDTO: Decodable, Sendable, Equatable {
   }
 }
 
-// MARK: - MFA verify
+// MARK: - Logout
 
-public struct MfaVerifyRequestDTO: Codable, Sendable, Equatable {
-  public let challengeId: String
-  public let code: String
+/// POST /v1/auth/logout request body. Names the refresh token whose
+/// session the server revokes; access tokens carrying that session id are
+/// rejected from then on.
+public struct LogoutRequestDTO: Encodable, Sendable, Equatable {
+  public let refreshToken: String
 
-  public init(challengeId: String, code: String) {
-    self.challengeId = challengeId
-    self.code = code
-  }
-}
-
-public struct MfaVerifyResponseDTO: Decodable, Sendable, Equatable {
-  public let user: UserSummaryDTO
-  public let tokens: TokenPairDTO
-
-  public init(user: UserSummaryDTO, tokens: TokenPairDTO) {
-    self.user = user
-    self.tokens = tokens
+  public init(refreshToken: String) {
+    self.refreshToken = refreshToken
   }
 }
 

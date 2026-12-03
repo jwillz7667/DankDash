@@ -39,3 +39,23 @@ public struct RegisterDeviceRequestDTO: Encodable, Sendable, Equatable {
     self.platform = platform
   }
 }
+
+/// Response of `POST /v1/me/push-tokens`: `{ pushToken: { id, ... } }`.
+/// Only the row id is mapped; the client stores it so sign-out can call
+/// `DELETE /v1/me/push-tokens/:id` for exactly this registration. Extra
+/// fields are ignored by `JSONDecoder`.
+public struct RegisterPushTokenResponseDTO: Decodable, Sendable, Equatable {
+  public struct PushToken: Decodable, Sendable, Equatable {
+    public let id: String
+
+    public init(id: String) {
+      self.id = id
+    }
+  }
+
+  public let pushToken: PushToken
+
+  public init(pushToken: PushToken) {
+    self.pushToken = pushToken
+  }
+}

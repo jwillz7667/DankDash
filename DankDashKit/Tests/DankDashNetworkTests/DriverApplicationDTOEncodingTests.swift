@@ -26,7 +26,8 @@ final class DriverApplicationDTOEncodingTests: XCTestCase {
         localFileURL: URL(fileURLWithPath: "/tmp/\(slot.rawValue).jpg"),
         mimeType: "image/jpeg",
         capturedAt: Date(timeIntervalSince1970: 0),
-        sizeBytes: 1024
+        sizeBytes: 1024,
+        storageKey: "drivers/u1/documents/\(slot.uploadKind).jpg"
       )
     }
     return DriverApplicationDraft(
@@ -45,6 +46,38 @@ final class DriverApplicationDTOEncodingTests: XCTestCase {
     XCTAssertEqual(dto.documents.count, 3)
     let kinds = Set(dto.documents.map(\.kind))
     XCTAssertEqual(kinds, ["drivers_license", "vehicle_insurance", "vehicle_registration"])
+  }
+
+  /// H-21: the storage key is the server-issued object key, never the
+  /// local sandbox filename.
+  func test_request_sendsServerStorageKeys() throws {
+    let dto = try XCTUnwrap(DriverApplicationRequestDTO.from(makeCompleteDraft()))
+    let keys = Set(dto.documents.map(\.storageKey))
+    XCTAssertEqual(keys, [
+      "drivers/u1/documents/license.jpg",
+      "drivers/u1/documents/insurance.jpg",
+      "drivers/u1/documents/registration.jpg",
+    ])
+  }
+
+  func test_request_returnsNilWhenADocumentWasNotUploaded() {
+    let complete = makeCompleteDraft()
+    var documents = complete.documents
+    documents[.driversLicense]?.storageKey = nil
+    let draft = DriverApplicationDraft(
+      vehicle: complete.vehicle,
+      licenseNumber: complete.licenseNumber,
+      documents: documents
+    )
+    XCTAssertNil(DriverApplicationRequestDTO.from(draft))
+  }
+
+  func test_uploadRequest_encodesContractKind() throws {
+    let dto = DriverDocumentUploadRequestDTO(slot: .vehicleInsurance, contentType: "application/pdf", contentLength: 2048)
+    let json = try XCTUnwrap(try JSONSerialization.jsonObject(with: encoder.encode(dto)) as? [String: Any])
+    XCTAssertEqual(json["kind"] as? String, "insurance")
+    XCTAssertEqual(json["contentType"] as? String, "application/pdf")
+    XCTAssertEqual(json["contentLength"] as? Int, 2048)
   }
 
   func test_request_returnsNilForIncompleteDraft() {

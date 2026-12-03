@@ -31,19 +31,28 @@ public struct OrdersAPIClient: Sendable {
   /// `GET /v1/orders/:id/dispute`. Returns the order's dispute, or `nil` when
   /// the server 404s (no dispute on file).
   public var getDispute: @Sendable (UUID) async throws -> OrderDispute?
+  /// `POST /v1/orders/:id/cancel`. Returns the status the server moved
+  /// the order to (`canceled`).
+  public var cancelOrder: @Sendable (UUID) async throws -> OrderStatus
 
+  // `cancelOrder` defaults to the "not stubbed" throw so fixtures that
+  // predate it stay short; anything that exercises it must stub it.
   public init(
     listOrders: @Sendable @escaping (ListOrdersQuery) async throws -> OrderListPage,
     getOrder: @Sendable @escaping (UUID) async throws -> OrderDetail,
     rateOrder: @Sendable @escaping (UUID, OrderRatingInput) async throws -> Order,
     openDispute: @Sendable @escaping (UUID, OpenDisputeInput) async throws -> OrderDispute,
-    getDispute: @Sendable @escaping (UUID) async throws -> OrderDispute?
+    getDispute: @Sendable @escaping (UUID) async throws -> OrderDispute?,
+    cancelOrder: @Sendable @escaping (UUID) async throws -> OrderStatus = { _ in
+      throw OrdersAPIError.unimplemented("cancelOrder")
+    }
   ) {
     self.listOrders = listOrders
     self.getOrder = getOrder
     self.rateOrder = rateOrder
     self.openDispute = openDispute
     self.getDispute = getDispute
+    self.cancelOrder = cancelOrder
   }
 }
 
@@ -241,6 +250,15 @@ public extension OrdersAPIClient {
           }
           throw error
         }
+      },
+      cancelOrder: { id in
+        let dto = try await apiClient.send(
+          OrdersEndpoints.cancelOrder(id: id, body: CancelOrderRequestDTO())
+        )
+        guard let status = OrderStatus(rawValue: dto.status) else {
+          throw OrdersAPIError.malformedPayload("OrderTransition")
+        }
+        return status
       }
     )
   }

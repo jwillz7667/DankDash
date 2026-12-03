@@ -21,12 +21,13 @@ public struct KYCStartResponseDTO: Decodable, Sendable, Equatable {
 }
 
 public extension KYCStartResponseDTO {
-  /// Lossy projection — returns nil on a malformed URL or an empty id.
-  /// The caller surfaces the failure as "we couldn't start verification,
-  /// try again" rather than handing Safari a bad URL.
-  func toDomain() -> KYCInquiry? {
+  /// Lossy projection — returns nil on an empty id or a URL the policy
+  /// rejects (non-https, unexpected host). The caller surfaces the
+  /// failure as "we couldn't start verification, try again" rather than
+  /// handing Safari a bad URL.
+  func toDomain(policy: ExternalURLPolicy = .httpsOnly) -> KYCInquiry? {
     guard !inquiryId.isEmpty else { return nil }
-    guard let parsedURL = URL(string: inquiryUrl), parsedURL.scheme != nil else { return nil }
+    guard let parsedURL = policy.validate(inquiryUrl) else { return nil }
     return KYCInquiry(inquiryId: inquiryId, inquiryURL: parsedURL)
   }
 }

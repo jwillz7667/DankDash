@@ -22,15 +22,6 @@ public enum AuthEndpoints {
     )
   }
 
-  public static func mfaVerify(_ body: MfaVerifyRequestDTO) -> Endpoint<MfaVerifyResponseDTO> {
-    Endpoint(
-      method: .POST,
-      path: "v1/auth/mfa/verify",
-      body: AnyEncodableBody(body),
-      requiresAuth: false
-    )
-  }
-
   /// Starts the email-delivered reset. Public; always answered 202 with an
   /// empty body, so the response type is `EmptyResponse`.
   public static func forgotPassword(_ body: ForgotPasswordRequestDTO) -> Endpoint<EmptyResponse> {
@@ -55,11 +46,13 @@ public enum AuthEndpoints {
 
   /// Refresh is special — APIClient drives it internally rather than via
   /// the public Endpoint pipeline, so we don't expose it on
-  /// `AuthEndpoints`. Logout is authenticated.
-  public static func logout() -> Endpoint<EmptyResponse> {
+  /// `AuthEndpoints`. Logout is authenticated and names the refresh token
+  /// whose session the server revokes (204 No Content).
+  public static func logout(_ body: LogoutRequestDTO) -> Endpoint<EmptyResponse> {
     Endpoint(
       method: .POST,
       path: "v1/auth/logout",
+      body: AnyEncodableBody(body),
       requiresAuth: true
     )
   }

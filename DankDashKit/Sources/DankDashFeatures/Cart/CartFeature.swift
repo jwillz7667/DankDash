@@ -253,7 +253,9 @@ public struct CartFeature: Sendable {
 
     @CasePathable
     public enum Delegate: Sendable, Equatable {
-      case checkoutRequested(cartId: UUID, deliveryAddressId: UUID)
+      /// `driverTipCents` is the tip picked here, carried into the Safari
+      /// hand-off so checkout-web opens with the same amount.
+      case checkoutRequested(cartId: UUID, deliveryAddressId: UUID, driverTipCents: Int)
       /// Test-mode only: the bypass checkout created an order in-app.
       /// The parent routes to order tracking, same as a completed
       /// Safari hand-off.
@@ -518,7 +520,11 @@ public struct CartFeature: Sendable {
         guard state.canCheckout,
               let cart = state.serverCart,
               let addressId = state.selectedAddressId else { return .none }
-        return .send(.delegate(.checkoutRequested(cartId: cart.id, deliveryAddressId: addressId)))
+        return .send(.delegate(.checkoutRequested(
+          cartId: cart.id,
+          deliveryAddressId: addressId,
+          driverTipCents: state.selectedTipCents
+        )))
 
       case .verifyIdentityTapped:
         // Only meaningful when the evaluation actually flagged KYC —
