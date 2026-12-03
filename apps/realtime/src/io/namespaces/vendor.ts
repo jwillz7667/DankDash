@@ -65,11 +65,8 @@ export function registerVendorNamespace(nsp: Namespace, options: VendorNamespace
           },
           'realtime: vendor membership rejected',
         );
-        const wrapped =
-          err instanceof Error
-            ? Object.assign(err, { data: { code: 'FORBIDDEN' } })
-            : new Error('membership lookup failed');
-        next(wrapped);
+        const failure = err instanceof Error ? err : new ForbiddenError('membership lookup failed');
+        next(Object.assign(failure, { data: { code: 'FORBIDDEN' } }));
       });
   });
 

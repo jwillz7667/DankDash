@@ -50,10 +50,9 @@ import type { Namespace, Socket } from 'socket.io';
  * object — the v4 type is exported from `socket.io/dist/namespace` but that
  * subpath is not part of the package's public `exports` map. Defining the
  * shape locally keeps us on the stable surface and avoids subpath churn.
+ * The DomainError itself carries `data`, so no built-in Error is built.
  */
-interface ExtendedError extends Error {
-  data?: unknown;
-}
+type ExtendedError = (AuthError | ForbiddenError) & { data?: unknown };
 
 export type AllowedRole = 'customer' | 'vendor' | 'driver';
 
@@ -276,13 +275,11 @@ function enforceRole(allowed: AllowedRole, claimRole: string): void {
 }
 
 function toExtendedError(err: AuthError | ForbiddenError): ExtendedError {
-  const out = new Error(err.message) as ExtendedError;
-  out.name = err.name;
   // A ForbiddenError may carry a more specific machine code in
   // details.reason (e.g. MFA_ENROLLMENT_REQUIRED); surface it to the client.
+  // Socket.io sends only `message` and `data` to the client, never details.
   const reason = err.details['reason'];
-  out.data = { code: typeof reason === 'string' ? reason : err.code };
-  return out;
+  return Object.assign(err, { data: { code: typeof reason === 'string' ? reason : err.code } });
 }
 
 /**

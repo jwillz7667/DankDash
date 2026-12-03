@@ -16,6 +16,7 @@
  * we use createLogger from there.
  */
 import { partialKeepingDefaults } from '@dankdash/config';
+import { ConfigError } from '@dankdash/types';
 import { z } from 'zod';
 
 const positiveInt = z.coerce.number().int().positive();
@@ -88,12 +89,13 @@ export interface LoadEnvOptions {
   readonly allowPartial?: boolean;
 }
 
-export class RealtimeEnvValidationError extends Error {
+export class RealtimeEnvValidationError extends ConfigError {
   public readonly issues: ReadonlyArray<{ path: string; message: string }>;
   constructor(issues: ReadonlyArray<{ path: string; message: string }>) {
     const summary = issues.map((i) => `  - ${i.path}: ${i.message}`).join('\n');
-    super(`Realtime env validation failed:\n${summary}`);
-    this.name = 'RealtimeEnvValidationError';
+    super('CONFIG_INVALID', `Realtime env validation failed:\n${summary}`, {
+      issueCount: issues.length,
+    });
     this.issues = issues;
   }
 }

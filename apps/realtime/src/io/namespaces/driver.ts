@@ -130,11 +130,8 @@ export function registerDriverNamespace(nsp: Namespace, options: DriverNamespace
           },
           'realtime: driver membership rejected',
         );
-        const wrapped =
-          err instanceof Error
-            ? Object.assign(err, { data: { code: 'FORBIDDEN' } })
-            : new Error('driver lookup failed');
-        next(wrapped);
+        const failure = err instanceof Error ? err : new ForbiddenError('driver lookup failed');
+        next(Object.assign(failure, { data: { code: 'FORBIDDEN' } }));
       });
   });
 
