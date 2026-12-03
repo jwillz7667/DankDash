@@ -152,7 +152,7 @@ struct AppEnvironment {
     // I/O surfaces — file picker for onboarding documents,
     // notifications for offer pushes (Phase 20 wires the offer-receipt
     // side; the registration path itself lives in the app delegate).
-    dependencies.documentPickerClient = .live
+    dependencies.documentPickerClient = .system
     dependencies.pushNotificationClient = .live
   }
 

@@ -210,6 +210,13 @@ changed shape; these are new headers and error codes clients should handle.
   which always sends all three kinds) must be in the store build that drivers are told to use
   before this API ships, and `R2_PRIVATE_BUCKET_NAME` must be set in every environment first,
   otherwise both endpoints answer 503.
+  - The store build also needs the live document picker: `DocumentPickerClient.system`
+    (`DankDasher/App/SystemDocumentPickerClient.swift`, PHPicker for the license photo,
+    UIDocumentPicker for insurance and registration), injected in `AppEnvironment`. The package
+    default `.live` throws `.unavailable`. HEIC/HEIF picks are re-encoded as JPEG by
+    `PickedDocumentNormalizer` and `sizeBytes` is the final on-disk size. This binding was
+    written without an Xcode toolchain, so the H-21 deploy is gated on a green DankDasher
+    `xcodebuild` and `swift test` in CI plus one on-device pick of each kind.
 - `POST /v1/driver/applications` is for `customer` accounts only: any other role gets
   `403 DRIVER_APPLICATION_FORBIDDEN` (an existing application of the same user is still
   idempotent). The role is NOT changed at apply time; the applicant stays `customer` until an

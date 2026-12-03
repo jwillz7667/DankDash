@@ -2,9 +2,12 @@ import Foundation
 import ComposableArchitecture
 
 /// One picked file's metadata + on-disk URL. The URL points into the
-/// app sandbox (Documents/Inbox/<uuid>.<ext>) — the picker copies the
-/// imported file there so the reducer can hand the URL straight to
-/// ``DocumentDraftStore.saveDocument`` without scoping a security URL.
+/// app sandbox (a private staging folder under the temporary directory):
+/// the picker copies the imported file there so the reducer can hand the
+/// URL straight to ``DocumentDraftStore.saveDocument`` without scoping a
+/// security URL. `mimeType` is always one the uploader accepts (JPEG, PNG
+/// or PDF) and `sizeBytes` is the size of that file on disk; see
+/// ``PickedDocumentNormalizer``.
 public struct PickedDocument: Sendable, Equatable {
   public let url: URL
   public let mimeType: String
@@ -43,12 +46,11 @@ public struct DocumentPickerClient: Sendable {
 /// list the picker accepts; the live binding picks the surface
 /// accordingly.
 public enum DocumentPickerSource: Sendable, Equatable {
-  /// Photos library — HEIC/JPEG/PNG accepted. Used for driver's
-  /// license + vehicle registration (photo of the physical card).
+  /// Photos library. HEIC/HEIF photos are re-encoded as JPEG before they
+  /// reach the reducer. Used for the driver's license (photo of the card).
   case photoLibrary
-  /// Files (`UIDocumentPickerViewController`) — accepts PDF in
-  /// addition to images. Used for vehicle insurance, where
-  /// declarations-page PDFs are common.
+  /// Files (`UIDocumentPickerViewController`): PDF, JPEG, PNG, HEIC/HEIF.
+  /// Used for vehicle insurance and registration, where PDFs are common.
   case files
 }
 
@@ -60,11 +62,12 @@ public enum DocumentPickerClientError: Error, Sendable, Equatable {
 }
 
 public extension DocumentPickerClient {
-  /// Production binding is wired in the `DankDasher` app target where
-  /// the picker view controllers can be presented. Until then we
-  /// surface a typed `.unavailable` so the package builds clean on
-  /// macOS test runs and a missing-injection in the app target throws
-  /// loudly instead of hanging.
+  /// Package default. The production binding (`DocumentPickerClient.system`,
+  /// PHPicker + UIDocumentPicker) lives in the `DankDasher` app target,
+  /// where the picker view controllers can be presented, and is injected
+  /// in `AppEnvironment`. This placeholder throws a typed `.unavailable`
+  /// so the package builds on macOS test runs and a missing injection
+  /// fails loudly instead of hanging.
   static let live: DocumentPickerClient = .unimplemented
 
   static let unimplemented = DocumentPickerClient(
