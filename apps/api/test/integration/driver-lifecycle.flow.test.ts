@@ -21,7 +21,7 @@
  *        resubmission row with the pass and the DOB.
  */
 import { createHmac, randomUUID } from 'node:crypto';
-import { newId, stableUuid } from '@dankdash/db';
+import { AgeVerificationsRepository, newId, stableUuid } from '@dankdash/db';
 import { type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildTestApp } from '../helpers/build-app.js';
@@ -353,16 +353,19 @@ describe('driver lifecycle remediation (C-1, H-12, H-4, M-24, C-4)', () => {
     expect(approved.statusCode, approved.body).toBe(204);
     expect(await statusOf(orderId)).toBe('id_scan_passed');
 
+    // The document DOB is Restricted (0034, M-17): NULL in the plaintext
+    // column, sealed in document_dob_value_enc, opened by the repository.
     const rows = await getPool().sql.unsafe<
       {
         passed: boolean;
         failure_reason: string | null;
         document_dob_value: string | null;
+        has_sealed_dob: boolean;
         decision_final: boolean;
       }[]
     >(
       `SELECT passed, failure_reason, document_dob_value::text AS document_dob_value,
-              decision_final
+              document_dob_value_enc IS NOT NULL AS has_sealed_dob, decision_final
          FROM age_verifications WHERE provider_session_id = $1`,
       [verificationId],
     );
@@ -370,10 +373,16 @@ describe('driver lifecycle remediation (C-1, H-12, H-4, M-24, C-4)', () => {
       {
         passed: true,
         failure_reason: null,
-        document_dob_value: '1992-03-14',
+        document_dob_value: null,
+        has_sealed_dob: true,
         decision_final: true,
       },
     ]);
+    const opened = await new AgeVerificationsRepository(getPool().db).findByProviderSessionId(
+      'veriff',
+      verificationId,
+    );
+    expect(opened?.documentDobValue).toBe('1992-03-14');
   });
 
   it('a Veriff approval of an under-21 document fails the scan and stores the DOB (C-4)', async () => {
@@ -397,17 +406,29 @@ describe('driver lifecycle remediation (C-1, H-12, H-4, M-24, C-4)', () => {
     expect(await statusOf(orderId)).toBe('id_scan_failed');
 
     const [av] = await getPool().sql.unsafe<
-      { passed: boolean; failure_reason: string | null; document_dob_value: string | null }[]
+      {
+        passed: boolean;
+        failure_reason: string | null;
+        document_dob_value: string | null;
+        has_sealed_dob: boolean;
+      }[]
     >(
-      `SELECT passed, failure_reason, document_dob_value::text AS document_dob_value
+      `SELECT passed, failure_reason, document_dob_value::text AS document_dob_value,
+              document_dob_value_enc IS NOT NULL AS has_sealed_dob
          FROM age_verifications WHERE provider_session_id = $1`,
       [verificationId],
     );
     expect(av).toEqual({
       passed: false,
       failure_reason: 'handoff_underage',
-      document_dob_value: minorDob,
+      document_dob_value: null,
+      has_sealed_dob: true,
     });
+    const opened = await new AgeVerificationsRepository(getPool().db).findByProviderSessionId(
+      'veriff',
+      verificationId,
+    );
+    expect(opened?.documentDobValue).toBe(minorDob);
   });
 
   it('a Veriff approval matching the adult customer passes the scan (C-4)', async () => {

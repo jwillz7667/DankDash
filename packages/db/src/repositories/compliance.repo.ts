@@ -717,22 +717,29 @@ export class AgeVerificationsRepository extends BaseRepository {
       readonly decisionFinal: boolean;
     },
   ): Promise<AgeVerification> {
+    // The document DOB is Restricted (migration 0034, M-17): both the insert
+    // and the DO UPDATE overwrite carry it sealed and clear the plaintext.
+    const sealed = sealAgeVerificationWrite({
+      ...input,
+      documentDobValue: input.documentDobValue ?? null,
+    });
     const [written] = await this.db
       .insert(ageVerifications)
-      .values({ ...input, id: input.id ?? newId() })
+      .values({ ...sealed, id: input.id ?? newId() })
       .onConflictDoUpdate({
         target: [ageVerifications.provider, ageVerifications.providerSessionId],
         set: {
           passed: input.passed,
           passedAt: input.passedAt ?? null,
           failureReason: input.failureReason ?? null,
-          documentDobValue: input.documentDobValue ?? null,
+          documentDobValue: null,
+          documentDobValueEnc: sealed.documentDobValueEnc ?? null,
           decisionFinal: input.decisionFinal,
         },
         where: eq(ageVerifications.decisionFinal, false),
       })
       .returning();
-    if (written !== undefined) return written;
+    if (written !== undefined) return toPublicAgeVerification(written);
     const existing = await this.findByProviderSessionId(input.provider, input.providerSessionId);
     if (existing === null) {
       throw new RepositoryError(

@@ -147,12 +147,13 @@ export class UsersRepository extends BaseRepository {
    */
   async listActiveByRoles(roles: readonly UserRole[]): Promise<readonly User[]> {
     if (roles.length === 0) return [];
-    return this.db
+    const rows = await this.db
       .select()
       .from(users)
       .where(
         and(inArray(users.role, [...roles]), eq(users.status, 'active'), isNull(users.deletedAt)),
       );
+    return rows.map(toPublicUser);
   }
 
   async findByEmail(email: string): Promise<User | null> {
@@ -214,7 +215,8 @@ export class UsersRepository extends BaseRepository {
       .set({
         kycVerifiedAt: at,
         kycProvider: input.provider,
-        dateOfBirth: input.dateOfBirth,
+        // Restricted (M-17): sealed into date_of_birth_enc, plaintext cleared.
+        ...sealUserWrite({ dateOfBirth: input.dateOfBirth }),
         status: sql`CASE WHEN ${users.status} = 'pending_kyc' THEN 'active'::user_status ELSE ${users.status} END`,
         updatedAt: at,
       })
@@ -222,7 +224,7 @@ export class UsersRepository extends BaseRepository {
         and(eq(users.id, id), eq(users.kycProviderRef, input.providerRef), isNull(users.deletedAt)),
       )
       .returning();
-    return row ?? null;
+    return row === undefined ? null : toPublicUser(row);
   }
 
   /**
@@ -244,7 +246,7 @@ export class UsersRepository extends BaseRepository {
       })
       .where(and(eq(users.id, id), eq(users.mfaEnabled, false), isNull(users.deletedAt)))
       .returning();
-    return row ?? null;
+    return row === undefined ? null : toPublicUser(row);
   }
 
   /**
@@ -279,7 +281,7 @@ export class UsersRepository extends BaseRepository {
         ),
       )
       .returning();
-    return row ?? null;
+    return row === undefined ? null : toPublicUser(row);
   }
 
   /**
@@ -317,7 +319,7 @@ export class UsersRepository extends BaseRepository {
       })
       .where(eq(users.id, id))
       .returning();
-    return row ?? null;
+    return row === undefined ? null : toPublicUser(row);
   }
 
   /**
@@ -333,7 +335,7 @@ export class UsersRepository extends BaseRepository {
       .set({ role: to, updatedAt: new Date() })
       .where(and(eq(users.id, id), inArray(users.role, [...from]), isNull(users.deletedAt)))
       .returning();
-    return row ?? null;
+    return row === undefined ? null : toPublicUser(row);
   }
 
   async recordLogin(id: string, at: Date): Promise<void> {

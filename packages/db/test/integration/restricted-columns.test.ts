@@ -18,6 +18,7 @@ import {
   DriversRepository,
   newId,
   PaymentMethodsRepository,
+  PayoutsRepository,
   RESTRICTED_COLUMN_TARGETS,
   stableUuid,
   uninstallColumnProtection,
@@ -290,6 +291,85 @@ describe('restricted column sealing', () => {
     expect(raw!.dob).toBeNull();
     expect(bytesContain(raw!.enc, '1990-03-04')).toBe(false);
     expect((await age.findById(recorded.id))?.documentDobValue).toBe('1990-03-04');
+  });
+
+  it('seals the document DOB through recordDecision, insert and overwrite', async () => {
+    const pool = getPool();
+    const age = new AgeVerificationsRepository(pool.db);
+    const sessionId = `veriff-${newId()}`;
+    const base = {
+      userId: ALICE,
+      context: 'delivery_handoff' as const,
+      provider: 'veriff',
+      providerSessionId: sessionId,
+    };
+    const first = await age.recordDecision({
+      ...base,
+      passed: false,
+      passedAt: null,
+      failureReason: 'blurry_document',
+      documentDobValue: '1988-01-02',
+      decisionFinal: false,
+    });
+    expect(first.documentDobValue).toBe('1988-01-02');
+    const second = await age.recordDecision({
+      ...base,
+      passed: true,
+      passedAt: new Date(),
+      failureReason: null,
+      documentDobValue: '1988-01-03',
+      decisionFinal: true,
+    });
+    expect(second.id).toBe(first.id);
+    expect(second.documentDobValue).toBe('1988-01-03');
+    expect('documentDobValueEnc' in second).toBe(false);
+    const [raw] = await pool.sql<{ dob: string | null; enc: Uint8Array }[]>`
+      SELECT document_dob_value::text AS dob, document_dob_value_enc AS enc
+      FROM age_verifications WHERE id = ${first.id}
+    `;
+    expect(raw!.dob).toBeNull();
+    expect(bytesContain(raw!.enc, '1988-01-03')).toBe(false);
+  });
+
+  it('seals the DOB written by markKycVerified and opens it on every user read', async () => {
+    const pool = getPool();
+    const users = new UsersRepository(pool.db);
+    const id = await makeUser(null);
+    await users.update(id, { kycProvider: 'persona', kycProviderRef: `inq_${id}` });
+    const verified = await users.markKycVerified(id, {
+      provider: 'persona',
+      providerRef: `inq_${id}`,
+      dateOfBirth: '1993-08-09',
+    });
+    expect(verified?.dateOfBirth).toBe('1993-08-09');
+    expect('dateOfBirthEnc' in (verified ?? {})).toBe(false);
+    const [raw] = await pool.sql<{ dob: string | null; enc: Uint8Array }[]>`
+      SELECT date_of_birth::text AS dob, date_of_birth_enc AS enc FROM users WHERE id = ${id}
+    `;
+    expect(raw!.dob).toBeNull();
+    expect(bytesContain(raw!.enc, '1993-08-09')).toBe(false);
+
+    const listed = await users.listActiveByRoles(['customer']);
+    const mine = listed.find((u) => u.id === id);
+    expect(mine?.dateOfBirth).toBe('1993-08-09');
+    expect('dateOfBirthEnc' in (mine ?? {})).toBe(false);
+  });
+
+  it('reads a sealed payout bank ref through recipientBankAccountRef', async () => {
+    const pool = getPool();
+    await new DispensariesRepository(pool.db).update(MPLS, {
+      aeropayAccountRef: 'acct_payout_sealed',
+    });
+    const payouts = new PayoutsRepository(pool.db);
+    expect(await payouts.recipientBankAccountRef('dispensary', MPLS)).toBe('acct_payout_sealed');
+
+    const userId = await makeUser();
+    await new DriversRepository(pool.db).create({
+      userId,
+      licenseNumberHash: Buffer.from(`license-${newId()}`),
+      aeropayAccountRef: 'acct_driver_payout',
+    });
+    expect(await payouts.recipientBankAccountRef('driver', userId)).toBe('acct_driver_payout');
   });
 });
 

@@ -52,6 +52,12 @@ import {
 } from '../schema/payments.js';
 import { BaseRepository, newId } from './base.js';
 
+/** Raw payout-recipient bank columns read by `recipientBankAccountRef`. */
+interface RecipientBankRow extends Record<string, unknown> {
+  readonly ref: string | null;
+  readonly ref_enc: Uint8Array | null;
+}
+
 /**
  * A timestamp column truncated to the millisecond precision a JS `Date`
  * carries. Keyset cursors compare against a `Date` read back from the row; a
@@ -935,7 +941,9 @@ export class PayoutsRepository extends BaseRepository {
   /**
    * The Aeropay bank account currently on file for a payout recipient
    * (`dispensaries.aeropay_account_ref` / `drivers.aeropay_account_ref`), or
-   * null when none is linked.
+   * null when none is linked. The ref is Restricted (migration 0034, M-17):
+   * read through `openColumn`, so a sealed ref is decrypted and a legacy
+   * plaintext ref still wins during the transition.
    */
   async recipientBankAccountRef(
     recipientType: PayoutRecipient,
@@ -943,13 +951,21 @@ export class PayoutsRepository extends BaseRepository {
   ): Promise<string | null> {
     const rows =
       recipientType === 'driver'
-        ? await this.db.execute<{ ref: string | null }>(
-            sql`SELECT aeropay_account_ref AS ref FROM drivers WHERE user_id = ${recipientId}`,
+        ? await this.db.execute<RecipientBankRow>(
+            sql`SELECT aeropay_account_ref AS ref, aeropay_account_ref_enc AS ref_enc FROM drivers WHERE user_id = ${recipientId}`,
           )
-        : await this.db.execute<{ ref: string | null }>(
-            sql`SELECT aeropay_account_ref AS ref FROM dispensaries WHERE id = ${recipientId}`,
+        : await this.db.execute<RecipientBankRow>(
+            sql`SELECT aeropay_account_ref AS ref, aeropay_account_ref_enc AS ref_enc FROM dispensaries WHERE id = ${recipientId}`,
           );
-    return rows[0]?.ref ?? null;
+    const row = rows[0];
+    if (row === undefined) return null;
+    return openColumn(
+      row.ref_enc,
+      row.ref,
+      recipientType === 'driver'
+        ? ENCRYPTION_CONTEXT.DRIVER_AEROPAY_ACCOUNT_REF
+        : ENCRYPTION_CONTEXT.DISPENSARY_AEROPAY_ACCOUNT_REF,
+    );
   }
 
   /**
