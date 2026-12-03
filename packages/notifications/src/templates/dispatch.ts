@@ -10,10 +10,15 @@ export const dispatchOfferTemplate: Template<'dispatch.offer'> = (payload) => {
       channel: 'push',
       title: 'New delivery offer',
       body,
+      // Contract (remediation-contracts "Push tokens"): DankDasher's
+      // DriverPushRouter routes on `deepLink`, falling back to `type` +
+      // `orderId`. It never reads `templateKey`.
       data: {
         templateKey: 'dispatch.offer',
+        type: 'dispatch.offer',
         offerId: payload.offerId,
         orderId: payload.orderId,
+        deepLink: `dankdasher://offer/${payload.orderId}`,
       },
       // Driver app needs the alert sound + lock-screen banner — this is
       // a primary attention event, not a background hint.

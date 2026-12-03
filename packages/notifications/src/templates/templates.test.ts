@@ -443,6 +443,27 @@ describe('dispatch templates', () => {
     expect(push.data['offerId']).toBe(OFFER_ID);
   });
 
+  it('dispatch.offer carries exactly the DankDasher routing contract keys', () => {
+    const rendered = renderTemplate('dispatch.offer', {
+      offerId: OFFER_ID,
+      orderId: ORDER_ID,
+      shortCode: SHORT_CODE,
+      dispensaryName: 'Green Roots',
+      distanceMiles: 3.1,
+      expiresInSeconds: 30,
+    });
+    const push = rendered[0];
+    if (push?.channel !== 'push') throw new TypeError('expected push');
+    // DriverPushRouter reads `deepLink` first, then `type` + `orderId`.
+    expect(push.data).toEqual({
+      templateKey: 'dispatch.offer',
+      type: 'dispatch.offer',
+      offerId: OFFER_ID,
+      orderId: ORDER_ID,
+      deepLink: `dankdasher://offer/${ORDER_ID}`,
+    });
+  });
+
   it('dispatch.offer_expired renders a silent (contentAvailable=true) push', () => {
     const rendered = renderTemplate('dispatch.offer_expired', {
       offerId: OFFER_ID,
@@ -734,9 +755,11 @@ describe('inline snapshots — wording stability', () => {
           "collapseId": "offer-01935f3d-0000-7000-8000-0000000000aa",
           "contentAvailable": false,
           "data": {
+            "deepLink": "dankdasher://offer/01935f3d-0000-7000-8000-0000000000aa",
             "offerId": "01935f3d-0000-7000-8000-000000000020",
             "orderId": "01935f3d-0000-7000-8000-0000000000aa",
             "templateKey": "dispatch.offer",
+            "type": "dispatch.offer",
           },
           "title": "New delivery offer",
         },
