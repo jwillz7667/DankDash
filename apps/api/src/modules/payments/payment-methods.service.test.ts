@@ -1968,7 +1968,26 @@ describe('PaymentMethodsService.applyWebhook — payment.failed', () => {
     });
   });
 
-  it('does not regress a row that already settled (skip and noop the order)', async () => {
+  it('flags a failure on a partially refunded payment for review (ACH return after settle)', async () => {
+    const { service, txRepo, orderTransitions } = build();
+    txRepo.rows.push(makePaymentTransaction({ status: 'partially_refunded' }));
+
+    await service.applyWebhook({
+      type: 'payment.failed',
+      eventId: 'evt_pay_failed_partial',
+      objectId: AEROPAY_PAYMENT_ID,
+      occurredAt: WEBHOOK_OCCURRED_AT,
+      raw: {},
+    });
+
+    expect(txRepo.updateStatusCalls).toHaveLength(0);
+    expect(orderTransitions.calls).toHaveLength(0);
+    expect(txRepo.flagCalls).toEqual([
+      { id: PAYMENT_TX_ID, reason: 'payment_failed_after_settle' },
+    ]);
+  });
+
+  it('does not regress a row that already settled; flags it for review instead (M-9)', async () => {
     const { service, txRepo, orderTransitions } = build();
     txRepo.rows.push(makePaymentTransaction({ status: 'settled' }));
 
@@ -1982,9 +2001,90 @@ describe('PaymentMethodsService.applyWebhook — payment.failed', () => {
 
     expect(txRepo.updateStatusCalls).toHaveLength(0);
     expect(orderTransitions.calls).toHaveLength(0);
+    expect(txRepo.flagCalls).toEqual([
+      { id: PAYMENT_TX_ID, reason: 'payment_failed_after_settle' },
+    ]);
   });
 
-  it('does nothing for a row that is already failed (replay)', async () => {
+  it('re-attempts PAYMENT_FAILED on redelivery when the first transition threw (H-11)', async () => {
+    const { service, txRepo, ordersRepo, orderTransitions } = build();
+    txRepo.rows.push(makePaymentTransaction({ status: 'authorized' }));
+    ordersRepo.rows.push(makeOrder({ status: 'placed' }));
+    const delivery = {
+      type: 'payment.failed' as const,
+      eventId: 'evt_pay_failed_retry',
+      objectId: AEROPAY_PAYMENT_ID,
+      occurredAt: WEBHOOK_OCCURRED_AT,
+      raw: { data: { object: { failure_code: 'insufficient_funds' } } },
+    };
+
+    // First delivery: the payment row commits `failed`, then the transition
+    // hits a DB blip. The webhook 5xxs so Aeropay redelivers.
+    orderTransitions.nextError = new RepositoryError('lock timeout');
+    await expect(service.applyWebhook(delivery)).rejects.toBeInstanceOf(RepositoryError);
+    expect(txRepo.rows[0]?.status).toBe('failed');
+    expect(ordersRepo.rows[0]?.status).toBe('placed');
+
+    // Redelivery: the row is already failed, but the order is still placed,
+    // so the handler finishes the job instead of dropping the event.
+    orderTransitions.nextError = null;
+    await service.applyWebhook(delivery);
+    expect(orderTransitions.calls).toHaveLength(2);
+    expect(orderTransitions.calls[1]).toMatchObject({
+      orderId: ORDER_ID,
+      event: 'PAYMENT_FAILED',
+      payload: { failureCode: 'insufficient_funds' },
+    });
+    // The payment row is not written a second time.
+    expect(txRepo.updateStatusCalls).toHaveLength(1);
+    const order = ordersRepo.rows[0];
+    if (order !== undefined) order.status = 'payment_failed';
+
+    // A third delivery after success is a no-op.
+    await service.applyWebhook(delivery);
+    expect(orderTransitions.calls).toHaveLength(2);
+    expect(txRepo.flagCalls).toHaveLength(0);
+  });
+
+  it('flags a redelivered failure whose order moved past placed without a review flag', async () => {
+    const { service, txRepo, ordersRepo, orderTransitions } = build();
+    txRepo.rows.push(makePaymentTransaction({ status: 'failed' }));
+    ordersRepo.rows.push(makeOrder({ status: 'accepted' }));
+
+    await service.applyWebhook({
+      type: 'payment.failed',
+      eventId: 'evt_pay_failed_accepted_replay',
+      objectId: AEROPAY_PAYMENT_ID,
+      occurredAt: WEBHOOK_OCCURRED_AT,
+      raw: {},
+    });
+
+    expect(orderTransitions.calls).toHaveLength(0);
+    expect(txRepo.flagCalls).toEqual([
+      { id: PAYMENT_TX_ID, reason: 'payment_failed_after_accept' },
+    ]);
+  });
+
+  it('does not re-flag a redelivered failure that is already flagged', async () => {
+    const { service, txRepo, ordersRepo, orderTransitions } = build();
+    txRepo.rows.push(
+      makePaymentTransaction({ status: 'failed', reviewRequiredAt: WEBHOOK_OCCURRED_AT }),
+    );
+    ordersRepo.rows.push(makeOrder({ status: 'accepted' }));
+
+    await service.applyWebhook({
+      type: 'payment.failed',
+      eventId: 'evt_pay_failed_flagged_replay',
+      objectId: AEROPAY_PAYMENT_ID,
+      occurredAt: WEBHOOK_OCCURRED_AT,
+      raw: {},
+    });
+
+    expect(orderTransitions.calls).toHaveLength(0);
+    expect(txRepo.flagCalls).toHaveLength(0);
+  });
+
+  it('does nothing for a row that is already failed when the order is gone (replay)', async () => {
     const { service, txRepo, orderTransitions } = build();
     txRepo.rows.push(makePaymentTransaction({ status: 'failed' }));
 

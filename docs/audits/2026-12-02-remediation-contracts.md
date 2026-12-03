@@ -128,5 +128,6 @@ settled → partially_refunded → refunded`; `initiated|authorized → failed|c
   `canceled`, `rejected`, `payment_failed`, `dispatch_failed`. All idempotent; a workers sweeper
   (every 15 min) backstops missed events.
 - `payment_transactions.review_required_at` / `review_reason` (0031) flag payments needing ops
-  review (`payment_failed_after_accept`, `settlement_amount_mismatch`), and the API logs an
+  review (`payment_failed_after_accept`, `payment_failed_after_settle`,
+  `settlement_amount_mismatch`), and the API logs an
   `ALERT payment.<reason>` line for each.

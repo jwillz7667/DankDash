@@ -537,6 +537,19 @@ export class PaymentMethodsService {
    *     line is logged for the on-call alert rule; ops decide between
    *     canceling the order and collecting.
    *
+   * Idempotent by outcome, not by payment status (H-11). The payment write and
+   * the order transition are two commits, so a transition that throws after
+   * the payment row committed `failed` leaves the order `placed`. The webhook
+   * controller then marks the delivery failed and Aeropay redelivers; on that
+   * redelivery the row is already `failed`, and instead of dropping the event
+   * the handler finishes the order side: PAYMENT_FAILED again while the order
+   * is still `placed`, or the review flag when it moved on without one.
+   *
+   * A failure on a payment that already settled (an ACH return after
+   * settlement) cannot be applied to the row: money has moved and unwinds
+   * through a refund or chargeback. It is flagged
+   * `payment_failed_after_settle` with an ALERT line instead of being dropped.
+   *
    * Why vendor accept is NOT gated on `authorized`: checkout records whatever
    * status `createPayment` returns, and `payment.authorized` arrives later by
    * webhook with no delivery bound anywhere in this codebase (no SLA, no
@@ -552,11 +565,31 @@ export class PaymentMethodsService {
   ): Promise<void> {
     const tx = await this.findPaymentTransaction(aeropayPaymentId);
     if (tx === null) return;
-    // Once money has settled a failure event is not how it unwinds (that is a
-    // refund / chargeback); replays and post-cancel failures are dropped too.
+    const { failureCode, failureReason } = extractFailureDetails(raw);
+
+    if (tx.status === 'failed') {
+      await this.finishFailedPaymentOrder(tx, aeropayPaymentId, occurredAt, {
+        failureCode: tx.failureCode ?? failureCode,
+        failureReason: tx.failureReason ?? failureReason,
+      });
+      return;
+    }
+    if (tx.status === 'settled' || tx.status === 'partially_refunded') {
+      await this.paymentTransactions.flagForReview(
+        tx.id,
+        'payment_failed_after_settle',
+        occurredAt,
+      );
+      this.logger.error(
+        `ALERT payment.failed_after_settle: payment_tx=${tx.id} for order ${tx.orderId} is ` +
+          `'${tx.status}' and Aeropay reported it failed (aeropay_payment=${aeropayPaymentId}, ` +
+          `failure_code=${failureCode ?? 'none'}); not applied to the row, flagged for review`,
+      );
+      return;
+    }
+    // Post-cancel and post-refund failures are dropped (forward-only rule).
     if (!canAdvancePaymentStatus(tx.status, 'failed')) return;
 
-    const { failureCode, failureReason } = extractFailureDetails(raw);
     const updated = await this.paymentTransactions.updateStatus(tx.id, 'failed', {
       failedAt: occurredAt,
       failureCode,
@@ -566,6 +599,39 @@ export class PaymentMethodsService {
     // owns the row now.
     if (updated === null) return;
 
+    await this.transitionOrderToPaymentFailed(tx, aeropayPaymentId, occurredAt, {
+      failureCode,
+      failureReason,
+    });
+  }
+
+  /**
+   * Redelivery of `payment.failed` for a row that is already `failed`: finish
+   * whatever order-side work the earlier delivery did not commit.
+   */
+  private async finishFailedPaymentOrder(
+    tx: PaymentTransaction,
+    aeropayPaymentId: string,
+    occurredAt: Date,
+    failure: { readonly failureCode: string | null; readonly failureReason: string | null },
+  ): Promise<void> {
+    const order = await this.orders.findById(tx.orderId);
+    if (order === null || isFailedTerminalOrderStatus(order.status)) return;
+    if (order.status === 'placed') {
+      await this.transitionOrderToPaymentFailed(tx, aeropayPaymentId, occurredAt, failure);
+      return;
+    }
+    if (tx.reviewRequiredAt === null) {
+      await this.handleLatePaymentFailure(tx, aeropayPaymentId, occurredAt, 'redelivered');
+    }
+  }
+
+  private async transitionOrderToPaymentFailed(
+    tx: PaymentTransaction,
+    aeropayPaymentId: string,
+    occurredAt: Date,
+    failure: { readonly failureCode: string | null; readonly failureReason: string | null },
+  ): Promise<void> {
     try {
       await this.orderTransitions.transition({
         orderId: tx.orderId,
@@ -574,8 +640,8 @@ export class PaymentMethodsService {
         payload: {
           paymentTransactionId: tx.id,
           aeropayPaymentId,
-          failureCode,
-          failureReason,
+          failureCode: failure.failureCode,
+          failureReason: failure.failureReason,
         },
       });
     } catch (err) {
