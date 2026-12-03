@@ -14,7 +14,8 @@
  * `verifyApplicationDocuments` is the other half: before the application
  * persists a key it must sit under the caller's own prefix and kind, exist
  * in the private bucket, fit the size cap and carry an allowed type that
- * matches what the client declared. Anything else is 422
+ * matches what the client declared, and the application must carry all
+ * three kinds. Anything else is 422
  * DRIVER_DOCUMENT_INVALID. With no private bucket configured both halves
  * fail closed (503): there is no fallback to the public bucket.
  */
@@ -58,6 +59,13 @@ export interface VerifiedDocumentKeys {
   readonly registrationDocKey?: string;
 }
 
+/** Every application must carry one of each (audit H-21). */
+export const REQUIRED_DOCUMENT_KINDS: readonly ApplicationDocumentKind[] = [
+  'drivers_license',
+  'vehicle_insurance',
+  'vehicle_registration',
+];
+
 const COLUMN_BY_KIND: Readonly<Record<ApplicationDocumentKind, keyof VerifiedDocumentKeys>> = {
   drivers_license: 'licenseDocKey',
   vehicle_insurance: 'insuranceDocKey',
@@ -91,6 +99,11 @@ export class DriverDocumentsService {
   /**
    * Verify every application document and return the keys to persist, by
    * column. Throws DRIVER_DOCUMENT_INVALID on the first bad entry.
+   *
+   * All three kinds are required (audit H-21): an application without the
+   * license, insurance and registration scans cannot be reviewed. The
+   * shipped iOS upload flow always sends all three. Cheap checks run first
+   * (duplicate kind, key ownership, a missing kind), then one HEAD per key.
    */
   async verifyApplicationDocuments(
     userId: string,
@@ -101,7 +114,6 @@ export class DriverDocumentsService {
     }[],
   ): Promise<VerifiedDocumentKeys> {
     const storage = this.requireStorage();
-    const verified: { -readonly [K in keyof VerifiedDocumentKeys]: VerifiedDocumentKeys[K] } = {};
     const seen = new Set<ApplicationDocumentKind>();
     for (const doc of documents) {
       if (seen.has(doc.kind)) {
@@ -113,6 +125,15 @@ export class DriverDocumentsService {
       if (!doc.storageKey.startsWith(expectedPrefix) || doc.storageKey.includes('..')) {
         throw invalid(doc.kind, 'foreign_key');
       }
+    }
+    for (const kind of REQUIRED_DOCUMENT_KINDS) {
+      if (!seen.has(kind)) {
+        throw invalid(kind, 'missing_kind');
+      }
+    }
+
+    const verified: { -readonly [K in keyof VerifiedDocumentKeys]: VerifiedDocumentKeys[K] } = {};
+    for (const doc of documents) {
       const head = await storage.headObject(doc.storageKey);
       if (head === null) {
         throw invalid(doc.kind, 'not_uploaded');

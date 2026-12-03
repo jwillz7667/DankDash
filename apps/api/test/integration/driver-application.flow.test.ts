@@ -92,7 +92,8 @@ describe('driver application (H-21 documents, L-3 roles)', () => {
   it('persists verified private keys, keeps the role, and promotes only on activation', async () => {
     const license = await upload('license', 'image/jpeg', 2048);
     const insurance = await upload('insurance', 'application/pdf', 4096);
-    expect(bucket.presigned.map((p) => p.contentLength)).toEqual([2048, 4096]);
+    const registration = await upload('registration', 'image/png', 1024);
+    expect(bucket.presigned.map((p) => p.contentLength)).toEqual([2048, 4096, 1024]);
 
     const applied = await app.inject({
       method: 'POST',
@@ -106,13 +107,19 @@ describe('driver application (H-21 documents, L-3 roles)', () => {
           mimeType: 'application/pdf',
           sizeBytes: 4096,
         },
+        {
+          kind: 'vehicle_registration',
+          storageKey: registration,
+          mimeType: 'image/png',
+          sizeBytes: 1024,
+        },
       ]),
     });
     expect(applied.statusCode, applied.body).toBe(201);
     const applicationId = applied.json<{ applicationId: string }>().applicationId;
 
     const [row] = await getPool().sql.unsafe<
-      { license_doc_key: string; insurance_doc_key: string; registration_doc_key: null }[]
+      { license_doc_key: string; insurance_doc_key: string; registration_doc_key: string }[]
     >(
       `SELECT license_doc_key, insurance_doc_key, registration_doc_key
          FROM drivers WHERE id = $1::uuid`,
@@ -121,7 +128,7 @@ describe('driver application (H-21 documents, L-3 roles)', () => {
     expect(row).toEqual({
       license_doc_key: license,
       insurance_doc_key: insurance,
-      registration_doc_key: null,
+      registration_doc_key: registration,
     });
     expect(await roleOf(APPLICANT)).toBe('customer');
 
@@ -149,6 +156,8 @@ describe('driver application (H-21 documents, L-3 roles)', () => {
   });
 
   it('rejects an application naming a key that was never uploaded', async () => {
+    const insurance = await upload('insurance', 'application/pdf', 4096);
+    const registration = await upload('registration', 'image/png', 1024);
     const res = await app.inject({
       method: 'POST',
       url: '/v1/driver/applications',
@@ -160,10 +169,54 @@ describe('driver application (H-21 documents, L-3 roles)', () => {
           mimeType: 'image/jpeg',
           sizeBytes: 10,
         },
+        {
+          kind: 'vehicle_insurance',
+          storageKey: insurance,
+          mimeType: 'application/pdf',
+          sizeBytes: 4096,
+        },
+        {
+          kind: 'vehicle_registration',
+          storageKey: registration,
+          mimeType: 'image/png',
+          sizeBytes: 1024,
+        },
       ]),
     });
     expect(res.statusCode, res.body).toBe(422);
-    expect(res.json<{ error: { code: string } }>().error.code).toBe('DRIVER_DOCUMENT_INVALID');
+    expect(
+      res.json<{ error: { code: string; details: { reason: string } } }>().error,
+    ).toMatchObject({ code: 'DRIVER_DOCUMENT_INVALID', details: { reason: 'not_uploaded' } });
+    const rows = await getPool().sql.unsafe(`SELECT 1 FROM drivers WHERE user_id = $1::uuid`, [
+      APPLICANT,
+    ]);
+    expect(rows).toHaveLength(0);
+  });
+
+  it('rejects an application missing one of the three documents', async () => {
+    const license = await upload('license', 'image/jpeg', 2048);
+    const insurance = await upload('insurance', 'application/pdf', 4096);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/v1/driver/applications',
+      headers: { ...bearer(customerToken), 'content-type': 'application/json' },
+      payload: applicationBody([
+        { kind: 'drivers_license', storageKey: license, mimeType: 'image/jpeg', sizeBytes: 2048 },
+        {
+          kind: 'vehicle_insurance',
+          storageKey: insurance,
+          mimeType: 'application/pdf',
+          sizeBytes: 4096,
+        },
+      ]),
+    });
+    expect(res.statusCode, res.body).toBe(422);
+    expect(
+      res.json<{ error: { code: string; details: { kind: string; reason: string } } }>().error,
+    ).toMatchObject({
+      code: 'DRIVER_DOCUMENT_INVALID',
+      details: { kind: 'vehicle_registration', reason: 'missing_kind' },
+    });
     const rows = await getPool().sql.unsafe(`SELECT 1 FROM drivers WHERE user_id = $1::uuid`, [
       APPLICANT,
     ]);

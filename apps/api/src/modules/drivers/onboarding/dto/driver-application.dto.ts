@@ -16,8 +16,9 @@
  * and is hashed inside the service — it is never stored or logged in
  * clear.
  *
- * `documents` carries one entry per captured slot (driver's license,
- * insurance, registration). The bytes are uploaded first, straight to the
+ * `documents` carries one entry per slot (driver's license, insurance,
+ * registration); all three are required, checked in the service so a
+ * missing one answers 422 DRIVER_DOCUMENT_INVALID `missing_kind`. The bytes are uploaded first, straight to the
  * PRIVATE bucket, through `POST /v1/driver/applications/document-uploads`
  * (audit H-21); `storageKey` is the `key` that call returned. The service
  * verifies each key (caller's own prefix + kind, object exists, size cap,

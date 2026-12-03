@@ -89,19 +89,66 @@ describe('DriverDocumentsService.presignUpload', () => {
 describe('DriverDocumentsService.verifyApplicationDocuments', () => {
   const license = `${PREFIX}/license/a.jpg`;
   const insurance = `${PREFIX}/insurance/b.pdf`;
+  const registration = `${PREFIX}/registration/c.png`;
+
+  function fullSet(): ReturnType<typeof doc>[] {
+    return [
+      doc('drivers_license', license),
+      doc('vehicle_insurance', insurance, 'application/pdf'),
+      doc('vehicle_registration', registration, 'image/png'),
+    ];
+  }
+
+  function seedAll(storage: FakeStorage): void {
+    storage.objects.set(license, { contentLength: 10, contentType: 'image/jpeg' });
+    storage.objects.set(insurance, { contentLength: 20, contentType: 'application/pdf' });
+    storage.objects.set(registration, { contentLength: 30, contentType: 'image/png' });
+  }
+
+  /** The full set with the license entry replaced. */
+  function withLicense(entry: ReturnType<typeof doc>): ReturnType<typeof doc>[] {
+    return [entry, ...fullSet().slice(1)];
+  }
 
   it('maps verified keys onto their columns', async () => {
     const { service, storage } = rig();
-    storage.objects.set(license, { contentLength: 10, contentType: 'image/jpeg' });
-    storage.objects.set(insurance, { contentLength: 20, contentType: 'application/pdf' });
+    seedAll(storage);
 
-    await expect(
-      service.verifyApplicationDocuments(USER_ID, [
-        doc('drivers_license', license),
-        doc('vehicle_insurance', insurance, 'application/pdf'),
-      ]),
-    ).resolves.toEqual({ licenseDocKey: license, insuranceDocKey: insurance });
+    await expect(service.verifyApplicationDocuments(USER_ID, fullSet())).resolves.toEqual({
+      licenseDocKey: license,
+      insuranceDocKey: insurance,
+      registrationDocKey: registration,
+    });
   });
+
+  it.each<ApplicationDocumentKind>([
+    'drivers_license',
+    'vehicle_insurance',
+    'vehicle_registration',
+  ])(
+    'rejects an application without a %s document (missing_kind) before any HEAD',
+    async (missing) => {
+      const { service, storage } = rig();
+      seedAll(storage);
+      let heads = 0;
+      storage.headObject = (key: string): Promise<ObjectHead | null> => {
+        heads += 1;
+        return Promise.resolve(storage.objects.get(key) ?? null);
+      };
+
+      await expect(
+        service.verifyApplicationDocuments(
+          USER_ID,
+          fullSet().filter((d) => d.kind !== missing),
+        ),
+      ).rejects.toMatchObject({
+        code: 'DRIVER_DOCUMENT_INVALID',
+        statusCode: 422,
+        details: { kind: missing, reason: 'missing_kind' },
+      });
+      expect(heads).toBe(0);
+    },
+  );
 
   it.each<{
     name: string;
@@ -111,52 +158,63 @@ describe('DriverDocumentsService.verifyApplicationDocuments', () => {
   }>([
     {
       name: 'another user prefix',
-      docs: [doc('drivers_license', license.replace(USER_ID, 'someone-else'))],
+      docs: withLicense(doc('drivers_license', license.replace(USER_ID, 'someone-else'))),
       reason: 'foreign_key',
     },
     {
       name: 'a key filed under a different kind',
-      docs: [doc('vehicle_insurance', license)],
+      docs: [
+        doc('drivers_license', license),
+        doc('vehicle_insurance', license),
+        doc('vehicle_registration', registration, 'image/png'),
+      ],
       reason: 'foreign_key',
     },
     {
       name: 'path traversal',
-      docs: [doc('drivers_license', `${PREFIX}/license/../../x/y.jpg`)],
+      docs: withLicense(doc('drivers_license', `${PREFIX}/license/../../x/y.jpg`)),
       reason: 'foreign_key',
     },
-    { name: 'a missing object', docs: [doc('drivers_license', license)], reason: 'not_uploaded' },
+    {
+      name: 'a local filename (the pre-upload client)',
+      docs: withLicense(doc('drivers_license', 'IMG_0042.jpg')),
+      reason: 'foreign_key',
+    },
+    { name: 'a missing object', docs: fullSet(), head: undefined, reason: 'not_uploaded' },
     {
       name: 'an oversize object',
-      docs: [doc('drivers_license', license)],
+      docs: fullSet(),
       head: { contentLength: DRIVER_DOCUMENT_MAX_BYTES + 1, contentType: 'image/jpeg' },
       reason: 'size',
     },
     {
       name: 'an unknown size',
-      docs: [doc('drivers_license', license)],
+      docs: fullSet(),
       head: { contentLength: null, contentType: 'image/jpeg' },
       reason: 'size',
     },
     {
       name: 'a disallowed stored type',
-      docs: [doc('drivers_license', license, 'text/html')],
+      docs: withLicense(doc('drivers_license', license, 'text/html')),
       head: { contentLength: 5, contentType: 'text/html' },
       reason: 'content_type',
     },
     {
       name: 'a stored type that differs from the declared one',
-      docs: [doc('drivers_license', license, 'image/png')],
+      docs: withLicense(doc('drivers_license', license, 'image/png')),
       head: { contentLength: 5, contentType: 'image/jpeg' },
       reason: 'content_type',
     },
     {
       name: 'a duplicate kind',
-      docs: [doc('drivers_license', license), doc('drivers_license', license)],
+      docs: [...fullSet(), doc('drivers_license', license)],
       head: { contentLength: 5, contentType: 'image/jpeg' },
       reason: 'duplicate_kind',
     },
   ])('rejects $name with DRIVER_DOCUMENT_INVALID ($reason)', async ({ docs, head, reason }) => {
     const { service, storage } = rig();
+    seedAll(storage);
+    storage.objects.delete(license);
     if (head !== undefined) storage.objects.set(license, head);
 
     await expect(service.verifyApplicationDocuments(USER_ID, docs)).rejects.toMatchObject({

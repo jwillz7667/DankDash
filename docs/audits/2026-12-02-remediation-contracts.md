@@ -95,13 +95,21 @@ Privileged roles = `manager`, `owner`, `admin`, `superadmin` (budtender, custome
   - Each application entry is verified: key under the caller's own prefix AND the matching
     upload kind (`drivers_license` → `license`, `vehicle_insurance` → `insurance`,
     `vehicle_registration` → `registration`), object exists, 1 B ≤ size ≤ 10 MiB, stored
-    content type allowed and equal to the entry's `mimeType`, at most one entry per kind.
-    Failure: `422 DRIVER_DOCUMENT_INVALID` with `details.reason` in
-    `foreign_key | not_uploaded | size | content_type | duplicate_kind`. Persisted on
+    content type allowed and equal to the entry's `mimeType`, exactly one entry per kind: all
+    three kinds are required.
+    Failure: `422 DRIVER_DOCUMENT_INVALID` with `details.kind` and `details.reason` in
+    `foreign_key | missing_kind | not_uploaded | size | content_type | duplicate_kind`. Persisted on
     `drivers.license_doc_key` / `insurance_doc_key` / `registration_doc_key`.
   - Without `R2_PRIVATE_BUCKET_NAME` both endpoints answer `503 FEATURE_DISABLED` (no fallback
     to the public bucket). The upload endpoint has the same caller rule as the application
     (customer, or a user with an existing application).
+- Release dependency (H-21). Builds of the driver app that predate the upload flow send a local
+  filename as `storageKey` and fail every application with `foreign_key` (and a missing kind).
+  There is no transition mode: accepting unverified keys would let an applicant point the
+  application at any object. So the iOS upload flow (`fix/ios`, `DriverDocumentUploadClient`,
+  which always sends all three kinds) must be in the store build that drivers are told to use
+  before this API ships, and `R2_PRIVATE_BUCKET_NAME` must be set in every environment first,
+  otherwise both endpoints answer 503.
 - `POST /v1/driver/applications` is for `customer` accounts only: any other role gets
   `403 DRIVER_APPLICATION_FORBIDDEN` (an existing application of the same user is still
   idempotent). The role is NOT changed at apply time; the applicant stays `customer` until an
