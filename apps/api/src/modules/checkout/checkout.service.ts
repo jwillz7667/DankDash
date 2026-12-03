@@ -84,6 +84,7 @@ import {
   CHECKOUT_IDEMPOTENCY_KEY_CONSTRAINT,
   CHECKOUT_OUTCOME_UNKNOWN_CODE,
   CHECKOUT_PENDING_PROVIDER_REF_PREFIX,
+  isFailedTerminalOrderStatus,
   isUniqueViolation,
   newId,
   type CartItem,
@@ -929,12 +930,30 @@ export class CheckoutService {
           err instanceof OrderError &&
           (err.code === 'ORDER_INVALID_TRANSITION' || err.code === 'ORDER_TERMINAL_STATE')
         ) {
-          // The order moved on in the moments since phase 1 (e.g. canceled);
-          // whatever moved it owns its stock. The payment is still recorded
-          // as failed; the transition's own savepoint already rolled back.
-          this.logger.warn(
-            `checkout payment failed for order ${placed.order.id} but it could not move to ` +
-              `payment_failed (${err.code}); payment_tx ${placed.payment.id} marked failed`,
+          // The order moved on in the moments since phase 1. The payment is
+          // still recorded as failed; the transition's own savepoint already
+          // rolled back, and whatever moved the order owns its stock.
+          const current = await scoped.orders.findById(placed.order.id);
+          if (current !== null && isFailedTerminalOrderStatus(current.status)) {
+            // Canceled / rejected / failed: nothing is owed and nothing ships.
+            this.logger.warn(
+              `checkout payment failed for order ${placed.order.id} but it could not move to ` +
+                `payment_failed (${err.code}); payment_tx ${placed.payment.id} marked failed`,
+            );
+            return { won: true, deferred: null };
+          }
+          // The order is live (VENDOR_ACCEPT refuses an unconfirmed charge, so
+          // this is a backstop): it would be fulfilled unpaid. Same review
+          // flag and ALERT as the webhook's late-failure path.
+          await scoped.paymentTransactions.flagForReview(
+            placed.payment.id,
+            'payment_failed_after_accept',
+            now,
+          );
+          this.logger.error(
+            `ALERT payment.failed_after_accept: order ${placed.order.id} is ` +
+              `'${current?.status ?? 'missing'}' (${err.code}); payment marked failed and ` +
+              `flagged for review. payment_tx=${placed.payment.id}`,
           );
           return { won: true, deferred: null };
         }

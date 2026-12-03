@@ -1,5 +1,20 @@
 import { ConflictError, NotFoundError, RepositoryError } from '@dankdash/types';
-import { and, asc, desc, eq, gte, inArray, isNull, lt, lte, not, or, sql } from 'drizzle-orm';
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  gte,
+  inArray,
+  isNull,
+  lt,
+  lte,
+  not,
+  notExists,
+  or,
+  sql,
+  type SQL,
+} from 'drizzle-orm';
 import { type Database } from '../client.js';
 import { type OrderStatus } from '../schema/enums.js';
 import { users } from '../schema/identity.js';
@@ -22,8 +37,33 @@ import {
   type OrderStatusHistoryRow,
   type OrderTransitionOutboxRow,
 } from '../schema/orders.js';
+import { paymentTransactions } from '../schema/payments.js';
 import { BaseRepository, newId } from './base.js';
+import { CHECKOUT_PENDING_PROVIDER_REF_PREFIX } from './payments.repo.js';
 import { isUniqueViolation } from './pg-errors.js';
+
+/**
+ * Predicate on `payment_transactions`: the order has an Aeropay charge that
+ * Aeropay has not (yet, or ever) accepted. That is a checkout charge still carrying its
+ * `pending:` placeholder ref (the HTTP call is in flight, or a crash left it
+ * unattempted), or a charge that ended `failed` / `canceled`.
+ *
+ * Such an order must not be accepted by the vendor (M-4 regression): a
+ * decline or unknown outcome after acceptance cannot move the order to
+ * `payment_failed` any more, so it would be prepared and delivered unpaid.
+ * A charge Aeropay already answered (`initiated` with the real ref, or
+ * `authorized` / `settled`) does not block; a failure after acceptance is
+ * then flagged for ops review by the webhook path (M-9).
+ */
+function unacceptedAeropayChargeFor(orderId: SQL): SQL {
+  const pendingRef = `${CHECKOUT_PENDING_PROVIDER_REF_PREFIX}%`;
+  return sql`${paymentTransactions.orderId} = ${orderId}
+    AND ${paymentTransactions.provider} = 'aeropay'
+    AND (
+      (${paymentTransactions.status} = 'initiated' AND ${paymentTransactions.providerRef} LIKE ${pendingRef})
+      OR ${paymentTransactions.status} IN ('failed', 'canceled')
+    )`;
+}
 
 /**
  * Name of the global UNIQUE constraint on `orders.short_code` (declared inline
@@ -646,7 +686,23 @@ export class OrdersRepository extends BaseRepository {
       })
       .from(orders)
       .leftJoin(users, eq(users.id, orders.userId))
-      .where(and(eq(orders.dispensaryId, dispensaryId), inArray(orders.status, [...statuses])))
+      .where(
+        and(
+          eq(orders.dispensaryId, dispensaryId),
+          inArray(orders.status, [...statuses]),
+          // A `placed` order whose charge Aeropay has not accepted cannot be
+          // accepted (see `unacceptedAeropayChargeFor`); keep it off the queue.
+          or(
+            not(eq(orders.status, 'placed')),
+            notExists(
+              this.db
+                .select({ one: sql`1` })
+                .from(paymentTransactions)
+                .where(unacceptedAeropayChargeFor(sql`${orders}.${sql.identifier('id')}`)),
+            ),
+          ),
+        ),
+      )
       .orderBy(asc(orders.placedAt))
       .limit(limit);
     return rows.map((r) => ({
@@ -983,6 +1039,24 @@ export class OrdersRepository extends BaseRepository {
           `order ${orderId} cannot transition to delivered without a successful ID scan`,
           { orderId },
         );
+      }
+
+      if (decision.toStatus === 'accepted') {
+        // Checked under the order row lock. A checkout that later records a
+        // decline needs the order still `placed`, so refusing here is what
+        // keeps the decline path able to fail the order (fail closed).
+        const [blocking] = await tx
+          .select({ id: paymentTransactions.id })
+          .from(paymentTransactions)
+          .where(unacceptedAeropayChargeFor(sql`${orderId}::uuid`))
+          .limit(1);
+        if (blocking !== undefined) {
+          throw new ConflictError(
+            'ORDER_PAYMENT_PENDING',
+            `order ${orderId} cannot be accepted until its payment is confirmed`,
+            { orderId },
+          );
+        }
       }
 
       const fromStatus = lockedRow.status;

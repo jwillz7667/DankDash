@@ -17,9 +17,15 @@
  *   - `listStatusHistory` returns the most-recent row first.
  *   - `findById` returns null when the order doesn't exist.
  */
-import { NotFoundError, RepositoryError } from '@dankdash/types';
+import { ConflictError, NotFoundError, RepositoryError } from '@dankdash/types';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { OrderEventsRepository, OrdersRepository, stableUuid } from '../../src/index.js';
+import {
+  CHECKOUT_PENDING_PROVIDER_REF_PREFIX,
+  newId,
+  OrderEventsRepository,
+  OrdersRepository,
+  stableUuid,
+} from '../../src/index.js';
 import { getPool, seedDefault } from '../setup.js';
 
 const ALICE = stableUuid('user', 'customer-1');
@@ -196,5 +202,104 @@ describe('OrdersRepository.applyTransition', () => {
     await expect(
       pool.sql`UPDATE order_events SET event_type = 'tamper' WHERE id = ${recorded.id}`,
     ).rejects.toThrow(/append-only/);
+  });
+});
+
+/** Attach an aeropay payment row to `orderId` in the given state. */
+async function insertAeropayPayment(
+  orderId: string,
+  status: 'initiated' | 'authorized' | 'failed' | 'canceled',
+  pendingRef: boolean,
+): Promise<void> {
+  const id = newId();
+  const providerRef = pendingRef ? `${CHECKOUT_PENDING_PROVIDER_REF_PREFIX}${id}` : `pay_${id}`;
+  await getPool().sql`
+    INSERT INTO payment_transactions (id, order_id, provider, provider_ref, amount_cents, status)
+    VALUES (${id}, ${orderId}, 'aeropay', ${providerRef}, 1200, ${status})
+  `;
+}
+
+const ACCEPT = {
+  toStatus: 'accepted',
+  eventType: 'VENDOR_ACCEPT',
+  actorUserId: ALICE,
+  actorRole: 'vendor',
+} as const;
+
+describe('VENDOR_ACCEPT payment gate (M-4/M-9 regression)', () => {
+  beforeAll(async () => {
+    await seedDefault();
+  }, 60_000);
+
+  it.each([
+    ['initiated with the checkout placeholder ref', 'initiated', true],
+    ['failed', 'failed', false],
+    ['canceled', 'canceled', false],
+  ] as const)(
+    'refuses with 409 ORDER_PAYMENT_PENDING while the charge is %s',
+    async (_label, status, pendingRef) => {
+      const repo = new OrdersRepository(getPool().db);
+      const orderId = await insertPlacedOrder();
+      await insertAeropayPayment(orderId, status, pendingRef);
+
+      const err = await repo.applyTransition(orderId, () => ACCEPT).catch((e: unknown) => e);
+      if (!(err instanceof ConflictError)) throw err;
+      expect(err).toMatchObject({ code: 'ORDER_PAYMENT_PENDING', statusCode: 409 });
+
+      // Nothing was written: the order is still placed and has no history.
+      const after = await repo.findById(orderId);
+      expect(after?.status).toBe('placed');
+      expect(await repo.listStatusHistory(orderId)).toHaveLength(0);
+    },
+  );
+
+  it.each([
+    ['initiated with the Aeropay ref', 'initiated'],
+    ['authorized', 'authorized'],
+  ] as const)('accepts once Aeropay answered the charge (%s)', async (_label, status) => {
+    const repo = new OrdersRepository(getPool().db);
+    const orderId = await insertPlacedOrder();
+    await insertAeropayPayment(orderId, status, false);
+
+    const updated = await repo.applyTransition(orderId, () => ACCEPT);
+    expect(updated.status).toBe('accepted');
+  });
+
+  it('does not gate other transitions out of placed', async () => {
+    const repo = new OrdersRepository(getPool().db);
+    const orderId = await insertPlacedOrder();
+    await insertAeropayPayment(orderId, 'initiated', true);
+
+    const updated = await repo.applyTransition(orderId, () => ({
+      toStatus: 'canceled',
+      eventType: 'CUSTOMER_CANCEL',
+      actorUserId: ALICE,
+      actorRole: 'customer',
+    }));
+    expect(updated.status).toBe('canceled');
+  });
+
+  it('keeps placed orders with an unconfirmed charge off the vendor queue', async () => {
+    const repo = new OrdersRepository(getPool().db);
+    const pending = await insertPlacedOrder();
+    await insertAeropayPayment(pending, 'initiated', true);
+    const failed = await insertPlacedOrder();
+    await insertAeropayPayment(failed, 'failed', false);
+    const confirmed = await insertPlacedOrder();
+    await insertAeropayPayment(confirmed, 'authorized', false);
+    const accepted = await insertPlacedOrder();
+    await insertAeropayPayment(accepted, 'authorized', false);
+    await repo.applyTransition(accepted, () => ACCEPT);
+    // A failure after acceptance stays visible (it is flagged for review).
+    await getPool().sql`
+      UPDATE payment_transactions SET status = 'failed' WHERE order_id = ${accepted}
+    `;
+
+    const queue = await repo.listForDispensaryQueue(MPLS, ['placed', 'accepted'], 10_000);
+    const ids = new Set(queue.map((o) => o.id));
+    expect(ids.has(pending)).toBe(false);
+    expect(ids.has(failed)).toBe(false);
+    expect(ids.has(confirmed)).toBe(true);
+    expect(ids.has(accepted)).toBe(true);
   });
 });

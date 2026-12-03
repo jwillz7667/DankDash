@@ -44,6 +44,7 @@ import {
   ValidationError,
 } from '@dankdash/types';
 import { OrderError } from '@dankdash/orders';
+import { Logger } from '@nestjs/common';
 import { type EventEmitter2 } from '@nestjs/event-emitter';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -726,10 +727,23 @@ class FakePaymentMethodsRepo implements Pick<
 
 class FakePaymentTransactionsRepo implements Pick<
   PaymentTransactionsRepository,
-  'create' | 'completeInitiated' | 'findById' | 'listForOrder'
+  'create' | 'completeInitiated' | 'findById' | 'listForOrder' | 'flagForReview'
 > {
   public rows: PaymentTransaction[] = [];
   private idSeq = 1;
+
+  flagForReview(id: string, reason: string, at: Date): Promise<PaymentTransaction | null> {
+    const idx = this.rows.findIndex((r) => r.id === id);
+    const existing = this.rows[idx];
+    if (existing === undefined) return Promise.resolve(null);
+    const next: PaymentTransaction = {
+      ...existing,
+      reviewRequiredAt: existing.reviewRequiredAt ?? at,
+      reviewReason: reason,
+    };
+    this.rows[idx] = next;
+    return Promise.resolve(next);
+  }
 
   findById(id: string): Promise<PaymentTransaction | null> {
     return Promise.resolve(this.rows.find((r) => r.id === id) ?? null);
@@ -939,6 +953,11 @@ class FakeOrderTransitions implements CheckoutOrderTransitions {
   public emitted: OrderTransitionedEvent[] = [];
   /** When set, the next transition throws it. */
   public nextThrow: unknown = null;
+  /**
+   * The status a concurrent writer moved the order to, which is why the
+   * thrown transition was refused. Applied when `nextThrow` fires.
+   */
+  public movedTo: OrderStatus = 'canceled';
 
   constructor(private readonly orders: FakeOrdersRepo) {}
 
@@ -947,6 +966,7 @@ class FakeOrderTransitions implements CheckoutOrderTransitions {
     if (this.nextThrow !== null) {
       const err = this.nextThrow;
       this.nextThrow = null;
+      if (err instanceof OrderError) this.orders.setStatus(req.orderId, this.movedTo);
       return Promise.reject(err instanceof Error ? err : new TypeError('non-error'));
     }
     const order = this.orders.rows.get(req.orderId);
@@ -1958,6 +1978,38 @@ describe('CheckoutService.checkout — Aeropay charge', () => {
     ).rejects.toMatchObject({ code: 'PAYMENT_DECLINED' });
     expect(rig.paymentTransactions.rows[0]?.status).toBe('failed');
     expect(rig.transitions.emitted).toEqual([]);
+  });
+
+  it('flags the payment for review and alerts when the failed order is already live', async () => {
+    // Backstop for the M-4/M-9 regression: if the order is past `placed`
+    // (the vendor accepted it) when the decline lands, it would otherwise be
+    // fulfilled unpaid with nobody told.
+    const alert = vi.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+    rig.aeropay.nextStatus = 'failed';
+    rig.transitions.nextThrow = new OrderError('ORDER_INVALID_TRANSITION', 'already accepted');
+    rig.transitions.movedTo = 'accepted';
+
+    await expect(
+      rig.service.checkout(USER_ID, CART_ID, { deliveryAddressId: ADDRESS_ID, driverTipCents: 0 }),
+    ).rejects.toMatchObject({ code: 'PAYMENT_DECLINED' });
+    const [row] = rig.paymentTransactions.rows;
+    expect(row?.status).toBe('failed');
+    expect(row?.reviewReason).toBe('payment_failed_after_accept');
+    expect(row?.reviewRequiredAt).toEqual(new Date(PINNED_NOW));
+    expect(alert).toHaveBeenCalledWith(
+      expect.stringContaining('ALERT payment.failed_after_accept'),
+    );
+    alert.mockRestore();
+  });
+
+  it('does not flag a failed payment whose order was canceled meanwhile', async () => {
+    rig.aeropay.nextStatus = 'failed';
+    rig.transitions.nextThrow = new OrderError('ORDER_INVALID_TRANSITION', 'already canceled');
+
+    await expect(
+      rig.service.checkout(USER_ID, CART_ID, { deliveryAddressId: ADDRESS_ID, driverTipCents: 0 }),
+    ).rejects.toMatchObject({ code: 'PAYMENT_DECLINED' });
+    expect(rig.paymentTransactions.rows[0]?.reviewRequiredAt).toBeNull();
   });
 
   it('propagates an unexpected transition failure', async () => {

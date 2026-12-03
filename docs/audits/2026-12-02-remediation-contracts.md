@@ -371,6 +371,13 @@ settled → partially_refunded → refunded`; `initiated|authorized → failed|c
   or from a driver who was assigned at settlement and later dropped the order). Promo redemptions are released for
   `canceled`, `rejected`, `payment_failed`, `dispatch_failed`. All idempotent; a workers sweeper
   (every 15 min) backstops missed events.
+- `VENDOR_ACCEPT` is refused with `409 ORDER_PAYMENT_PENDING` while the order has an Aeropay
+  payment row Aeropay has not accepted: `initiated` with the `pending:` checkout placeholder ref
+  (charge in flight or never attempted), or `failed` / `canceled`. The check runs under the order
+  row lock in `OrdersRepository.applyTransitionDetailed`, and `listForDispensaryQueue` leaves such
+  `placed` orders off the vendor queue. Clients show it as "payment is still processing, try
+  again". If a checkout decline still finds the order past `placed`, the payment is flagged
+  `payment_failed_after_accept` with the same ALERT line as the webhook path.
 - `payment_transactions.review_required_at` / `review_reason` (0031) flag payments needing ops
   review (`payment_failed_after_accept`, `payment_failed_after_settle`,
   `settlement_amount_mismatch`, `automatic_refund_rejected`), and the API or workers log an
