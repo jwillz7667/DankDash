@@ -10,6 +10,7 @@ import {
   PayoutsRepository,
   claimUnpaidEntriesForPayout,
   stableUuid,
+  truncateIncludingAppendOnly,
 } from '@dankdash/db';
 import { PaymentError } from '@dankdash/types';
 import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
@@ -47,7 +48,8 @@ function buildService(): DriverCashoutService {
 
 async function resetDriverMoney(): Promise<void> {
   const pool = getPool();
-  await pool.sql.unsafe(
+  await truncateIncludingAppendOnly(
+    pool.sql,
     'TRUNCATE TABLE payout_ledger_allocations, payouts, ledger_entries RESTART IDENTITY CASCADE',
   );
   await new LedgerEntriesRepository(pool.db).recordTransaction([

@@ -29,6 +29,7 @@ import {
   retryPendingRefund,
   reverseFailedOrderPayment,
   stableUuid,
+  truncateIncludingAppendOnly,
   type FailedOrderReversalCursor,
   type PaymentReversalGateway,
 } from '../../src/index.js';
@@ -175,7 +176,8 @@ describe('payments remediation — integration', () => {
   }, 120_000);
 
   beforeEach(async () => {
-    await getPool().sql.unsafe(
+    await truncateIncludingAppendOnly(
+      getPool().sql,
       'TRUNCATE TABLE refunds, payout_ledger_allocations, payouts, ledger_entries, payment_transactions CASCADE',
     );
   });

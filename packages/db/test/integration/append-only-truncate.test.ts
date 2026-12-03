@@ -21,7 +21,10 @@ describe('append-only TRUNCATE guard', () => {
 
   it.each(APPEND_ONLY)('rejects TRUNCATE %s', async (table) => {
     const pool = getPool();
-    await expect(pool.sql.unsafe(`TRUNCATE TABLE "${table}"`)).rejects.toThrow(
+    // CASCADE: ledger_entries is the target of payout_ledger_allocations'
+    // FK (0031), and a plain TRUNCATE would fail on that FK before the guard
+    // trigger ran. CASCADE gets past the FK check so the guard is what refuses.
+    await expect(pool.sql.unsafe(`TRUNCATE TABLE "${table}" CASCADE`)).rejects.toThrow(
       /append-only; TRUNCATE is not permitted/,
     );
   });
