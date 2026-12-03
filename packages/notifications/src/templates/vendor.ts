@@ -83,3 +83,31 @@ export const vendorMetrcReportFailedTemplate: Template<'vendor.metrc.report_fail
     },
   ];
 };
+
+/** Most orders a digest lists before summarising the rest as a count. */
+const DIGEST_LIST_LIMIT = 20;
+
+/**
+ * One email covering several unreported sales at one dispensary (audit
+ * H-9): a backlog (or the first deploy, which escalates every pre-existing
+ * failed row) must not send one email per order.
+ */
+export const vendorMetrcReportFailedDigestTemplate: Template<
+  'vendor.metrc.report_failed_digest'
+> = (payload) => {
+  const listed = payload.orders.slice(0, DIGEST_LIST_LIMIT);
+  const lines = listed
+    .map((o) => `  - order ${formatOrderShort(o.shortCode)}: ${o.reason}`)
+    .join('\n');
+  const more = payload.failedCount - listed.length;
+  const moreLine = more > 0 ? `\n  - and ${String(more)} more` : '';
+  const subject = `Action needed: ${String(payload.failedCount)} Metrc receipts for ${payload.dispensaryName} were not accepted`;
+  const text = `DankDash could not report ${String(payload.failedCount)} sale(s) at ${payload.dispensaryName} to Metrc.\n\n${lines}${moreLine}\n\nThese sales are not yet on the state's books. Please record the receipts in Metrc manually or contact DankDash support so we can fix the cause and resubmit them. Unreported sales can result in audit findings.\n\n— DankDash Compliance`;
+  return [
+    {
+      channel: 'email',
+      subject,
+      text,
+    },
+  ];
+};

@@ -143,6 +143,13 @@ export interface TemplatePayloads {
     readonly shortCode: string;
     readonly reason: string;
   };
+  'vendor.metrc.report_failed_digest': {
+    readonly dispensaryName: string;
+    /** Every unescalated failure in this batch, including ones not listed. */
+    readonly failedCount: number;
+    /** The failures to list; the template shows at most the first 20. */
+    readonly orders: ReadonlyArray<{ readonly shortCode: string; readonly reason: string }>;
+  };
   // Order dispute / support loop.
   'dispute.opened': {
     readonly orderId: string;

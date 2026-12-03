@@ -33,5 +33,6 @@ export {
 export {
   vendorMetrcReconciliationDiscrepancyTemplate,
   vendorMetrcReportFailedTemplate,
+  vendorMetrcReportFailedDigestTemplate,
   vendorPayoutCompletedTemplate,
 } from './vendor.js';

@@ -160,6 +160,15 @@ describe('TEMPLATES registry', () => {
           shortCode: SHORT_CODE,
           reason: '[422] Metrc returned status 422',
         }),
+      'vendor.metrc.report_failed_digest': () =>
+        renderTemplate('vendor.metrc.report_failed_digest', {
+          dispensaryName: 'Green Roots',
+          failedCount: 2,
+          orders: [
+            { shortCode: SHORT_CODE, reason: '[422] bad tag' },
+            { shortCode: 'XYZ999', reason: 'timeout' },
+          ],
+        }),
       'dispute.opened': () =>
         renderTemplate('dispute.opened', {
           orderId: ORDER_ID,
@@ -723,6 +732,25 @@ describe('vendor.metrc.report_failed', () => {
     expect(email.subject).toContain('#01935F3D');
     expect(email.text).toContain('[422] bad tag');
     expect(email.text).toContain('Green Roots');
+  });
+});
+
+describe('vendor.metrc.report_failed_digest (audit H-9)', () => {
+  it('lists up to 20 orders and summarises the rest as a count', () => {
+    const orders = Array.from({ length: 25 }, (_, i) => ({
+      shortCode: `S${String(i).padStart(4, '0')}`,
+      reason: `reason-${String(i)}`,
+    }));
+    const [email] = renderTemplate('vendor.metrc.report_failed_digest', {
+      dispensaryName: 'Green Roots',
+      failedCount: 30,
+      orders,
+    });
+    if (email?.channel !== 'email') throw new TypeError('expected email');
+    expect(email.subject).toContain('30 Metrc receipts');
+    expect(email.text).toContain('reason-19');
+    expect(email.text).not.toContain('reason-20');
+    expect(email.text).toContain('and 10 more');
   });
 });
 
