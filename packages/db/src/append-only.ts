@@ -15,6 +15,15 @@ import { type Database } from './client.js';
 export const APPEND_ONLY_TRUNCATE_GUC = 'dankdash.allow_append_only_truncate';
 
 const ALLOW_SQL = `SELECT set_config('${APPEND_ONLY_TRUNCATE_GUC}', 'on', true)`;
+/**
+ * Switch the escape hatch back off after the statement. Needed when the
+ * helper runs inside an outer transaction: the nested `transaction` call is
+ * then a SAVEPOINT, and a transaction-local `set_config` survives RELEASE
+ * SAVEPOINT, so without this the hatch would stay open for the rest of the
+ * caller's transaction. (On error the savepoint rolls back, which reverts
+ * the setting by itself.)
+ */
+const RESET_SQL = `SELECT set_config('${APPEND_ONLY_TRUNCATE_GUC}', 'off', true)`;
 
 /**
  * Run a raw TRUNCATE statement (postgres-js handle) inside a transaction that
@@ -24,13 +33,15 @@ export async function truncateIncludingAppendOnly(sql: Sql, statement: string): 
   await sql.begin(async (tx) => {
     await tx.unsafe(ALLOW_SQL);
     await tx.unsafe(statement);
+    await tx.unsafe(RESET_SQL);
   });
 }
 
 /**
  * Drizzle-handle variant used by the seed. When `db` is already a
- * transaction the nested `transaction` call becomes a savepoint and the
- * transaction-local setting still applies.
+ * transaction the nested `transaction` call becomes a savepoint; the hatch
+ * is switched off again before the savepoint is released, so it covers only
+ * `statement` and never the rest of the caller's transaction.
  */
 export async function truncateIncludingAppendOnlyDb(
   db: Database,
@@ -39,5 +50,6 @@ export async function truncateIncludingAppendOnlyDb(
   await db.transaction(async (tx) => {
     await tx.execute(drizzleSql.raw(ALLOW_SQL));
     await tx.execute(drizzleSql.raw(statement));
+    await tx.execute(drizzleSql.raw(RESET_SQL));
   });
 }

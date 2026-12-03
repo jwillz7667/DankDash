@@ -4,7 +4,12 @@
  * seed/test escape hatch. UPDATE/DELETE stay blocked regardless.
  */
 import { beforeAll, describe, expect, it } from 'vitest';
-import { PartitionsRepository, truncateIncludingAppendOnly } from '../../src/index.js';
+import { sql } from 'drizzle-orm';
+import {
+  PartitionsRepository,
+  truncateIncludingAppendOnly,
+  truncateIncludingAppendOnlyDb,
+} from '../../src/index.js';
 import { getPool, seedDefault } from '../setup.js';
 
 const APPEND_ONLY = ['order_events', 'order_status_history', 'audit_log', 'ledger_entries'];
@@ -45,6 +50,31 @@ describe('append-only TRUNCATE guard', () => {
     const pool = getPool();
     await truncateIncludingAppendOnly(pool.sql, 'TRUNCATE TABLE audit_log');
     await expect(pool.sql.unsafe('TRUNCATE TABLE audit_log')).rejects.toThrow(/append-only/);
+  });
+
+  it('closes the escape hatch when called inside an outer transaction', async () => {
+    const pool = getPool();
+    const settingAfter = await pool.db.transaction(async (outer) => {
+      // Nested: the helper's transaction becomes a SAVEPOINT of `outer`.
+      await truncateIncludingAppendOnlyDb(outer, 'TRUNCATE TABLE audit_log');
+      const rows = await outer.execute<{ v: string | null }>(
+        sql`SELECT current_setting('dankdash.allow_append_only_truncate', true) AS v`,
+      );
+      // A later TRUNCATE in the same outer transaction is still refused
+      // (drizzle wraps the driver error; the guard's message is the cause).
+      const refused = await outer
+        .transaction(async (sp) => {
+          await sp.execute(sql.raw('TRUNCATE TABLE audit_log'));
+        })
+        .then(
+          () => null,
+          (err: unknown) => err,
+        );
+      const cause = refused instanceof Error ? refused.cause : undefined;
+      expect(cause instanceof Error ? cause.message : String(refused)).toMatch(/append-only/);
+      return rows[0]?.v ?? null;
+    });
+    expect(settingAfter).not.toBe('on');
   });
 
   it('attaches the guard to partitions created by a later rollover', async () => {
