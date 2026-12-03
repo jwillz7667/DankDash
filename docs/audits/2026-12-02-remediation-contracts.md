@@ -81,16 +81,28 @@ changed shape; these are new headers and error codes clients should handle.
 
 - `POST /v1/carts/:id/checkout` accepts an optional `Idempotency-Key` header (1-255 printable
   ASCII, scoped to the caller). checkout-web and iOS should send a fresh key per checkout attempt
-  and reuse it on retries. A retry returns the original order (201) or its payment failure (402);
-  reusing a key with a different address or tip is `422 IDEMPOTENCY_KEY_REUSED`; a malformed key
-  is `422 IDEMPOTENCY_KEY_INVALID`.
+  and reuse it on retries. A retry returns the original order (201) or the same failure the first
+  attempt produced (402, 502 or 409 below); reusing a key with a different cart, address or tip is
+  `422 IDEMPOTENCY_KEY_REUSED`; a malformed key is `422 IDEMPOTENCY_KEY_INVALID`.
 - A declined charge is `402 PAYMENT_DECLINED` with `details.orderId`; the order exists in
-  `payment_failed` and the cart is gone. An unknown charge outcome is `502`; the order is also
-  moved to `payment_failed`.
+  `payment_failed`, its stock is back on the shelf, and the cart is gone. An unknown charge outcome
+  is `502` (and replays as `502`); the order is also moved to `payment_failed` with its stock
+  restored. If Aeropay did create that payment, its `payment.*` webhooks match the row by
+  `order_ref` and the payment is canceled (unsettled) or refunded in full (settled); the payment
+  row ends `canceled` / `refunded` with the real Aeropay id.
+- `409 ORDER_NOT_PAYABLE` (`details.orderId`, `details.status`): the checkout's order stopped being
+  `placed` (e.g. canceled) before its charge ran, typically on a retry that resumes a charge a
+  crashed first attempt never made. Nothing is charged.
+- Stock restore on `payment_failed`: checkout restores it in the failing transaction through the
+  shared `order_inventory_restorations` ledger (0036 creates it `IF NOT EXISTS` with the identical
+  shape, like 0029 / 0030, and its down migration does not drop it). With order-events' in-transition
+  hook merged, that hook restores first and checkout's call is a no-op; neither path can
+  double-restock.
 - New checkout / cart errors: `409 DISPENSARY_NOT_ACCEPTING_ORDERS`, `409 LISTING_UNAVAILABLE`,
   `409 PRODUCT_UNAVAILABLE`, `422 COMPLIANCE_PRODUCT_INVALID` with
   `details.reason = 'METRC_PACKAGE_TAG_MISSING'`, `422 ADDRESS_NOT_VALIDATED`,
-  `422 ADDRESS_REGION_NOT_SERVED`. Cart create/add apply the dispensary/listing/product gates too.
+  `422 ADDRESS_REGION_NOT_SERVED`. Cart create/add, and a cart line PATCH that raises a quantity,
+  apply the dispensary/listing/product gates too (lowering or removing a line is always allowed).
 - Every cart-id route answers `410 CART_EXPIRED` once `expiresAt` has passed; the client starts
   over with `POST /v1/carts`, which returns a fresh empty cart.
 - `POST/PATCH /v1/addresses` geocode server-side and may answer `422` with
@@ -99,7 +111,10 @@ changed shape; these are new headers and error codes clients should handle.
   than `GEOCODING_MAX_DRIFT_METERS` from the street address). The stored `location` is the
   server's geocode. Addresses saved before this change have `isValidated: false` and fail
   checkout with `ADDRESS_NOT_VALIDATED` until any PATCH re-validates them; iOS should prompt the
-  customer to re-confirm such an address.
+  customer to re-confirm such an address. A Google result flagged `partial_match`, or a
+  `GEOMETRIC_CENTER` without a street number, counts as `ADDRESS_IMPRECISE`. A PATCH that keeps
+  losing to concurrent edits of the same address answers `409 ADDRESS_CONCURRENT_UPDATE`; reload
+  and retry.
 
 ## Push tokens (owner: metrc-workers server side; ios client side)
 
