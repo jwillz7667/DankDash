@@ -7,9 +7,9 @@
  *
  * Direct-to-R2 (rather than proxying bytes through the API) keeps large image
  * payloads off the Node event loop and the API's request-size limits, and the
- * presigned URL signs the content type (and the exact length when declared)
- * so the browser cannot upload anything other than the image it declared;
- * the size ceiling is re-verified server-side when the key is bound.
+ * presigned URL signs the content type and the exact declared length, so the
+ * browser cannot upload anything other than the image it declared; the size
+ * ceiling is re-verified server-side when the key is bound.
  *
  * The accepted content types are deliberately a closed enum — the policy pins
  * `Content-Type`, and the service maps each to a fixed extension so the stored
@@ -24,16 +24,16 @@ import { UPLOADABLE_IMAGE_CONTENT_TYPES } from '../../../storage/uploaded-image-
 export { UPLOADABLE_IMAGE_CONTENT_TYPES };
 
 /**
- * `contentLength` is the exact byte size the client will PUT. Optional for
- * backward compatibility with clients that predate it; when present it is
- * signed into the presigned URL so R2 refuses any other body size. Either way
- * the bind step HEADs the object and rejects (and deletes) anything over
- * {@link MAX_IMAGE_BYTES}.
+ * `contentLength` is the exact byte size the client will PUT (`file.size` in a
+ * browser). Required: it is signed into the presigned URL so R2 refuses any
+ * other body size, which is the only server-side bound on an upload that is
+ * never bound to a row (audit L-16). The bind step also HEADs the object and
+ * rejects anything over {@link MAX_IMAGE_BYTES}.
  */
 export const ImageUploadRequestSchema = z
   .object({
     contentType: z.enum(UPLOADABLE_IMAGE_CONTENT_TYPES),
-    contentLength: z.number().int().positive().max(MAX_IMAGE_BYTES).optional(),
+    contentLength: z.number().int().positive().max(MAX_IMAGE_BYTES),
   })
   .strict();
 

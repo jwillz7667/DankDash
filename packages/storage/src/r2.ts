@@ -94,6 +94,8 @@ export interface ObjectHead {
   readonly contentLength: number;
   /** Stored `Content-Type`, or null when R2 reports none. */
   readonly contentType: string | null;
+  /** When the object was last written, or null when R2 reports none. */
+  readonly lastModified: Date | null;
 }
 
 export interface PresignUploadOptions {
@@ -355,9 +357,10 @@ export class R2Storage {
   }
 
   /**
-   * HEAD a stored object. Returns its size and content type, or null when the
-   * object does not exist. Binding paths use this to verify an uploaded
-   * object before persisting its key (size ceiling, existence).
+   * HEAD a stored object. Returns its size, content type and last-modified
+   * time, or null when the object does not exist. Binding paths use this to
+   * verify an uploaded object before persisting its key (size ceiling,
+   * existence, whether it is a fresh upload).
    */
   async headObject(key: string): Promise<ObjectHead | null> {
     this.assertKey(key);
@@ -375,7 +378,11 @@ export class R2Storage {
         key,
       });
     }
-    return { contentLength: out.ContentLength, contentType: out.ContentType ?? null };
+    return {
+      contentLength: out.ContentLength,
+      contentType: out.ContentType ?? null,
+      lastModified: out.LastModified ?? null,
+    };
   }
 
   async objectExists(key: string): Promise<boolean> {

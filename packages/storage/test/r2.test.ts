@@ -335,11 +335,15 @@ describe('R2Storage', () => {
 
   describe('headObject', () => {
     it('returns size and content type of a stored object', async () => {
-      s3Mock.on(HeadObjectCommand).resolves({ ContentLength: 4321, ContentType: 'image/png' });
+      const lastModified = new Date('2026-12-01T10:00:00.000Z');
+      s3Mock
+        .on(HeadObjectCommand)
+        .resolves({ ContentLength: 4321, ContentType: 'image/png', LastModified: lastModified });
       const storage = new R2Storage(baseConfig);
       await expect(storage.headObject('uploads/abc.png')).resolves.toEqual({
         contentLength: 4321,
         contentType: 'image/png',
+        lastModified,
       });
     });
 
@@ -349,6 +353,7 @@ describe('R2Storage', () => {
       await expect(storage.headObject('uploads/abc.png')).resolves.toEqual({
         contentLength: 10,
         contentType: null,
+        lastModified: null,
       });
     });
 

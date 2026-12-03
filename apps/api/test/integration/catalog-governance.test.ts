@@ -65,15 +65,12 @@ describe('catalog governance', () => {
     return res.json<MenuBody>();
   }
 
-  async function mintListingUpload(contentLength?: number): Promise<string> {
+  async function mintListingUpload(contentLength: number): Promise<string> {
     const res = await app.inject({
       method: 'POST',
       url: '/v1/vendor/listings/image-uploads',
       headers: ownerHeaders,
-      payload: {
-        contentType: 'image/jpeg',
-        ...(contentLength !== undefined ? { contentLength } : {}),
-      },
+      payload: { contentType: 'image/jpeg', contentLength },
     });
     expect(res.statusCode).toBe(201);
     return res.json<{ objectKey: string }>().objectKey;
@@ -114,7 +111,7 @@ describe('catalog governance', () => {
       });
       expect(res.statusCode).toBe(422);
 
-      const good = await mintListingUpload();
+      const good = await mintListingUpload(2048);
       store.put(good, 2048, 'image/jpeg');
       res = await app.inject({
         method: 'PATCH',
@@ -134,6 +131,24 @@ describe('catalog governance', () => {
         payload: { contentType: 'image/jpeg', contentLength: MAX_IMAGE_BYTES + 1 },
       });
       expect(res.statusCode).toBe(422);
+    });
+
+    it('refuses to mint a ticket without a declared length to sign', async () => {
+      const presigned = store.presignCalls.length;
+      for (const url of [
+        '/v1/vendor/listings/image-uploads',
+        '/v1/vendor/products/image-uploads',
+        '/v1/vendor/settings/image-uploads',
+      ]) {
+        const res = await app.inject({
+          method: 'POST',
+          url,
+          headers: ownerHeaders,
+          payload: { contentType: 'image/jpeg' },
+        });
+        expect(res.statusCode).toBe(422);
+      }
+      expect(store.presignCalls).toHaveLength(presigned);
     });
   });
 

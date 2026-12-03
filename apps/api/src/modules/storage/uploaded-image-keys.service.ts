@@ -3,8 +3,9 @@
  *
  *   createUploadTicket — mints a strict-shape key under the caller's own
  *                        dispensary and family, and presigns a PUT that signs
- *                        Content-Type (and Content-Length when the client
- *                        declares it).
+ *                        Content-Type and the exact Content-Length the client
+ *                        declared (required, at most MAX_IMAGE_BYTES), valid
+ *                        for UPLOAD_TICKET_TTL_SEC.
  *   assertBindable     — gate for every PATCH/POST that persists image keys.
  *                        Keys already on the baseline row (the persisted row,
  *                        or a fork's shared source) pass untouched. Every NEW
@@ -12,12 +13,23 @@
  *                        caller's dispensary and an allowed family, and
  *                        (2) exist in R2 with a size at or under the ceiling
  *                        and the content type its extension implies. An
- *                        oversized or mistyped object is deleted before the
- *                        422 so it cannot be served later.
+ *                        oversized or mistyped object written within the
+ *                        ticket window is deleted before the 422 so it cannot
+ *                        be served later; an older one is only refused (see
+ *                        assertUploadedObjectAcceptable).
  *
- * A presigned PUT cannot carry a content-length-range policy, so the HEAD at
- * bind time is the server-side size enforcement; signing an exact declared
- * length is the earlier, cheaper layer.
+ * Size enforcement layers. A presigned PUT cannot carry a content-length-range
+ * policy, so the ticket signs the exact declared length: R2 refuses any other
+ * body size, which bounds every object a ticket can create, bound or not, to
+ * MAX_IMAGE_BYTES. The HEAD at bind time re-checks the stored object.
+ *
+ * Accepted limitation: the presigned URL stays usable until it expires, also
+ * after the key was bound. Within that window the holder can PUT again to the
+ * same key, but only a body of the same signed length and Content-Type, so a
+ * bound object can be swapped for another image of the same size and type,
+ * never for an oversized or non-image object. The short ticket TTL bounds the
+ * window. Each unbound ticket can leave at most one MAX_IMAGE_BYTES object;
+ * ticket minting is rate limited with the rest of the vendor API.
  */
 import { R2Storage, type ObjectHead } from '@dankdash/storage';
 import { ValidationError } from '@dankdash/types';
@@ -33,6 +45,21 @@ import {
 } from './dispensary-image-keys.js';
 
 export const UPLOADABLE_IMAGE_CONTENT_TYPES = ['image/jpeg', 'image/png', 'image/webp'] as const;
+
+/**
+ * Lifetime of an upload ticket's presigned PUT. Short, because the URL can
+ * be replayed until it lapses (see the module comment); long enough for a
+ * MAX_IMAGE_BYTES upload on a slow connection.
+ */
+export const UPLOAD_TICKET_TTL_SEC = 120;
+
+/**
+ * An object written at most this long ago can only have come from a ticket
+ * that is still (or was just) live, so it is not yet referenced by any row
+ * other than through the bind in progress. Ticket TTL plus clock-skew slack
+ * between R2 and the API host.
+ */
+const FRESH_UPLOAD_WINDOW_MS = (UPLOAD_TICKET_TTL_SEC + 60) * 1000;
 export type UploadableImageContentType = (typeof UPLOADABLE_IMAGE_CONTENT_TYPES)[number];
 
 // `Partial` so the lookup is typed `| undefined` and the runtime guard in
@@ -72,7 +99,7 @@ export class UploadedImageKeysService {
     family: ImageKeyFamily,
     body: {
       readonly contentType: UploadableImageContentType;
-      readonly contentLength?: number | undefined;
+      readonly contentLength: number;
     },
   ): Promise<ImageUploadTicket> {
     const extension = CONTENT_TYPE_EXTENSIONS[body.contentType];
@@ -86,7 +113,8 @@ export class UploadedImageKeysService {
       key: objectKey,
       contentType: body.contentType,
       contentLengthMax: MAX_IMAGE_BYTES,
-      ...(body.contentLength !== undefined ? { contentLength: body.contentLength } : {}),
+      contentLength: body.contentLength,
+      expiresInSec: UPLOAD_TICKET_TTL_SEC,
     });
     return {
       uploadUrl: presigned.url,
@@ -139,11 +167,15 @@ export class UploadedImageKeysService {
     const mistyped = head.contentType !== expectedType;
     if (!oversized && !mistyped) return;
 
-    await this.discard(key);
+    // Delete only an object fresh from a current ticket. An older object may
+    // already be bound to another row (for example a legacy upload from
+    // before Content-Type was signed, reused here on a second row); deleting
+    // it would break that row's image, so it is refused but left in place.
+    if (isFreshUpload(head)) await this.discard(key);
     throw new ValidationError(
       oversized
         ? `${input.field} references an image larger than ${MAX_IMAGE_BYTES} bytes`
-        : `${input.field} references an object that is not a ${expectedType ?? 'valid'} image`,
+        : `${input.field} references an object not stored as ${expectedType ?? 'a supported image type'}`,
       {
         dispensaryId: input.dispensaryId,
         field: input.field,
@@ -155,7 +187,7 @@ export class UploadedImageKeysService {
   }
 
   /**
-   * Remove a rejected upload so it can never be bound or served. A failed
+   * Remove a rejected fresh upload so it can never be bound or served. A failed
    * delete is logged and does not mask the 422: the key is still refused, and
    * the object is unreachable through any persisted row.
    */
@@ -166,4 +198,9 @@ export class UploadedImageKeysService {
       this.log.warn({ key, err }, 'failed to delete rejected image upload');
     }
   }
+}
+
+function isFreshUpload(head: ObjectHead): boolean {
+  if (head.lastModified === null) return false;
+  return Date.now() - head.lastModified.getTime() <= FRESH_UPLOAD_WINDOW_MS;
 }

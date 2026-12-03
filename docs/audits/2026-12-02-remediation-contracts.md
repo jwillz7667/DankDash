@@ -109,21 +109,28 @@ Privileged roles = `manager`, `owner`, `admin`, `superadmin` (budtender, custome
 ## Vendor images and catalog governance (owner: catalog-governance; consumer: portal)
 
 Added by catalog-governance (L-10, L-11, L-12, L-14, L-16). All changes are additive or tighten
-validation; no existing request shape changes.
+validation. One request shape changes: `contentLength` on image-upload tickets is required.
 
-- `POST /v1/vendor/{listings,products,settings}/image-uploads` body adds optional
-  `contentLength` (integer bytes, 1..5 MiB). When sent it is signed into the presigned PUT, so
-  the browser must PUT exactly that many bytes (`file.size`). The portal should send it.
-  Response unchanged; `headers` still carries only `Content-Type` (browsers set
-  `Content-Length` themselves).
+- `POST /v1/vendor/{listings,products,settings}/image-uploads` body is
+  `{ contentType, contentLength }`; `contentLength` (integer bytes, 1..5 MiB) is **required**
+  (422 without it). It is signed into the presigned PUT, so the browser must PUT exactly that
+  many bytes. **Portal action required (portal-web):** pass `file.size` as `contentLength`
+  through `request{Listing,Product,Brand}ImageUpload` and their server actions; until then
+  portal image uploads get 422. Without a signed length an upload that is never bound could
+  be any size (L-16). Response unchanged; `headers` still carries only `Content-Type`
+  (browsers set `Content-Length` themselves). The presigned URL lives 120 s (`expiresAt`);
+  re-request the ticket if the upload stalls. Until it expires the URL can re-PUT the same key,
+  but only a body of the same length and type.
 - Image keys are `dispensaries/<dispensaryId>/<brand|listings|products>/<uuidv7>.<jpg|png|webp>`.
   On PATCH/POST, every key not already on the row must match that shape for the caller's own
   dispensary (listings: `listings` family only; products and brand: any family) and must be an
   uploaded object of at most 5 MiB with the matching content type, else 422 (an oversized or
-  mistyped object is deleted). Keys already persisted on the row are accepted unchanged.
+  mistyped object written within the last few minutes is deleted; an older one, which another
+  row may reference, is refused and left in place). Keys already persisted on the row are accepted unchanged.
 - Vendor product forks: a fork keeps its source's `productType`, `thcMgPerUnit`,
   `cbdMgPerUnit`, `weightGramsPerUnit`, `servingCount`, `thcMgPerServing`; a vendor patch that
-  changes them is 422 (equal decimal values are accepted). A fork whose source was taken down
+  changes them is 422. Equal values are accepted but never written: the fork keeps whatever the
+  source holds, including an admin correction that lands concurrently. A fork whose source was taken down
   cannot be re-activated (422). Admin corrections and takedowns on the source cascade to forks.
 - `GET /v1/admin/products?ownership=all|shared|vendor&dispensaryId=&includeDeleted=&limit=&offset=`
   → 200 `{ products: [ProductResponse without labResults + createdByDispensaryId,

@@ -19,9 +19,17 @@ export class InMemoryImageStore {
 
   constructor(private readonly expiresAt: Date = new Date('2026-06-07T12:05:00.000Z')) {}
 
-  /** Record an uploaded object, as if the browser PUT had succeeded. */
-  put(key: string, contentLength: number, contentType: string | null): void {
-    this.objects.set(key, { contentLength, contentType });
+  /**
+   * Record an uploaded object, as if the browser PUT had succeeded. Written
+   * now unless `lastModified` says otherwise (a legacy object).
+   */
+  put(
+    key: string,
+    contentLength: number,
+    contentType: string | null,
+    lastModified: Date | null = new Date(),
+  ): void {
+    this.objects.set(key, { contentLength, contentType, lastModified });
   }
 
   presignUpload(opts: PresignUploadOptions): Promise<PresignedUpload> {

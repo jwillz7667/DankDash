@@ -10,7 +10,8 @@ import { VendorListingUploadsService } from '../listings/vendor/vendor-listing-u
 import { VendorSettingsUploadsService } from '../settings/vendor/vendor-settings-uploads.service.js';
 import { MAX_IMAGE_BYTES, parseDispensaryImageKey } from './dispensary-image-keys.js';
 import { InMemoryImageStore } from './in-memory-image-store.js';
-import { UploadedImageKeysService } from './uploaded-image-keys.service.js';
+import { UPLOAD_TICKET_TTL_SEC, UploadedImageKeysService } from './uploaded-image-keys.service.js';
+import { ImageUploadRequestSchema } from '../listings/vendor/dto/image-upload.dto.js';
 import type { ImageUploadRequest } from '../listings/vendor/dto/image-upload.dto.js';
 import type { VendorContext } from '../listings/vendor/vendor-context.types.js';
 
@@ -47,6 +48,7 @@ describe('UploadedImageKeysService.createUploadTicket', () => {
       contentType: 'image/png',
       contentLengthMax: MAX_IMAGE_BYTES,
       contentLength: 1234,
+      expiresInSec: UPLOAD_TICKET_TTL_SEC,
     });
     expect(ticket.method).toBe('PUT');
     expect(ticket.expiresAt).toBe('2026-06-07T12:05:00.000Z');
@@ -55,10 +57,33 @@ describe('UploadedImageKeysService.createUploadTicket', () => {
     }).not.toThrow();
   });
 
-  it('omits contentLength when the client does not declare it', async () => {
+  it('requires a declared content length within the ceiling (audit L-16)', () => {
+    // Without a signed length a ticket could leave an unbounded object that is
+    // never bound, so the request is refused before anything is signed.
+    expect(ImageUploadRequestSchema.safeParse({ contentType: 'image/jpeg' }).success).toBe(false);
+    expect(
+      ImageUploadRequestSchema.safeParse({
+        contentType: 'image/jpeg',
+        contentLength: MAX_IMAGE_BYTES + 1,
+      }).success,
+    ).toBe(false);
+    expect(
+      ImageUploadRequestSchema.safeParse({ contentType: 'image/jpeg', contentLength: 1 }).success,
+    ).toBe(true);
+  });
+
+  it('keeps the replay window short: the URL is only good for the ticket TTL', async () => {
+    // Accepted limitation, pinned here: until it expires the presigned URL can
+    // re-PUT the key, also after bind. Signing the exact length and type means
+    // such a re-PUT can only store another image of the same size and type.
     const { store, images } = rig();
-    await images.createUploadTicket(DISP, 'brand', { contentType: 'image/jpeg' });
-    expect(store.presignCalls[0]).not.toHaveProperty('contentLength');
+    await images.createUploadTicket(DISP, 'brand', { contentType: 'image/jpeg', contentLength: 9 });
+    expect(UPLOAD_TICKET_TTL_SEC).toBeLessThanOrEqual(120);
+    expect(store.presignCalls[0]).toMatchObject({
+      contentType: 'image/jpeg',
+      contentLength: 9,
+      expiresInSec: UPLOAD_TICKET_TTL_SEC,
+    });
   });
 
   it('rejects a content type that slipped past the DTO enum', async () => {
@@ -66,6 +91,7 @@ describe('UploadedImageKeysService.createUploadTicket', () => {
     await expect(
       images.createUploadTicket(DISP, 'brand', {
         contentType: 'image/gif',
+        contentLength: 10,
       } as unknown as ImageUploadRequest),
     ).rejects.toBeInstanceOf(ValidationError);
   });
@@ -155,6 +181,36 @@ describe('UploadedImageKeysService.assertBindable', () => {
       }),
     ).rejects.toBeInstanceOf(ValidationError);
     expect(store.deleted).toEqual([key]);
+  });
+
+  it('refuses but never deletes an older object, which another row may reference (L-10)', async () => {
+    const { store, images } = rig();
+    // A legacy upload from before Content-Type was signed, already bound to a
+    // listing, re-used by the vendor on a second row.
+    const longAgo = new Date(Date.now() - (UPLOAD_TICKET_TTL_SEC + 3600) * 1000);
+    store.put(key, 10, 'application/octet-stream', longAgo);
+    await expect(
+      images.assertBindable({
+        dispensaryId: DISP,
+        field: 'imageKeys',
+        keys: [key],
+        families: ['listings'],
+      }),
+    ).rejects.toThrow(/not stored as image\/jpeg/u);
+    expect(store.deleted).toEqual([]);
+    expect(await store.headObject(key)).not.toBeNull();
+
+    // No last-modified time reported: not provably fresh, so also kept.
+    store.put(key, MAX_IMAGE_BYTES + 1, 'image/jpeg', null);
+    await expect(
+      images.assertBindable({
+        dispensaryId: DISP,
+        field: 'imageKeys',
+        keys: [key],
+        families: ['listings'],
+      }),
+    ).rejects.toThrow(/larger than/u);
+    expect(store.deleted).toEqual([]);
   });
 
   it('still rejects when deleting the bad upload fails', async () => {
