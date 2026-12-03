@@ -30,6 +30,7 @@ export type MetrcReportOutcome =
 export type MetrcDiscrepancyKind =
   | 'missing_upstream'
   | 'unexpected_upstream'
+  | 'failed_but_present_upstream'
   | 'receipt_id_mismatch'
   | 'duplicate_upstream';
 

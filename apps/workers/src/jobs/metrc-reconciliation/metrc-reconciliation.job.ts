@@ -8,7 +8,11 @@
  *      `disputed` with `delivered_at`) that has no metrc_transactions row
  *      gets one, through the same idempotent enqueue the API listener
  *      uses. A row created here means the post-commit listener missed the
- *      order; it is logged at error level and counted.
+ *      order; it is logged at error level and counted. Only sales
+ *      delivered within `backfillMaxAgeHours` are enqueued for reporting;
+ *      older ones (history from before Metrc was enabled, a long outage)
+ *      get a `failed` row held for manual review, which the escalation
+ *      path emails, instead of being POSTed to the state automatically.
  *
  *   1. For every active dispensary with a provisioned Metrc key, list the
  *      receipts Metrc modified in the window, both `active` and `inactive`
@@ -24,7 +28,15 @@
  *   3. Discrepancies:
  *        - `missing_upstream`: a `reported` row older than
  *          `discrepancyAfterHours` with no receipt.
- *        - `unexpected_upstream`: a receipt no row consumed or holds.
+ *        - `unexpected_upstream`: a receipt no row consumed or holds and
+ *          whose ExternalReceiptNumber names no order we have a row for.
+ *        - `failed_but_present_upstream`: a receipt names an order whose
+ *          row went terminal `failed` (or is pending with no ambiguous
+ *          attempt outstanding): Metrc has the sale but our record says
+ *          it was never reported. Needs a human to correct the row.
+ *      A receipt naming a pending row with an ambiguous attempt
+ *      outstanding is left to the reporting job's lookup, and one naming a
+ *      `reported` row outside the window is reconciled to it (audit H-7).
  *        - `receipt_id_mismatch`: a `reconciled` row whose stored receipt
  *          is not the one Metrc now shows for the order.
  *        - `duplicate_upstream`: more than one receipt carries the same
@@ -82,6 +94,18 @@ export const METRC_WINDOW_SKEW_MS = 5 * 60_000;
 /** Upper bound on rows the nightly backfill creates in one run. */
 export const DEFAULT_BACKFILL_LIMIT = 500;
 
+/**
+ * Oldest sale the backfill reports automatically (audit H-8). A missed
+ * enqueue is normally caught by the next nightly run; 72 h also covers a
+ * weekend outage. Anything older is held for manual review.
+ */
+export const DEFAULT_BACKFILL_MAX_AGE_HOURS = 72;
+
+/** failure_reason prefix on rows the backfill held instead of enqueuing. */
+export const BACKFILL_HELD_REASON_PREFIX = 'held for manual review';
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+
 export interface MetrcReconciliationJobDeps {
   readonly metricTransactions: MetrcTransactionsRepository;
   readonly orders: OrdersRepository;
@@ -97,6 +121,8 @@ export interface MetrcReconciliationJobDeps {
   /** Override the 24h slack before flagging as missing upstream. */
   readonly discrepancyAfterHours?: number;
   readonly backfillLimit?: number;
+  /** Override the 72 h automatic-backfill cutoff. */
+  readonly backfillMaxAgeHours?: number;
 }
 
 export interface MetrcReconciliationJobInput {
@@ -120,6 +146,8 @@ export interface MetrcReconciliationDiscrepancy {
 export interface MetrcReconciliationJobSummary {
   /** Rows created by the nightly anti-join backfill. */
   readonly backfilled: number;
+  /** Completed sales older than the cutoff, held as `failed` for manual review. */
+  readonly backfillHeld: number;
   readonly dispensariesProcessed: number;
   readonly dispensariesSkipped: number;
   /** Rows flipped from `reported` → `reconciled` this run. */
@@ -127,6 +155,8 @@ export interface MetrcReconciliationJobSummary {
   /** Rows already `reconciled` that still agree with Metrc — no write. */
   readonly alreadyReconciled: number;
   readonly missingUpstream: number;
+  /** Receipts naming an order whose row says it was never reported. */
+  readonly failedButPresentUpstream: number;
   readonly unexpectedUpstream: number;
   readonly receiptIdMismatches: number;
   readonly duplicateUpstream: number;
@@ -162,7 +192,19 @@ export async function runMetrcReconciliationJob(
     );
   }
 
-  const backfilled = await backfillMissingRows(deps, log);
+  const backfillMaxAgeHours = deps.backfillMaxAgeHours ?? DEFAULT_BACKFILL_MAX_AGE_HOURS;
+  if (!Number.isFinite(backfillMaxAgeHours) || backfillMaxAgeHours <= 0) {
+    throw new ValidationError(
+      `backfillMaxAgeHours must be a positive number, got ${String(backfillMaxAgeHours)}`,
+      { backfillMaxAgeHours },
+    );
+  }
+  const backfillCutoff = new Date(now.getTime() - backfillMaxAgeHours * 60 * 60_000);
+  const { created: backfilled, held: backfillHeld } = await backfillMissingRows(
+    deps,
+    log,
+    backfillCutoff,
+  );
 
   const windowEnd = now;
   const windowStart = new Date(windowEnd.getTime() - windowDays * 24 * 60 * 60_000);
@@ -246,11 +288,13 @@ export async function runMetrcReconciliationJob(
 
   const summary: MetrcReconciliationJobSummary = {
     backfilled,
+    backfillHeld,
     dispensariesProcessed,
     dispensariesSkipped,
     reconciled: totalReconciled,
     alreadyReconciled: totalAlreadyReconciled,
     missingUpstream: count('missing_upstream'),
+    failedButPresentUpstream: count('failed_but_present_upstream'),
     unexpectedUpstream: count('unexpected_upstream'),
     receiptIdMismatches: count('receipt_id_mismatch'),
     duplicateUpstream: count('duplicate_upstream'),
@@ -265,24 +309,52 @@ export async function runMetrcReconciliationJob(
 /**
  * Anti-join backfill (audit H-8). Errors per order are isolated; a failed
  * insert is retried by the next nightly run.
+ *
+ * Sales delivered at or after `cutoff` are enqueued `pending` for the
+ * reporting job. Older ones get a `failed` row instead: the escalation
+ * path emails it for manual review, and the anti-join stops returning the
+ * order, so a long-past sale (possibly already handled out of band) is
+ * never POSTed to the state automatically. An operator who decides to
+ * report it resets the row to `pending`.
  */
-async function backfillMissingRows(deps: MetrcReconciliationJobDeps, log: Logger): Promise<number> {
-  const orderIds = await deps.metricTransactions.listCompletedSalesWithoutRow(
-    deps.backfillLimit ?? DEFAULT_BACKFILL_LIMIT,
-  );
+async function backfillMissingRows(
+  deps: MetrcReconciliationJobDeps,
+  log: Logger,
+  cutoff: Date,
+): Promise<{ readonly created: number; readonly held: number }> {
+  const limit = deps.backfillLimit ?? DEFAULT_BACKFILL_LIMIT;
+  const recent = await deps.metricTransactions.listCompletedSalesWithoutRow(limit, {
+    deliveredAtOrAfter: cutoff,
+  });
+  const stale = await deps.metricTransactions.listCompletedSalesWithoutRow(limit, {
+    deliveredBefore: cutoff,
+  });
   let created = 0;
-  for (const orderId of orderIds) {
+  let held = 0;
+  const enqueue = async (orderId: string, hold: boolean): Promise<void> => {
     try {
       const items = await deps.orderItems.listForOrder(orderId);
       const packageTags = items
         .map((item) => item.metrcPackageTag)
         .filter((tag): tag is string => tag !== null);
-      const result = await deps.metricTransactions.createIfAbsent({
-        orderId,
-        packageTags,
-        status: 'pending',
-      });
-      if (result.created) {
+      const result = await deps.metricTransactions.createIfAbsent(
+        hold
+          ? {
+              orderId,
+              packageTags,
+              status: 'failed',
+              failureReason: `${BACKFILL_HELD_REASON_PREFIX}: sale delivered before ${cutoff.toISOString()} had no Metrc row; not reported automatically`,
+            }
+          : { orderId, packageTags, status: 'pending' },
+      );
+      if (!result.created) return;
+      if (hold) {
+        held += 1;
+        log.error(
+          { event: 'metrc.backfill.held', orderId, metrcTransactionId: result.row?.id },
+          'metrc backfill: completed sale older than the backfill window had no row; held for manual review',
+        );
+      } else {
         created += 1;
         log.error(
           { event: 'metrc.backfill.created', orderId, metrcTransactionId: result.row?.id },
@@ -299,8 +371,10 @@ async function backfillMissingRows(deps: MetrcReconciliationJobDeps, log: Logger
         'metrc backfill: failed to enqueue completed sale; next run retries',
       );
     }
-  }
-  return created;
+  };
+  for (const orderId of recent) await enqueue(orderId, false);
+  for (const orderId of stale) await enqueue(orderId, true);
+  return { created, held };
 }
 
 async function escalateDiscrepancies(
@@ -527,8 +601,36 @@ async function reconcileDispensary(args: ReconcileDispensaryArgs): Promise<PerDi
     }
   }
 
-  for (const receipt of upstream) {
+  // Receipts still unclaimed may name an order whose row is outside this
+  // run's `reported`/`reconciled` window: a pending row after an
+  // ambiguous POST, a row that went terminal `failed` although the POST
+  // landed, or a `reported` row older than the window (audit H-7). Only
+  // receipts naming none of our rows are "unexpected".
+  const leftover = upstream.filter((r) => !consumed.has(r.id));
+  const namedOrderIds = [
+    ...new Set(
+      leftover
+        .map((r) => r.externalReceiptNumber)
+        .filter((n): n is string => n !== null && UUID_PATTERN.test(n)),
+    ),
+  ];
+  const rowsByOrderId = new Map<string, MetrcTransaction>();
+  for (const row of await deps.metricTransactions.listByOrderIds(namedOrderIds)) {
+    rowsByOrderId.set(row.orderId, row);
+  }
+
+  for (const receipt of leftover) {
     if (consumed.has(receipt.id)) continue;
+    const owner =
+      receipt.externalReceiptNumber === null
+        ? undefined
+        : rowsByOrderId.get(receipt.externalReceiptNumber);
+    if (owner !== undefined) {
+      const ownedDiscrepancy = await classifyOwnedReceipt(owner, receipt);
+      consumed.add(receipt.id);
+      if (ownedDiscrepancy !== null) discrepancies.push(ownedDiscrepancy);
+      continue;
+    }
     discrepancies.push({
       kind: 'unexpected_upstream',
       dispensaryId: dispensary.id,
@@ -536,6 +638,65 @@ async function reconcileDispensary(args: ReconcileDispensaryArgs): Promise<PerDi
       upstreamReceiptNumber: receipt.receiptNumber,
       detail: `upstream receipt ${receipt.receiptNumber} (id=${String(receipt.id)}) matches no DankDash order — possible out-of-band POST`,
     });
+  }
+
+  /**
+   * Decides what a receipt naming one of our rows (outside the window)
+   * means. Returns the discrepancy to report, or null when nothing is
+   * wrong.
+   */
+  async function classifyOwnedReceipt(
+    row: MetrcTransaction,
+    receipt: MetrcReceipt,
+  ): Promise<MetrcReconciliationDiscrepancy | null> {
+    const base = {
+      dispensaryId: dispensary.id,
+      metrcTransactionId: row.id,
+      orderId: row.orderId,
+      upstreamReceiptId: receipt.id,
+      upstreamReceiptNumber: receipt.receiptNumber,
+    };
+    switch (row.status) {
+      case 'reported':
+        // Reported before the window: the normal reconcile, just late.
+        await assign(row, receipt);
+        return null;
+      case 'reconciled':
+        // Holds a different receipt (its own would have been consumed
+        // above): Metrc has two receipts for one order.
+        return {
+          kind: 'duplicate_upstream',
+          ...base,
+          detail: `order ${row.orderId} is reconciled to receipt_id=${row.metrcReceiptId ?? 'null'} but Metrc also holds receipt ${receipt.receiptNumber}; one needs a void`,
+        };
+      case 'pending':
+        if (row.outcomeUnknownSince !== null) {
+          // An ambiguous POST landed; the reporting job's lookup will
+          // find this receipt and mark the row reported without a
+          // second POST. Nothing for a human to do.
+          log.info(
+            {
+              event: 'metrc.reconcile.pending_recovery',
+              metrcTransactionId: row.id,
+              orderId: row.orderId,
+              upstreamReceiptId: receipt.id,
+            },
+            'reconciliation: receipt for a pending row with an ambiguous attempt; left to the reporting job',
+          );
+          return null;
+        }
+        return {
+          kind: 'failed_but_present_upstream',
+          ...base,
+          detail: `row is pending with no outstanding attempt but Metrc already holds receipt ${receipt.receiptNumber} for order ${row.orderId}; the next POST would duplicate it`,
+        };
+      case 'failed':
+        return {
+          kind: 'failed_but_present_upstream',
+          ...base,
+          detail: `row failed terminal (${row.failureReason ?? 'no reason'}) but Metrc holds receipt ${receipt.receiptNumber} for order ${row.orderId}; correct the row and disregard the failure alert`,
+        };
+    }
   }
 
   return { reconciled, alreadyReconciled, discrepancies };

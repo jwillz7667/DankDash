@@ -12,7 +12,9 @@ import { type MetrcReceipt } from '@dankdash/metrc';
 import { ExternalServiceError, ValidationError } from '@dankdash/types';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  BACKFILL_HELD_REASON_PREFIX,
   DEFAULT_BACKFILL_LIMIT,
+  DEFAULT_BACKFILL_MAX_AGE_HOURS,
   DEFAULT_DISCREPANCY_AFTER_HOURS,
   DEFAULT_WINDOW_DAYS,
   METRC_WINDOW_SKEW_MS,
@@ -219,6 +221,7 @@ interface FakeRefs {
     listByReceiptIds: ReturnType<typeof vi.fn>;
     listCompletedSalesWithoutRow: ReturnType<typeof vi.fn>;
     createIfAbsent: ReturnType<typeof vi.fn>;
+    listByOrderIds: ReturnType<typeof vi.fn>;
   };
   orders: { findManyByIds: ReturnType<typeof vi.fn> };
   orderItems: { listForOrder: ReturnType<typeof vi.fn> };
@@ -269,6 +272,7 @@ function buildDeps(): { deps: MetrcReconciliationJobDeps; refs: FakeRefs } {
       createIfAbsent: vi.fn((input: { orderId: string }) =>
         Promise.resolve({ row: makeRow({ orderId: input.orderId }), created: true }),
       ),
+      listByOrderIds: vi.fn().mockResolvedValue([]),
     },
     orders: { findManyByIds: vi.fn().mockResolvedValue([]) },
     orderItems: { listForOrder: vi.fn().mockResolvedValue([makeItem()]) },
@@ -584,13 +588,13 @@ describe('runMetrcReconciliationJob — matching (audit H-7)', () => {
 });
 
 describe('runMetrcReconciliationJob — backfill (audit H-8)', () => {
-  it('enqueues completed sales that have no row, idempotently', async () => {
+  const CUTOFF = new Date(NOW.getTime() - DEFAULT_BACKFILL_MAX_AGE_HOURS * 3_600_000);
+
+  it('enqueues recent completed sales that have no row, idempotently', async () => {
     const { deps, refs } = buildDeps();
-    refs.metricTransactions.listCompletedSalesWithoutRow.mockResolvedValue([
-      ORDER_A1_ID,
-      ORDER_A2_ID,
-      ORDER_B1_ID,
-    ]);
+    refs.metricTransactions.listCompletedSalesWithoutRow
+      .mockResolvedValueOnce([ORDER_A1_ID, ORDER_A2_ID, ORDER_B1_ID])
+      .mockResolvedValueOnce([]);
     refs.metricTransactions.createIfAbsent
       .mockResolvedValueOnce({ row: makeRow(), created: true })
       .mockResolvedValueOnce({ row: makeRow(), created: false })
@@ -601,8 +605,10 @@ describe('runMetrcReconciliationJob — backfill (audit H-8)', () => {
     ]);
     const summary = await runMetrcReconciliationJob({ now: NOW, deps });
     expect(summary.backfilled).toBe(1);
+    expect(summary.backfillHeld).toBe(0);
     expect(refs.metricTransactions.listCompletedSalesWithoutRow).toHaveBeenCalledWith(
       DEFAULT_BACKFILL_LIMIT,
+      { deliveredAtOrAfter: CUTOFF },
     );
     expect(refs.metricTransactions.createIfAbsent).toHaveBeenCalledWith({
       orderId: ORDER_A1_ID,
@@ -613,6 +619,115 @@ describe('runMetrcReconciliationJob — backfill (audit H-8)', () => {
       expect.objectContaining({ event: 'metrc.backfill.failed', orderId: ORDER_B1_ID }),
       expect.any(String),
     );
+  });
+
+  it('holds sales older than the cutoff as failed for manual review instead of POSTing them', async () => {
+    const { deps, refs } = buildDeps();
+    refs.metricTransactions.listCompletedSalesWithoutRow
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([ORDER_A1_ID]);
+    const summary = await runMetrcReconciliationJob({ now: NOW, deps });
+    expect(refs.metricTransactions.listCompletedSalesWithoutRow).toHaveBeenCalledWith(
+      DEFAULT_BACKFILL_LIMIT,
+      { deliveredBefore: CUTOFF },
+    );
+    expect(summary.backfilled).toBe(0);
+    expect(summary.backfillHeld).toBe(1);
+    const input = refs.metricTransactions.createIfAbsent.mock.calls[0]?.[0] as {
+      status: string;
+      failureReason: string;
+    };
+    expect(input.status).toBe('failed');
+    expect(input.failureReason.startsWith(BACKFILL_HELD_REASON_PREFIX)).toBe(true);
+    expect(refs.logger.error).toHaveBeenCalledWith(
+      expect.objectContaining({ event: 'metrc.backfill.held', orderId: ORDER_A1_ID }),
+      expect.any(String),
+    );
+  });
+
+  it('honours a configured cutoff and rejects a non-positive one', async () => {
+    const { deps, refs } = buildDeps();
+    await runMetrcReconciliationJob({ now: NOW, deps: { ...deps, backfillMaxAgeHours: 1 } });
+    expect(refs.metricTransactions.listCompletedSalesWithoutRow).toHaveBeenCalledWith(
+      DEFAULT_BACKFILL_LIMIT,
+      { deliveredAtOrAfter: new Date(NOW.getTime() - 3_600_000) },
+    );
+    await expect(
+      runMetrcReconciliationJob({ now: NOW, deps: { ...deps, backfillMaxAgeHours: 0 } }),
+    ).rejects.toBeInstanceOf(ValidationError);
+  });
+});
+
+describe('runMetrcReconciliationJob — receipts naming rows outside the window (audit H-7)', () => {
+  function arrangeOwned(refs: FakeRefs, owner: MetrcTransaction): void {
+    arrangeA(refs, [], [makeReceipt({ id: 77, externalReceiptNumber: owner.orderId })]);
+    refs.metricTransactions.listByOrderIds.mockResolvedValue([owner]);
+  }
+
+  it('leaves a pending row with an ambiguous attempt to the reporting job', async () => {
+    const { deps, refs } = buildDeps();
+    arrangeOwned(refs, makeRow({ status: 'pending', reportedAt: null, outcomeUnknownSince: NOW }));
+    const summary = await runMetrcReconciliationJob({ now: NOW, deps });
+    expect(refs.metricTransactions.listByOrderIds).toHaveBeenCalledWith([ORDER_A1_ID]);
+    expect(summary.discrepancies).toEqual([]);
+    expect(refs.metricTransactions.markReconciled).not.toHaveBeenCalled();
+  });
+
+  it('flags a failed row whose POST actually landed, not an out-of-band POST', async () => {
+    const { deps, refs } = buildDeps();
+    arrangeOwned(refs, makeRow({ status: 'failed', reportedAt: null, failureReason: 'timeout' }));
+    const summary = await runMetrcReconciliationJob({ now: NOW, deps });
+    expect(summary.unexpectedUpstream).toBe(0);
+    expect(summary.failedButPresentUpstream).toBe(1);
+    expect(summary.discrepancies[0]).toMatchObject({
+      kind: 'failed_but_present_upstream',
+      metrcTransactionId: ROW_A1_ID,
+      orderId: ORDER_A1_ID,
+      upstreamReceiptId: 77,
+    });
+    expect(refs.notifier.reconciliationDiscrepancies).toHaveBeenCalledWith(
+      expect.objectContaining({ kinds: ['failed_but_present_upstream'] }),
+    );
+  });
+
+  it('flags a pending row with no outstanding attempt whose receipt already exists', async () => {
+    const { deps, refs } = buildDeps();
+    arrangeOwned(refs, makeRow({ status: 'pending', reportedAt: null }));
+    const summary = await runMetrcReconciliationJob({ now: NOW, deps });
+    expect(summary.failedButPresentUpstream).toBe(1);
+    expect(summary.unexpectedUpstream).toBe(0);
+  });
+
+  it('reconciles a reported row that fell out of the window', async () => {
+    const { deps, refs } = buildDeps();
+    arrangeOwned(refs, makeRow({ status: 'reported' }));
+    const summary = await runMetrcReconciliationJob({ now: NOW, deps });
+    expect(refs.metricTransactions.markReconciled).toHaveBeenCalledWith(ROW_A1_ID, '77');
+    expect(summary.reconciled).toBe(1);
+    expect(summary.discrepancies).toEqual([]);
+  });
+
+  it('flags a second receipt for an order reconciled elsewhere as a duplicate', async () => {
+    const { deps, refs } = buildDeps();
+    arrangeOwned(refs, makeRow({ status: 'reconciled', metrcReceiptId: '5' }));
+    const summary = await runMetrcReconciliationJob({ now: NOW, deps });
+    expect(summary.duplicateUpstream).toBe(1);
+    expect(summary.unexpectedUpstream).toBe(0);
+  });
+
+  it('still calls a receipt with an unknown or non-uuid external number unexpected', async () => {
+    const { deps, refs } = buildDeps();
+    arrangeA(
+      refs,
+      [],
+      [
+        makeReceipt({ id: 1, externalReceiptNumber: 'POS-123' }),
+        makeReceipt({ id: 2, externalReceiptNumber: ORDER_B1_ID }),
+      ],
+    );
+    const summary = await runMetrcReconciliationJob({ now: NOW, deps });
+    expect(refs.metricTransactions.listByOrderIds).toHaveBeenCalledWith([ORDER_B1_ID]);
+    expect(summary.unexpectedUpstream).toBe(2);
   });
 });
 

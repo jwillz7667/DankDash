@@ -34,7 +34,10 @@ The companion code (as of the 2026-12-02 audit remediation):
   America/Chicago: backfills a row for any completed sale that has none,
   matches rows to Metrc receipts (external number first, then exact
   lines + sales time, each receipt used once), and emails a discrepancy
-  summary per dispensary.
+  summary per dispensary. Only sales delivered in the last 72 h are
+  backfilled as `pending`; older ones get a `failed` row whose
+  `failure_reason` starts with `held for manual review` (see "Held
+  backfill rows" below).
 - Metrics: `metrc_report_total{outcome}`,
   `metrc_reconciliation_discrepancies_total{kind}`,
   `metrc_escalations_total{kind,result}`,
@@ -239,6 +242,41 @@ When Metrc comes back:
 4. Acknowledge PagerDuty resolved.
 5. Reverse any OCM filing if the resolution closed within the
    24-hour window before regulator action was triggered.
+
+## Held backfill rows and `failed_but_present_upstream`
+
+The nightly backfill never POSTs a sale older than 72 h on its own (the
+first run after Metrc is enabled would otherwise file every historical
+delivery). Those orders get a `failed` row with
+`failure_reason LIKE 'held for manual review%'`, which the escalation
+path emails like any other terminal failure (batched per dispensary).
+
+For each held row: confirm in the Metrc UI whether the sale was already
+filed out of band. If it was, leave the row `failed` and note the
+receipt number in the incident. If it was not and must be filed, reset
+it so the reporting job POSTs it on its next tick:
+
+```sql
+UPDATE metrc_transactions
+   SET status = 'pending', next_retry_at = now(), retry_count = 0,
+       failure_reason = NULL, escalated_at = NULL
+ WHERE id = '<row id>' AND status = 'failed';
+```
+
+`failed_but_present_upstream` in a discrepancy email means Metrc holds a
+receipt whose `ExternalReceiptNumber` is our order id while our row says
+it was never reported (terminal `failed`, or `pending` with no ambiguous
+attempt outstanding). Do not re-POST. Set the row to `reconciled` with
+that receipt id and disregard the earlier failure alert.
+
+## Non-production deployments
+
+`infra/railway.workers.toml` pins `NODE_ENV=production` for every Railway
+environment. Staging and preview services must set
+`DEPLOYMENT_ENVIRONMENT=staging` (or `preview`); with `ENABLE_METRC=true`
+they must also point `METRC_API_BASE_URL` at the Metrc sandbox. The
+workers refuse to boot a non-production deployment that would report to
+production Metrc, and refuse to boot production with Metrc disabled.
 
 ## Per-dispensary failure path (not a full outage)
 
