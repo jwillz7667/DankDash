@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { tokens } from './tokens.js';
-import { emitSwift } from './codegen.js';
+import {
+  emitSwift,
+  parseColor,
+  swiftFontDesign,
+  swiftFontWeight,
+  swiftTextStyleForSize,
+  TokenCodegenError,
+} from './codegen.js';
 
 describe('emitSwift', () => {
   const output = emitSwift();
@@ -56,5 +63,61 @@ describe('emitSwift', () => {
     expect(output).toContain('internal static let borderDefault = Color(.sRGB, red:');
     expect(output).toContain('internal static let borderSubtle = Color(.sRGB, red:');
     expect(output).toContain('internal static let borderStrong = Color(.sRGB, red:');
+  });
+});
+
+describe('codegen helpers', () => {
+  it('parses 6- and 8-digit hex colors', () => {
+    expect(parseColor('#FF0000')).toEqual({ r: 1, g: 0, b: 0, a: 1 });
+    expect(parseColor(' #00000080 ').a).toBeCloseTo(128 / 255);
+  });
+
+  it('parses rgb() and rgba() literals', () => {
+    expect(parseColor('rgb(255, 0, 0)')).toEqual({ r: 1, g: 0, b: 0, a: 1 });
+    expect(parseColor('rgba(0, 0, 255, 0.5)')).toEqual({ r: 0, g: 0, b: 1, a: 0.5 });
+  });
+
+  it('rejects malformed colors at build time', () => {
+    expect(() => parseColor('#FFF')).toThrow(TokenCodegenError);
+    expect(() => parseColor('hsl(0, 100%, 50%)')).toThrow(/Unrecognized color literal/);
+  });
+
+  it.each([
+    [34, '.largeTitle'],
+    [28, '.title'],
+    [22, '.title2'],
+    [20, '.title3'],
+    [17, '.body'],
+    [15, '.subheadline'],
+    [13, '.footnote'],
+    [11, '.caption'],
+  ])('maps %ipt to %s', (size, style) => {
+    expect(swiftTextStyleForSize(size)).toBe(style);
+  });
+
+  it.each([
+    ['rounded', '.rounded'],
+    ['monospaced', '.monospaced'],
+    ['serif', '.serif'],
+    ['anything-else', '.default'],
+  ])('maps the %s font design', (design, swift) => {
+    expect(swiftFontDesign(design)).toBe(swift);
+  });
+
+  it('passes known weights through and rejects unknown ones', () => {
+    for (const weight of [
+      'thin',
+      'light',
+      'ultraLight',
+      'regular',
+      'medium',
+      'semibold',
+      'bold',
+      'heavy',
+      'black',
+    ]) {
+      expect(swiftFontWeight(weight)).toBe(`.${weight}`);
+    }
+    expect(() => swiftFontWeight('extraBold')).toThrow(TokenCodegenError);
   });
 });

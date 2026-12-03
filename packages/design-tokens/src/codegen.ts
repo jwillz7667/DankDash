@@ -115,14 +115,14 @@ function swiftColorLiteral(r: number, g: number, b: number, a: number): string {
   return `Color(.sRGB, red: ${fmt(r)}, green: ${fmt(g)}, blue: ${fmt(b)}, opacity: ${fmt(a)})`;
 }
 
-interface RGBA {
+export interface RGBA {
   r: number;
   g: number;
   b: number;
   a: number;
 }
 
-function parseColor(input: string): RGBA {
+export function parseColor(input: string): RGBA {
   const trimmed = input.trim();
   if (trimmed.startsWith('#')) {
     return parseHex(trimmed.slice(1));
@@ -158,7 +158,7 @@ function fmt(value: number): string {
   return Number(value.toFixed(4)).toString();
 }
 
-function swiftTextStyleForSize(size: number): string {
+export function swiftTextStyleForSize(size: number): string {
   // Mapping mirrors Apple's documented default point sizes at
   // `.large` Dynamic Type. Values picked to match the existing
   // DankFont surface exactly.
@@ -172,7 +172,7 @@ function swiftTextStyleForSize(size: number): string {
   return '.caption';
 }
 
-function swiftFontDesign(design: string): string {
+export function swiftFontDesign(design: string): string {
   switch (design) {
     case 'rounded':
       return '.rounded';
@@ -185,7 +185,7 @@ function swiftFontDesign(design: string): string {
   }
 }
 
-function swiftFontWeight(weight: string): string {
+export function swiftFontWeight(weight: string): string {
   switch (weight) {
     case 'thin':
     case 'light':
