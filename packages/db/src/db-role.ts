@@ -13,12 +13,16 @@
  * inside the policies, but an owner can still `ALTER TABLE ... DISABLE ROW
  * LEVEL SECURITY`, drop the append-only triggers or TRUNCATE, so request-
  * serving processes should connect as the non-owner `dankdash_app` role
- * (docs/runbooks/database-roles.md). Processes that legitimately run DDL
- * (the workers' partition maintenance) pass `allowTableOwner`.
+ * (docs/runbooks/database-roles.md). "Owner" here includes membership: a role
+ * granted `dankdash_owner` (a common ops shortcut) can `SET ROLE` to it, or
+ * inherits its rights outright, so it counts as an owner. Every table in
+ * `RLS_ENFORCED_TABLES` is checked, not just one. Processes that legitimately
+ * run DDL (the workers' partition maintenance) pass `allowTableOwner`.
  */
 import { DomainError, type ErrorDetails } from '@dankdash/types';
 import { type Pool } from './client.js';
 import { MIGRATIONS_TABLE } from './migrate.js';
+import { RLS_ENFORCED_TABLES } from './rls.js';
 import type { Logger } from 'pino';
 
 export class DatabaseRoleUnsafeError extends DomainError {
@@ -34,11 +38,19 @@ export interface DatabaseRoleFacts {
   readonly roleName: string;
   readonly superuser: boolean;
   readonly bypassRls: boolean;
+  /**
+   * The role owns, or is a member of the role that owns, at least one table
+   * in `RLS_ENFORCED_TABLES`. Always true for a superuser.
+   */
   readonly ownsTenantTables: boolean;
 }
 
 export interface VerifyDatabaseRoleOptions {
-  /** `true` in production: an RLS-bypassing role is fatal, not a warning. */
+  /**
+   * `true` in production and staging: an RLS-bypassing role is fatal, not a
+   * warning. Staging is included on purpose (contracts doc, M-2): it runs the
+   * production role layout so a misprovisioned role fails there first.
+   */
   readonly production: boolean;
   readonly logger: Logger;
   /** The process runs DDL and is expected to own the schema objects. */
@@ -60,8 +72,8 @@ export async function readDatabaseRoleFacts(pool: Pool): Promise<DatabaseRoleFac
            EXISTS (
              SELECT 1 FROM pg_catalog.pg_tables t
              WHERE t.schemaname = 'public'
-               AND t.tablename = 'orders'
-               AND t.tableowner = current_user
+               AND t.tablename = ANY(${[...RLS_ENFORCED_TABLES]})
+               AND pg_catalog.pg_has_role(current_user, t.tableowner, 'MEMBER')
            ) AS owns_tenant_tables
     FROM pg_catalog.pg_roles r
     WHERE r.rolname = current_user
@@ -151,5 +163,103 @@ export function appRoleProvisioningStatements(
     `GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO "${roleName}"`,
     `GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO "${roleName}"`,
     `REVOKE INSERT, UPDATE, DELETE ON TABLE public.${MIGRATIONS_TABLE} FROM "${roleName}"`,
+  ];
+}
+
+function assertRoleName(roleName: string, field: string): string {
+  if (!ROLE_NAME_RE.test(roleName)) {
+    throw new DatabaseRoleUnsafeError(`${field} must be a plain identifier`, { roleName });
+  }
+  return `"${roleName}"`;
+}
+
+/**
+ * The schema-owner role the workers and migrations connect as, and the
+ * transfer of every application object in `public` to it. NOSUPERUSER
+ * NOBYPASSRLS, so FORCEd row-level security binds it like any other role;
+ * it keeps the DDL rights partition maintenance needs. Objects that belong
+ * to an extension (PostGIS, pg_trgm, ...) stay with their current owner, and
+ * sequences owned by a column follow their table.
+ *
+ * Mirrors step 1 of docs/runbooks/database-roles.md and must be run by a
+ * superuser (ALTER ... OWNER TO a role the caller is not a member of). The
+ * workers' integration suite provisions its job role with exactly these
+ * statements, so the suite proves the jobs run under them.
+ */
+export function ownerRoleProvisioningStatements(
+  roleName: string,
+  password: string,
+): readonly string[] {
+  const role = assertRoleName(roleName, 'owner role name');
+  const literal = `'${password.replaceAll("'", "''")}'`;
+  return [
+    `CREATE ROLE ${role} LOGIN PASSWORD ${literal} NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION`,
+    `GRANT USAGE, CREATE ON SCHEMA public TO ${role}`,
+    `DO $$
+DECLARE
+  r record;
+BEGIN
+  FOR r IN
+    SELECT c.oid::regclass AS obj, c.relkind
+    FROM pg_catalog.pg_class c
+    WHERE c.relnamespace = 'public'::regnamespace
+      AND c.relkind IN ('r', 'p', 'v', 'm', 'S')
+      AND NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_depend d
+        WHERE d.classid = 'pg_catalog.pg_class'::regclass AND d.objid = c.oid
+          AND (d.deptype = 'e' OR (c.relkind = 'S' AND d.deptype IN ('a', 'i'))))
+  LOOP
+    EXECUTE format('ALTER %s %s OWNER TO ${role}',
+      CASE r.relkind
+        WHEN 'S' THEN 'SEQUENCE'
+        WHEN 'v' THEN 'VIEW'
+        WHEN 'm' THEN 'MATERIALIZED VIEW'
+        ELSE 'TABLE'
+      END,
+      r.obj);
+  END LOOP;
+
+  FOR r IN
+    SELECT p.oid::regprocedure AS obj
+    FROM pg_catalog.pg_proc p
+    WHERE p.pronamespace = 'public'::regnamespace
+      AND p.prokind IN ('f', 'p')
+      AND NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_depend d
+        WHERE d.classid = 'pg_catalog.pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')
+  LOOP
+    EXECUTE format('ALTER ROUTINE %s OWNER TO ${role}', r.obj);
+  END LOOP;
+
+  FOR r IN
+    SELECT t.oid::regtype AS obj
+    FROM pg_catalog.pg_type t
+    WHERE t.typnamespace = 'public'::regnamespace
+      AND t.typtype IN ('e', 'd')
+      AND NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_depend d
+        WHERE d.classid = 'pg_catalog.pg_type'::regclass AND d.objid = t.oid AND d.deptype = 'e')
+  LOOP
+    EXECUTE format('ALTER TYPE %s OWNER TO ${role}', r.obj);
+  END LOOP;
+END$$`,
+  ];
+}
+
+/**
+ * Default privileges so tables and sequences the owner creates later (new
+ * migrations, the partitions the workers roll over) are usable by the
+ * application role without a manual GRANT. Run as a superuser or as the
+ * owner. Mirrors step 2 of docs/runbooks/database-roles.md.
+ */
+export function appDefaultPrivilegeStatements(
+  ownerRoleName: string,
+  appRoleName: string,
+): readonly string[] {
+  const owner = assertRoleName(ownerRoleName, 'owner role name');
+  const app = assertRoleName(appRoleName, 'application role name');
+  return [
+    `ALTER DEFAULT PRIVILEGES FOR ROLE ${owner} IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO ${app}`,
+    `ALTER DEFAULT PRIVILEGES FOR ROLE ${owner} IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO ${app}`,
   ];
 }

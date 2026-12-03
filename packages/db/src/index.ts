@@ -18,6 +18,7 @@ export {
   currentRlsScope,
   RLS_CONTEXT_GUC,
   RLS_DISPENSARY_GUC,
+  RLS_ENFORCED_TABLES,
   RLS_USER_GUC,
   RlsScopeError,
   rlsScopeStatements,
@@ -27,9 +28,11 @@ export {
   type RlsScope,
 } from './rls.js';
 export {
+  appDefaultPrivilegeStatements,
   appRoleProvisioningStatements,
   assessDatabaseRole,
   DatabaseRoleUnsafeError,
+  ownerRoleProvisioningStatements,
   readDatabaseRoleFacts,
   verifyDatabaseRole,
   type DatabaseRoleFacts,

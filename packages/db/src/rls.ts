@@ -34,6 +34,23 @@ export const RLS_CONTEXT_GUC = 'app.rls_context';
 export const RLS_DISPENSARY_GUC = 'app.current_dispensary_id';
 export const RLS_USER_GUC = 'app.current_user_id';
 
+/**
+ * Every table migration 0035 put under FORCEd row-level security. A new
+ * tenant table that gets a policy in a later migration is added here too, so
+ * the boot-time role check covers it.
+ */
+export const RLS_ENFORCED_TABLES = [
+  'orders',
+  'order_items',
+  'cart_items',
+  'dispensary_listings',
+  'dispensary_staff',
+  'payouts',
+  'payment_transactions',
+  'promo_codes',
+  'promo_redemptions',
+] as const;
+
 /** Context a pool's sessions start in. `none` leaves the GUC unset (deny). */
 export type PoolRlsContext = 'system' | 'none';
 

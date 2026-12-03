@@ -31,6 +31,7 @@ import {
   orders,
   payouts,
   readDatabaseRoleFacts,
+  RLS_ENFORCED_TABLES,
   stableUuid,
   withRlsScope,
   type Pool,
@@ -174,6 +175,35 @@ describe('row-level security as the non-superuser application role', () => {
     const facts = await readDatabaseRoleFacts(getPool());
     expect(facts.superuser).toBe(true);
     expect(() => assessDatabaseRole(facts, { production: true })).toThrow(DatabaseRoleUnsafeError);
+  });
+
+  it('counts membership in the owner of any RLS table as owning it', async () => {
+    // promo_redemptions, not orders: the check must cover every RLS table.
+    const appRole = (await readDatabaseRoleFacts(none)).roleName;
+    const ownerRole = `rls_owner_probe_${appRole.slice(-12)}`;
+    const admin = getPool().sql;
+    const [before] = await admin<{ owner: string }[]>`
+      SELECT tableowner AS owner FROM pg_catalog.pg_tables
+      WHERE schemaname = 'public' AND tablename = 'promo_redemptions'
+    `;
+    if (before === undefined) throw new RlsFixtureError('promo_redemptions not found');
+    await admin.unsafe(`CREATE ROLE "${ownerRole}" NOLOGIN NOSUPERUSER NOBYPASSRLS`);
+    try {
+      await admin.unsafe(`ALTER TABLE promo_redemptions OWNER TO "${ownerRole}"`);
+      await admin.unsafe(`GRANT "${ownerRole}" TO "${appRole}"`);
+      const facts = await readDatabaseRoleFacts(none);
+      expect(facts.ownsTenantTables).toBe(true);
+      expect(assessDatabaseRole(facts, { production: true })).toHaveLength(1);
+    } finally {
+      await admin.unsafe(`ALTER TABLE promo_redemptions OWNER TO "${before.owner}"`);
+      await admin.unsafe(`DROP OWNED BY "${ownerRole}"`);
+      await admin.unsafe(`DROP ROLE "${ownerRole}"`);
+    }
+    expect((await readDatabaseRoleFacts(none)).ownsTenantTables).toBe(false);
+  });
+
+  it('RLS_ENFORCED_TABLES lists exactly the tables migration 0035 FORCEs', () => {
+    expect([...RLS_ENFORCED_TABLES].sort()).toEqual([...TENANT_TABLES].sort());
   });
 
   it('FORCEs row-level security on every tenant table', async () => {
