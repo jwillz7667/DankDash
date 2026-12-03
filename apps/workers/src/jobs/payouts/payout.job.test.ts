@@ -399,4 +399,43 @@ describe('runPayoutJob', () => {
     });
     expect(behind.status).toBe('processing');
   });
+
+  it('leaves the payout pending when another writer moved it before the bank pin', async () => {
+    const rig = build();
+    rig.recipients.push({ recipientType: 'dispensary', recipientId: DISP_A });
+    rig.claims.set(DISP_A, { kind: 'created', payout: makePayout({}), entryCount: 1 });
+    rig.payouts.pinDispatchBankAccount = () => Promise.resolve(null);
+
+    const summary = await runPayoutJob({ now: NOW, deps: rig.deps });
+
+    expect(summary.dispensaries.pendingRetry).toBe(1);
+    expect(rig.aeropay.calls).toHaveLength(0);
+  });
+
+  it('counts the dispatch even when the row left pending before the ref was recorded', async () => {
+    const rig = build();
+    rig.recipients.push({ recipientType: 'dispensary', recipientId: DISP_A });
+    rig.claims.set(DISP_A, { kind: 'created', payout: makePayout({}), entryCount: 1 });
+    rig.payouts.transitionStatus = () => Promise.resolve(null);
+
+    const summary = await runPayoutJob({ now: NOW, deps: rig.deps });
+
+    expect(summary.dispensaries.dispatched).toBe(1);
+    expect(rig.aeropay.calls).toHaveLength(1);
+  });
+
+  it('counts a stale payout whose re-dispatch throws as an error and keeps sweeping', async () => {
+    const rig = build();
+    const stale = makePayout({
+      id: 'p-stale-throws',
+      createdAt: new Date(NOW.getTime() - (STALE_PENDING_MINUTES + 1) * 60_000),
+    });
+    rig.payouts.rows.push(stale);
+    rig.payouts.pinDispatchBankAccount = () => Promise.reject(new Error('lock timeout'));
+
+    const summary = await runPayoutJob({ now: NOW, deps: rig.deps });
+
+    expect(summary.stalePending).toMatchObject({ scanned: 1, errors: 1, dispatched: 0 });
+    expect(stale.status).toBe('pending');
+  });
 });

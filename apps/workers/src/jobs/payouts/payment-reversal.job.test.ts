@@ -206,4 +206,30 @@ describe('runPaymentReversalJob', () => {
       errors: 1,
     });
   });
+
+  it('counts a refund another writer already settled as scanned but not retried', async () => {
+    const refund = {
+      id: 'r-settled',
+      orderId: 'order-x',
+      amountCents: 100,
+      createdAt: NOW,
+    } as Refund;
+    const summary = await runPaymentReversalJob({
+      now: NOW,
+      deps: deps({
+        refunds: {
+          listRetryablePending: vi.fn().mockResolvedValueOnce([refund]).mockResolvedValue([]),
+        },
+        retryRefund: () => Promise.resolve({ kind: 'not_pending' }),
+      }),
+    });
+
+    expect(summary.refundRetries).toEqual({
+      scanned: 1,
+      completed: 0,
+      stillPending: 0,
+      rejected: 0,
+      errors: 0,
+    });
+  });
 });

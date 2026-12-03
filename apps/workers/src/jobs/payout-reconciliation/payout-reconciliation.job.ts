@@ -177,7 +177,8 @@ export async function runPayoutReconciliationJob(
   for (const payout of rows) {
     scanned += 1;
 
-    if (payout.aeropayPayoutRef === null) {
+    const aeropayPayoutRef = payout.aeropayPayoutRef;
+    if (aeropayPayoutRef === null) {
       // A `processing` row without an upstream ref means dispatch flipped
       // the status but never stamped the ref — a data-integrity anomaly we
       // cannot poll our way out of. Log loudly for manual reconciliation.
@@ -190,7 +191,7 @@ export async function runPayoutReconciliationJob(
     }
 
     try {
-      const outcome = await reconcileOne(deps, payout, now, orphanBefore, log);
+      const outcome = await reconcileOne(deps, payout, aeropayPayoutRef, now, orphanBefore, log);
       switch (outcome) {
         case 'completed':
           completed += 1;
@@ -235,16 +236,12 @@ export async function runPayoutReconciliationJob(
 async function reconcileOne(
   deps: PayoutReconciliationJobDeps,
   payout: Payout,
+  // Narrowed non-null by the caller, which skips rows without a ref.
+  aeropayPayoutRef: string,
   now: Date,
   orphanBefore: Date,
   log: Logger,
 ): Promise<ReconcileOutcome> {
-  const aeropayPayoutRef = payout.aeropayPayoutRef;
-  if (aeropayPayoutRef === null) {
-    // Guarded by the caller; keeps the type non-null for getPayout.
-    throw new TypeError(`reconcileOne called for payout ${payout.id} without an aeropay ref`);
-  }
-
   let upstreamStatus: string;
   try {
     const upstream = await deps.aeropay.getPayout(aeropayPayoutRef);

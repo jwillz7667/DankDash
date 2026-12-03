@@ -266,6 +266,36 @@ describe('runPayoutReconciliationJob', () => {
     expect(summary).toMatchObject({ completed: 0, stillPending: 1 });
   });
 
+  it('does not orphan a row a concurrent webhook settled first', async () => {
+    ctx = build({ getPayout: vi.fn().mockRejectedValue(notFound()) });
+    const row = makePayout({ status: 'processing', initiatedAt: OLD_INITIATED_AT });
+    ctx.repo.rows.push(row);
+    ctx.repo.beforeWrite = (): void => {
+      row.status = 'completed';
+    };
+
+    const summary = await runPayoutReconciliationJob({ now: NOW, deps: ctx.deps });
+
+    expect(ctx.repo.updateCalls).toHaveLength(0);
+    expect(summary).toMatchObject({ orphaned: 0, stillPending: 1 });
+    expect(ctx.logger.error).not.toHaveBeenCalled();
+  });
+
+  it('does not release a failed payout a concurrent webhook already completed', async () => {
+    ctx = build({ getPayout: vi.fn().mockResolvedValue(makeUpstream({ status: 'failed' })) });
+    const row = makePayout({ status: 'processing' });
+    ctx.repo.rows.push(row);
+    ctx.repo.beforeWrite = (): void => {
+      row.status = 'completed';
+    };
+
+    const summary = await runPayoutReconciliationJob({ now: NOW, deps: ctx.deps });
+
+    expect(ctx.repo.updateCalls).toHaveLength(0);
+    expect(row.status).toBe('completed');
+    expect(summary).toMatchObject({ failed: 0, stillPending: 1 });
+  });
+
   it('skips a processing row that has no aeropay_payout_ref and logs loudly', async () => {
     ctx.repo.rows.push(makePayout({ status: 'processing', aeropayPayoutRef: null }));
 
