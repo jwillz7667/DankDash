@@ -17,54 +17,15 @@
  * configuration wholesale on each run.
  */
 import { pino } from 'pino';
-import { R2Storage, type R2Config } from './r2.js';
-
-const DEFAULT_ALLOWED_ORIGINS = [
-  'https://dankdash.business',
-  'https://www.dankdash.business',
-  'http://localhost:3000',
-] as const;
-
-class MissingR2EnvError extends Error {
-  public override readonly name = 'MissingR2EnvError';
-  constructor(variable: string) {
-    super(`${variable} is required to configure R2 bucket CORS.`);
-  }
-}
-
-function requireEnv(name: string): string {
-  const value = process.env[name];
-  if (value === undefined || value.trim() === '') {
-    throw new MissingR2EnvError(name);
-  }
-  return value;
-}
-
-function readAllowedOrigins(): readonly string[] {
-  const raw = process.env['R2_CORS_ALLOWED_ORIGINS'];
-  if (raw === undefined || raw.trim() === '') {
-    return DEFAULT_ALLOWED_ORIGINS;
-  }
-  return raw
-    .split(',')
-    .map((origin) => origin.trim())
-    .filter((origin) => origin !== '');
-}
+import { applyR2Cors } from './cors.js';
+import { R2Storage } from './r2.js';
 
 async function main(): Promise<void> {
   const logger = pino({ name: 'storage.cors' });
-
-  const config: R2Config = {
-    accountId: requireEnv('R2_ACCOUNT_ID'),
-    accessKeyId: requireEnv('R2_ACCESS_KEY_ID'),
-    secretAccessKey: requireEnv('R2_SECRET_ACCESS_KEY'),
-    bucket: requireEnv('R2_BUCKET_NAME'),
-  };
-  const allowedOrigins = readAllowedOrigins();
-
-  const storage = new R2Storage(config);
-  await storage.putBucketCors(allowedOrigins);
-
+  const { config, allowedOrigins } = await applyR2Cors(
+    process.env,
+    (r2Config) => new R2Storage(r2Config),
+  );
   logger.info({ bucket: config.bucket, allowedOrigins }, 'applied R2 bucket CORS configuration');
 }
 

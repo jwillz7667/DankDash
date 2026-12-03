@@ -2,8 +2,10 @@ import {
   DeleteObjectCommand,
   HeadObjectCommand,
   PutBucketCorsCommand,
+  PutObjectCommand,
   S3Client,
 } from '@aws-sdk/client-s3';
+import { Readable } from 'node:stream';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { ConfigError, ExternalServiceError, ValidationError } from '@dankdash/types';
 import { mockClient, type AwsClientStub } from 'aws-sdk-client-mock';
@@ -472,6 +474,63 @@ describe('R2Storage', () => {
     it('rejects an empty key with ValidationError', async () => {
       const storage = new R2Storage(baseConfig);
       await expect(storage.objectExists('')).rejects.toBeInstanceOf(ValidationError);
+    });
+  });
+
+  describe('putObject', () => {
+    it('PUTs the body with its content type under the bucket', async () => {
+      s3Mock.on(PutObjectCommand).resolves({});
+      const storage = new R2Storage(baseConfig);
+      await storage.putObject('archives/a.json', '{"a":1}', 'application/json');
+      expect(s3Mock.commandCalls(PutObjectCommand)[0]?.args[0].input).toEqual({
+        Bucket: 'dankdash-test',
+        Key: 'archives/a.json',
+        Body: '{"a":1}',
+        ContentType: 'application/json',
+      });
+    });
+
+    it('wraps a provider failure in ExternalServiceError with the key', async () => {
+      s3Mock.on(PutObjectCommand).rejects(new Error('503'));
+      const storage = new R2Storage(baseConfig);
+      await expect(storage.putObject('archives/a.json', 'x')).rejects.toMatchObject({
+        details: { key: 'archives/a.json' },
+      });
+      await expect(storage.putObject('archives/a.json', 'x')).rejects.toBeInstanceOf(
+        ExternalServiceError,
+      );
+    });
+
+    it('rejects an empty key before calling R2', async () => {
+      const storage = new R2Storage(baseConfig);
+      await expect(storage.putObject('', 'x')).rejects.toBeInstanceOf(ValidationError);
+      expect(s3Mock.commandCalls(PutObjectCommand)).toHaveLength(0);
+    });
+  });
+
+  describe('putObjectStream', () => {
+    it('drives a small stream to completion as a single PUT', async () => {
+      s3Mock.on(PutObjectCommand).resolves({});
+      const storage = new R2Storage(baseConfig);
+      await storage.putObjectStream(
+        'archives/p.parquet',
+        Readable.from([Buffer.from('PAR1')]),
+        'application/vnd.apache.parquet',
+      );
+      const input = s3Mock.commandCalls(PutObjectCommand)[0]?.args[0].input;
+      expect(input).toMatchObject({
+        Bucket: 'dankdash-test',
+        Key: 'archives/p.parquet',
+        ContentType: 'application/vnd.apache.parquet',
+      });
+    });
+
+    it('wraps an upload failure in ExternalServiceError', async () => {
+      s3Mock.on(PutObjectCommand).rejects(new Error('reset'));
+      const storage = new R2Storage(baseConfig);
+      await expect(
+        storage.putObjectStream('archives/p.parquet', Readable.from([Buffer.from('x')])),
+      ).rejects.toBeInstanceOf(ExternalServiceError);
     });
   });
 });

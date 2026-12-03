@@ -9,7 +9,9 @@ export default defineConfig({
       reporter: ['text', 'lcov', 'html'],
       include: ['src/**/*.ts'],
       // index.ts is a barrel — no behaviour to cover.
-      exclude: ['src/index.ts'],
+      // cors.cli.ts is a process entry point (runs main() on import); its
+      // logic lives in cors.ts, which is covered.
+      exclude: ['src/index.ts', 'src/cors.cli.ts'],
       thresholds: {
         lines: 90,
         statements: 90,
