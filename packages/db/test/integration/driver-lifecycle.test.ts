@@ -154,6 +154,67 @@ describe('driver lifecycle repositories', () => {
     });
   });
 
+  describe('DriversRepository.findDispatchCandidatesNearDispensary insurance filter (L-2)', () => {
+    async function placeOnlineAtDispensary(driverId: string): Promise<void> {
+      const pool = getPool();
+      const repo = new DriversRepository(pool.db);
+      const [disp] = await pool.sql<{ lng: number; lat: number }[]>`
+        SELECT ST_X(location::geometry) AS lng, ST_Y(location::geometry) AS lat
+        FROM dispensaries WHERE id = ${MPLS}
+      `;
+      await repo.updateLocation(
+        driverId,
+        { type: 'Point', coordinates: [disp!.lng + 0.001, disp!.lat] },
+        new Date('2026-06-01T12:00:00Z'),
+      );
+      await repo.setStatus(driverId, 'online');
+    }
+
+    async function setInsurance(driverId: string, expiresAt: string | null): Promise<void> {
+      await getPool().sql`
+        UPDATE drivers SET insurance_expires_at = ${expiresAt}::date WHERE id = ${driverId}
+      `;
+    }
+
+    it('drops drivers whose insurance is missing or lapsed in Chicago time', async () => {
+      const repo = new DriversRepository(getPool().db);
+      await placeOnlineAtDispensary(DRIVER_1);
+      await placeOnlineAtDispensary(DRIVER_2);
+      // 2026-06-02 01:30 UTC is still 2026-06-01 (20:30 CDT) in Minnesota.
+      const now = new Date('2026-06-02T01:30:00Z');
+
+      // Expires today local time: still in force (a UTC-date comparison
+      // would already call it lapsed).
+      await setInsurance(DRIVER_1, '2026-06-01');
+      await setInsurance(DRIVER_2, null);
+      let ids = (await repo.findDispatchCandidatesNearDispensary(MPLS, 16_093, now)).map(
+        (c) => c.driverId,
+      );
+      expect(ids).toContain(DRIVER_1);
+      expect(ids).not.toContain(DRIVER_2);
+
+      // Expired the previous local day.
+      await setInsurance(DRIVER_1, '2026-05-31');
+      await setInsurance(DRIVER_2, '2026-06-30');
+      ids = (await repo.findDispatchCandidatesNearDispensary(MPLS, 16_093, now)).map(
+        (c) => c.driverId,
+      );
+      expect(ids).not.toContain(DRIVER_1);
+      expect(ids).toContain(DRIVER_2);
+
+      // Next local day: the policy that ran through 2026-06-01 has lapsed.
+      await setInsurance(DRIVER_1, '2026-06-01');
+      ids = (
+        await repo.findDispatchCandidatesNearDispensary(
+          MPLS,
+          16_093,
+          new Date('2026-06-02T05:30:00Z'),
+        )
+      ).map((c) => c.driverId);
+      expect(ids).not.toContain(DRIVER_1);
+    });
+  });
+
   describe('OrderInventoryRestorationsRepository.restoreForOrder', () => {
     it('restores each line once, and a second call is a no-op', async () => {
       const pool = getPool();

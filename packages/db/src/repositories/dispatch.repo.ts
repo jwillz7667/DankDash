@@ -23,6 +23,13 @@ import { orders } from '../schema/orders.js';
 import { BaseRepository, newId } from './base.js';
 
 /**
+ * Business time zone for calendar-date comparisons done in SQL. Mirrors
+ * `MN_DEFAULT_TIMEZONE` in @dankdash/compliance, which this package does not
+ * depend on.
+ */
+const BUSINESS_TIME_ZONE = 'America/Chicago';
+
+/**
  * Row shape returned by the dispatch-candidate query — exactly the
  * fields `@dankdash/dispatch` needs for its `DispatchCandidate`
  * interface, plus the raw distance from the dispensary so the
@@ -448,6 +455,13 @@ export class DriversRepository extends BaseRepository {
    *   - `current_status = 'online'` (not offline, on_break, unavailable)
    *   - `current_order_id IS NULL` (not already mid-delivery)
    *   - has a `current_location` set (cannot route a driver we cannot find)
+   *   - insurance on file and not lapsed (audit L-2): `insurance_expires_at`
+   *     is a policy calendar date, in force through the end of that day in
+   *     America/Chicago, so it is compared with `now`'s Chicago date, the
+   *     same rule `assertInsuranceCurrent` applies at shift start, accept
+   *     and claim. Without this, a driver whose policy lapsed mid-shift kept
+   *     receiving offers that accept then always refused, burning attempts
+   *     toward `dispatch_failed`.
    *
    * Distance uses `ST_Distance` on the geography type — returned in
    * meters, no projection conversion needed. The radius filter is
@@ -464,6 +478,7 @@ export class DriversRepository extends BaseRepository {
   async findDispatchCandidatesNearDispensary(
     dispensaryId: string,
     maxRadiusMeters: number,
+    now: Date = new Date(),
   ): Promise<readonly DispatchCandidateRow[]> {
     const distanceSql = sql<string>`ST_Distance(${drivers.currentLocation}, ${dispensaries.location})`;
     const lastDeliveryAtSql = sql<Date | null>`(SELECT MAX(${orders.deliveredAt}) FROM ${orders} WHERE ${orders.driverId} = ${drivers.userId})`;
@@ -484,6 +499,8 @@ export class DriversRepository extends BaseRepository {
           isNull(drivers.currentOrderId),
           sql`${drivers.currentLocation} IS NOT NULL`,
           sql`ST_DWithin(${drivers.currentLocation}, ${dispensaries.location}, ${maxRadiusMeters})`,
+          sql`${drivers.insuranceExpiresAt} IS NOT NULL`,
+          sql`${drivers.insuranceExpiresAt} >= (${now.toISOString()}::timestamptz AT TIME ZONE ${BUSINESS_TIME_ZONE})::date`,
         ),
       );
 

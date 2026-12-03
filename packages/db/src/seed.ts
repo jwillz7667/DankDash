@@ -1222,7 +1222,7 @@ const DRIVER_RECORDS: readonly SeedDriverRecord[] = [
     vehicleYear: 2022,
     vehiclePlate: 'MN-DSH-1',
     vehicleColor: 'Silver',
-    insuranceExpiresAt: '2027-01-01',
+    insuranceExpiresAt: '2030-01-01',
   },
   {
     key: 'driver-record-2',
@@ -1232,7 +1232,7 @@ const DRIVER_RECORDS: readonly SeedDriverRecord[] = [
     vehicleYear: 2024,
     vehiclePlate: 'MN-DSH-2',
     vehicleColor: 'Blue',
-    insuranceExpiresAt: '2027-06-01',
+    insuranceExpiresAt: '2030-06-01',
   },
   {
     key: 'driver-record-3',
@@ -1242,7 +1242,7 @@ const DRIVER_RECORDS: readonly SeedDriverRecord[] = [
     vehicleYear: 2023,
     vehiclePlate: 'MN-DSH-3',
     vehicleColor: 'Green',
-    insuranceExpiresAt: '2027-03-15',
+    insuranceExpiresAt: '2030-03-15',
   },
 ];
 

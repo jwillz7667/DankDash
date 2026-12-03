@@ -213,6 +213,7 @@ async function dispatchSingleOrder(
     deps.drivers.findDispatchCandidatesNearDispensary(
       order.dispensaryId,
       scoringParams.maxRadiusMeters,
+      now,
     ),
     deps.dispatchOffers.listForOrder(order.id),
   ]);
@@ -323,6 +324,7 @@ async function dispatchOpenPoolOrder(
   const candidates = await deps.drivers.findDispatchCandidatesNearDispensary(
     order.dispensaryId,
     scoringParams.maxRadiusMeters,
+    now,
   );
   const reason = candidates.length === 0 ? 'no_eligible_drivers' : 'budget_exhausted';
   await failOrder(order, reason, deps);
