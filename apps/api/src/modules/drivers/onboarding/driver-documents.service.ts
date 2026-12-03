@@ -138,11 +138,8 @@ export class DriverDocumentsService {
       if (head === null) {
         throw invalid(doc.kind, 'not_uploaded');
       }
-      if (
-        head.contentLength === null ||
-        head.contentLength <= 0 ||
-        head.contentLength > DRIVER_DOCUMENT_MAX_BYTES
-      ) {
+      // headObject fails closed on a HEAD without a size, so it is always known.
+      if (head.contentLength <= 0 || head.contentLength > DRIVER_DOCUMENT_MAX_BYTES) {
         throw invalid(doc.kind, 'size');
       }
       if (

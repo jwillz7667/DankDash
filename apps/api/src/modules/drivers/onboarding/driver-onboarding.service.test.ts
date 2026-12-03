@@ -111,9 +111,9 @@ const KEY_REGISTRATION = `${DOC_PREFIX}/registration/0193aaaa-0000-7000-8000-000
 /** Private-bucket fake: every listed key exists with the given metadata. */
 class FakePrivateStorage {
   public objects = new Map<string, ObjectHead>([
-    [KEY_LICENSE, { contentLength: 1024, contentType: 'image/jpeg' }],
-    [KEY_INSURANCE, { contentLength: 2048, contentType: 'application/pdf' }],
-    [KEY_REGISTRATION, { contentLength: 3072, contentType: 'application/pdf' }],
+    [KEY_LICENSE, { contentLength: 1024, contentType: 'image/jpeg', lastModified: null }],
+    [KEY_INSURANCE, { contentLength: 2048, contentType: 'application/pdf', lastModified: null }],
+    [KEY_REGISTRATION, { contentLength: 3072, contentType: 'application/pdf', lastModified: null }],
   ]);
   headObject = (key: string): Promise<ObjectHead | null> =>
     Promise.resolve(this.objects.get(key) ?? null);

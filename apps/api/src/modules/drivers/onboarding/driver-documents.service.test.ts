@@ -100,9 +100,21 @@ describe('DriverDocumentsService.verifyApplicationDocuments', () => {
   }
 
   function seedAll(storage: FakeStorage): void {
-    storage.objects.set(license, { contentLength: 10, contentType: 'image/jpeg' });
-    storage.objects.set(insurance, { contentLength: 20, contentType: 'application/pdf' });
-    storage.objects.set(registration, { contentLength: 30, contentType: 'image/png' });
+    storage.objects.set(license, {
+      contentLength: 10,
+      contentType: 'image/jpeg',
+      lastModified: null,
+    });
+    storage.objects.set(insurance, {
+      contentLength: 20,
+      contentType: 'application/pdf',
+      lastModified: null,
+    });
+    storage.objects.set(registration, {
+      contentLength: 30,
+      contentType: 'image/png',
+      lastModified: null,
+    });
   }
 
   /** The full set with the license entry replaced. */
@@ -184,31 +196,29 @@ describe('DriverDocumentsService.verifyApplicationDocuments', () => {
     {
       name: 'an oversize object',
       docs: fullSet(),
-      head: { contentLength: DRIVER_DOCUMENT_MAX_BYTES + 1, contentType: 'image/jpeg' },
-      reason: 'size',
-    },
-    {
-      name: 'an unknown size',
-      docs: fullSet(),
-      head: { contentLength: null, contentType: 'image/jpeg' },
+      head: {
+        contentLength: DRIVER_DOCUMENT_MAX_BYTES + 1,
+        contentType: 'image/jpeg',
+        lastModified: null,
+      },
       reason: 'size',
     },
     {
       name: 'a disallowed stored type',
       docs: withLicense(doc('drivers_license', license, 'text/html')),
-      head: { contentLength: 5, contentType: 'text/html' },
+      head: { contentLength: 5, contentType: 'text/html', lastModified: null },
       reason: 'content_type',
     },
     {
       name: 'a stored type that differs from the declared one',
       docs: withLicense(doc('drivers_license', license, 'image/png')),
-      head: { contentLength: 5, contentType: 'image/jpeg' },
+      head: { contentLength: 5, contentType: 'image/jpeg', lastModified: null },
       reason: 'content_type',
     },
     {
       name: 'a duplicate kind',
       docs: [...fullSet(), doc('drivers_license', license)],
-      head: { contentLength: 5, contentType: 'image/jpeg' },
+      head: { contentLength: 5, contentType: 'image/jpeg', lastModified: null },
       reason: 'duplicate_kind',
     },
   ])('rejects $name with DRIVER_DOCUMENT_INVALID ($reason)', async ({ docs, head, reason }) => {

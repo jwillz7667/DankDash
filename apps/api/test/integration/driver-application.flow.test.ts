@@ -73,7 +73,7 @@ describe('driver application (H-21 documents, L-3 roles)', () => {
     const body = res.json<UploadBody>();
     expect(body.key.startsWith(`drivers/${APPLICANT}/documents/${kind}/`)).toBe(true);
     // Simulate the phone's PUT landing in the private bucket.
-    bucket.objects.set(body.key, { contentLength: size, contentType });
+    bucket.objects.set(body.key, { contentLength: size, contentType, lastModified: null });
     return body.key;
   }
 
