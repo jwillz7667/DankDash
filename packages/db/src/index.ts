@@ -99,7 +99,13 @@ export {
   shiftLastActivityAt,
   type ShiftActivitySnapshot,
 } from './domain/driver-shift-staleness.js';
-export { seed, stableUuid, type SeedOptions, type SeedSummary } from './seed.js';
+export {
+  seed,
+  stableUuid,
+  truncateSeedTables,
+  type SeedOptions,
+  type SeedSummary,
+} from './seed.js';
 export {
   assertSeedAllowed,
   assertSeedNodeEnv,

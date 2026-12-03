@@ -1339,20 +1339,29 @@ export interface SeedSummary {
  * harness that already opened a transaction — every operation routes through
  * the supplied `db` handle.
  */
+/**
+ * TRUNCATE every domain table the seed writes. Shared with the
+ * `@dankdash/test-utils` scenarios so there is one list of seedable tables,
+ * not a hand-copied one that drifts from the schema.
+ */
+export async function truncateSeedTables(db: Database, logger?: Logger): Promise<void> {
+  logger?.info({ tables: TRUNCATE_TABLES.length }, 'seed: truncating tables');
+  // RESTART IDENTITY resets driver_location_history's bigserial counter so
+  // re-seeds produce identical ids on the partitioned write path.
+  const quoted = TRUNCATE_TABLES.map((t) => `"${t}"`).join(', ');
+  // Defence in depth for programmatic callers that skip the CLI guard.
+  assertSeedNodeEnv({ NODE_ENV: process.env['NODE_ENV'] });
+  // order_events / audit_log / ledger_entries carry a BEFORE TRUNCATE
+  // guard (migration 0034); the seed is one of the two sanctioned callers.
+  await truncateIncludingAppendOnlyDb(db, `TRUNCATE TABLE ${quoted} RESTART IDENTITY CASCADE`);
+}
+
 export async function seed(opts: SeedOptions): Promise<SeedSummary> {
   const { db, logger } = opts;
   const truncate = opts.truncate ?? true;
 
   if (truncate) {
-    logger?.info({ tables: TRUNCATE_TABLES.length }, 'seed: truncating tables');
-    // RESTART IDENTITY resets driver_location_history's bigserial counter so
-    // re-seeds produce identical ids on the partitioned write path.
-    const quoted = TRUNCATE_TABLES.map((t) => `"${t}"`).join(', ');
-    // Defence in depth for programmatic callers that skip the CLI guard.
-    assertSeedNodeEnv({ NODE_ENV: process.env['NODE_ENV'] });
-    // order_events / audit_log / ledger_entries carry a BEFORE TRUNCATE
-    // guard (migration 0034); the seed is one of the two sanctioned callers.
-    await truncateIncludingAppendOnlyDb(db, `TRUNCATE TABLE ${quoted} RESTART IDENTITY CASCADE`);
+    await truncateSeedTables(db, logger);
   }
 
   // -------- Users (customers + drivers + staff) ----------------------------

@@ -18,18 +18,15 @@
  *     catches it and rethrows whatever the callback returned/threw.
  */
 import { type Pool } from '@dankdash/db';
+import { DomainError, RepositoryError } from '@dankdash/types';
 
-class TestRollbackSentinel extends Error {
-  public override readonly name = 'TestRollbackSentinel';
+/** Control-flow sentinel that forces the rollback; never escapes this module. */
+class TestRollbackSentinel extends DomainError {
+  public readonly code = 'TEST_TRANSACTION_ROLLBACK';
+  public readonly statusCode = 500;
+
   constructor() {
     super('test transaction rolled back (expected)');
-  }
-}
-
-class TransactionNeverRanError extends Error {
-  public override readonly name = 'TransactionNeverRanError';
-  constructor() {
-    super('withTransaction: callback never ran');
   }
 }
 
@@ -60,7 +57,7 @@ export async function withTransaction<T>(pool: Pool, callback: (tx: Tx) => Promi
   if (captured === undefined) {
     // Should be unreachable — the transaction callback always runs to either
     // the value-capture path or the error-capture path before the sentinel.
-    throw new TransactionNeverRanError();
+    throw new RepositoryError('withTransaction: callback never ran');
   }
   if (captured.ok) return captured.value;
   throw captured.error;

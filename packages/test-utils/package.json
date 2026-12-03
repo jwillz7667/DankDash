@@ -23,8 +23,8 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "lint": "eslint src --max-warnings 0",
-    "test": "vitest run --passWithNoTests",
+    "lint": "eslint src test --max-warnings 0",
+    "test": "vitest run",
     "clean": "rm -rf dist"
   },
   "devDependencies": {

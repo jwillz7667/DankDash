@@ -11,21 +11,17 @@
  * America/Chicago; the literal IANA zone is exported here for callers that
  * derive their own anchors.
  */
+import { ValidationError } from '@dankdash/types';
 import { vi } from 'vitest';
 
 export const MN_TIMEZONE = 'America/Chicago';
 
-class InvalidDateInputError extends Error {
-  public override readonly name = 'InvalidDateInputError';
-  constructor(input: unknown) {
-    super(`freezeTime: invalid date input ${String(input)}`);
-  }
-}
-
 export function freezeTime(at: Date | string): Date {
   const date = at instanceof Date ? at : new Date(at);
   if (Number.isNaN(date.getTime())) {
-    throw new InvalidDateInputError(at);
+    throw new ValidationError(`freezeTime: invalid date input ${String(at)}`, {
+      input: String(at),
+    });
   }
   vi.useFakeTimers({ shouldAdvanceTime: false });
   vi.setSystemTime(date);

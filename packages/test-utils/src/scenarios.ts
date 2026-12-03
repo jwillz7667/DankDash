@@ -14,10 +14,17 @@
  */
 import {
   type Database,
+  dispensaries,
+  dispensaryListings,
+  pointToSql,
+  polygonToSql,
+  productCategories,
+  products,
   seed,
   type SeedSummary,
   stableUuid,
-  truncateIncludingAppendOnlyDb,
+  truncateSeedTables,
+  users,
 } from '@dankdash/db';
 import { pino } from 'pino';
 
@@ -28,121 +35,108 @@ export interface SeedScenarioResult {
   readonly summary: Partial<SeedSummary>;
 }
 
-const TRUNCATE_ALL_SQL = `
-  TRUNCATE TABLE
-    audit_log,
-    notifications, push_tokens,
-    metrc_transactions, age_verifications, compliance_checks,
-    dispatch_offers, driver_location_history, driver_shifts, drivers,
-    refunds, payouts, ledger_entries, payment_transactions, payment_methods,
-    order_events, order_status_history, order_items, orders,
-    cart_items, carts,
-    product_lab_results, dispensary_listings, products, product_categories,
-    user_id_documents, user_addresses, sessions,
-    dispensary_staff, dispensaries,
-    users
-  RESTART IDENTITY CASCADE;
-`;
-
 const SILENT_LOGGER = pino({ level: 'silent' });
 
-async function truncateAll(db: Database): Promise<void> {
-  await truncateIncludingAppendOnlyDb(db, TRUNCATE_ALL_SQL);
-}
+/** Stable ids for the 'minimal' scenario, so tests can reference them directly. */
+export const MINIMAL_SCENARIO_IDS = {
+  userId: stableUuid('minimal-user', 'alice'),
+  dispensaryId: stableUuid('minimal-dispensary', 'downtown'),
+  categoryId: stableUuid('minimal-category', 'flower'),
+  productId: stableUuid('minimal-product', 'house-flower'),
+  listingId: stableUuid(
+    'minimal-listing',
+    `${stableUuid('minimal-dispensary', 'downtown')}:${stableUuid('minimal-product', 'house-flower')}`,
+  ),
+} as const;
+
+// Sale hours inside the MN 08:00-02:00 cap (the dispensary may only narrow it).
+const MINIMAL_HOURS = Object.fromEntries(
+  ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'].map((day) => [
+    day,
+    { open: '08:00', close: '02:00' },
+  ]),
+);
 
 async function seedMinimal(db: Database): Promise<Partial<SeedSummary>> {
-  // We use the same stableUuid namespace so a 'minimal' scenario's IDs are
-  // stable across runs, just as the 'default' scenario's are. Tests can
-  // reference these IDs directly (e.g. `stableUuid('minimal-user', 'alice')`).
-  const userId = stableUuid('minimal-user', 'alice');
-  const dispensaryId = stableUuid('minimal-dispensary', 'downtown');
-  const categoryId = stableUuid('minimal-category', 'flower');
-  const productId = stableUuid('minimal-product', 'house-flower');
-  const listingId = stableUuid('minimal-listing', `${dispensaryId}:${productId}`);
+  const ids = MINIMAL_SCENARIO_IDS;
 
-  await db.execute(`
-    INSERT INTO users (id, email, status, role, dob, full_name, password_hash)
-    VALUES (
-      '${userId}',
-      'alice@example.test',
-      'active',
-      'consumer',
-      DATE '2000-01-01',
-      'Alice Customer',
-      '$seed$placeholder-not-bcrypt-do-not-use-in-prod'
-    );
-  `);
+  // Typed Drizzle inserts: every value is a bound parameter and the column
+  // set is checked against the schema at compile time, so the fixture cannot
+  // drift from the real tables again (audit I-1). No Restricted column (DOB,
+  // ID numbers) is written: the scenario needs a customer, not a KYC record.
+  await db.insert(users).values({
+    id: ids.userId,
+    email: 'alice@example.test',
+    passwordHash: '$seed$placeholder-not-argon2-do-not-use-in-prod',
+    role: 'customer',
+    status: 'active',
+    firstName: 'Alice',
+    lastName: 'Customer',
+  });
 
-  await db.execute(`
-    INSERT INTO dispensaries (
-      id, legal_name, dba, license_number, license_type,
-      license_issued_at, license_expires_at,
-      address_line1, city, region, postal_code,
-      location, delivery_polygon, hours_json,
-      is_accepting_orders
-    )
-    VALUES (
-      '${dispensaryId}',
-      'Minimal Dispensary LLC',
-      'Minimal',
-      'MN-TEST-001',
-      'retailer',
-      DATE '2025-01-01',
-      DATE '2030-01-01',
-      '100 Test St', 'Minneapolis', 'MN', '55401',
-      ST_GeogFromText('SRID=4326;POINT(-93.265 44.978)'),
-      ST_GeogFromText('SRID=4326;POLYGON((-93.30 44.95, -93.20 44.95, -93.20 45.00, -93.30 45.00, -93.30 44.95))'),
-      '{"mon":["08:00","26:00"],"tue":["08:00","26:00"],"wed":["08:00","26:00"],"thu":["08:00","26:00"],"fri":["08:00","26:00"],"sat":["08:00","26:00"],"sun":["08:00","26:00"]}'::jsonb,
-      true
-    );
-  `);
+  await db.insert(dispensaries).values({
+    id: ids.dispensaryId,
+    legalName: 'Minimal Dispensary LLC',
+    dba: 'Minimal',
+    licenseNumber: 'MN-TEST-001',
+    licenseType: 'retailer',
+    licenseIssuedAt: '2025-01-01',
+    licenseExpiresAt: '2030-01-01',
+    addressLine1: '100 Test St',
+    city: 'Minneapolis',
+    region: 'MN',
+    postalCode: '55401',
+    location: pointToSql({ type: 'Point', coordinates: [-93.265, 44.978] }),
+    deliveryPolygon: polygonToSql({
+      type: 'Polygon',
+      coordinates: [
+        [
+          [-93.3, 44.95],
+          [-93.2, 44.95],
+          [-93.2, 45.0],
+          [-93.3, 45.0],
+          [-93.3, 44.95],
+        ],
+      ],
+    }),
+    hoursJson: MINIMAL_HOURS,
+    isAcceptingOrders: true,
+    status: 'active',
+  });
 
-  await db.execute(`
-    INSERT INTO product_categories (id, slug, name, product_type)
-    VALUES ('${categoryId}', 'flower', 'Flower', 'flower');
-  `);
+  await db.insert(productCategories).values({
+    id: ids.categoryId,
+    slug: 'flower',
+    displayName: 'Flower',
+  });
 
-  await db.execute(`
-    INSERT INTO products (
-      id, category_id, brand, name, product_type,
-      strain_name, strain_type, thc_mg_total, weight_grams,
-      is_active
-    )
-    VALUES (
-      '${productId}',
-      '${categoryId}',
-      'Test Brand',
-      'House Flower 3.5g',
-      'flower',
-      'Test Strain',
-      'hybrid',
-      525,
-      3.5,
-      true
-    );
-  `);
+  await db.insert(products).values({
+    id: ids.productId,
+    categoryId: ids.categoryId,
+    brand: 'Test Brand',
+    name: 'House Flower 3.5g',
+    productType: 'flower',
+    strainType: 'hybrid',
+    thcMgPerUnit: '525',
+    weightGramsPerUnit: '3.5',
+    isActive: true,
+  });
 
-  await db.execute(`
-    INSERT INTO dispensary_listings (
-      id, dispensary_id, product_id, sku,
-      price_cents, inventory_quantity, is_published
-    )
-    VALUES (
-      '${listingId}',
-      '${dispensaryId}',
-      '${productId}',
-      'TEST-001',
-      4500,
-      100,
-      true
-    );
-  `);
+  await db.insert(dispensaryListings).values({
+    id: ids.listingId,
+    dispensaryId: ids.dispensaryId,
+    productId: ids.productId,
+    sku: 'TEST-001',
+    priceCents: 4500,
+    quantityAvailable: 100,
+    isActive: true,
+  });
 
   return { users: 1, dispensaries: 1, products: 1, listings: 1 };
 }
 
 export async function seedScenario(db: Database, name: ScenarioName): Promise<SeedScenarioResult> {
-  await truncateAll(db);
+  await truncateSeedTables(db);
 
   if (name === 'empty') {
     return { scenario: 'empty', summary: {} };
