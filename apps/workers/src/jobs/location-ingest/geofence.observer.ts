@@ -91,7 +91,11 @@ export function createGeofenceObserver(deps: GeofenceObserverDeps): GeofenceObse
     // DB row is authoritative — if it doesn't agree, skip.
     // The ping carries `drivers.id`; `orders.driver_id` is the driver's
     // `users.id`. Resolve before comparing (audit M-15).
-    if (!(await pingDriverOwnsOrder(deps.drivers, driverId, order.driverId))) {
+    const assignedUserId = order.driverId;
+    if (
+      assignedUserId === null ||
+      !(await pingDriverOwnsOrder(deps.drivers, driverId, assignedUserId))
+    ) {
       log.warn(
         { orderId, payloadDriverId: driverId, orderDriverId: order.driverId },
         'geofence: ping references order whose driver_id no longer matches — skipping',
@@ -119,7 +123,7 @@ export function createGeofenceObserver(deps: GeofenceObserverDeps): GeofenceObse
       await transitionOrderFromWorker(deps.orders, {
         orderId,
         event: 'DRIVER_ARRIVED',
-        actor: { role: 'driver', userId: order.driverId },
+        actor: { role: 'driver', userId: assignedUserId },
         payload: {
           trigger: 'geofence',
           lat,

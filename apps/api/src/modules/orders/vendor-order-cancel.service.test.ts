@@ -41,6 +41,7 @@ function makeRig(fail: Error | null = null): {
         result: { orderId: req.orderId, fromStatus: 'awaiting_driver', toStatus: 'canceled' },
         deferredEvent: new OrderTransitionedEvent({
           orderId: req.orderId,
+          eventId: '01935f3d-0000-7000-8000-00000000c001',
           fromStatus: 'awaiting_driver',
           toStatus: 'canceled',
           event: req.event,
