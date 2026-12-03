@@ -8,6 +8,7 @@ import {
   inArray,
   isNotNull,
   isNull,
+  lt,
   lte,
   sql,
   type SQL,
@@ -111,6 +112,13 @@ export interface MetrcCreateIfAbsentResult {
   readonly created: boolean;
 }
 
+/**
+ * First key of the two-key advisory lock taken per Metrc receipt id in
+ * `markReconciled`. A fixed namespace keeps these locks from colliding
+ * with single-key advisory locks taken elsewhere (push tokens, migrations).
+ */
+export const METRC_RECEIPT_LOCK_NAMESPACE = 734_201;
+
 export class MetrcTransactionsRepository extends BaseRepository {
   async findById(id: string): Promise<MetrcTransaction | null> {
     const [row] = await this.db
@@ -175,6 +183,21 @@ export class MetrcTransactionsRepository extends BaseRepository {
       .where(inArray(metrcTransactions.metrcReceiptId, [...receiptIds]));
   }
 
+  /**
+   * Rows for the given orders, in any status. Reconciliation uses it
+   * before calling an upstream receipt "unexpected": a receipt carrying
+   * `ExternalReceiptNumber = order id` may belong to a row that is still
+   * pending after an ambiguous POST, or that went terminal `failed` even
+   * though the POST landed (audit H-7).
+   */
+  async listByOrderIds(orderIds: readonly string[]): Promise<readonly MetrcTransaction[]> {
+    if (orderIds.length === 0) return [];
+    return this.db
+      .select()
+      .from(metrcTransactions)
+      .where(inArray(metrcTransactions.orderId, [...orderIds]));
+  }
+
   async create(
     input: Omit<NewMetrcTransaction, 'id'> & { readonly id?: string },
   ): Promise<MetrcTransaction> {
@@ -209,8 +232,15 @@ export class MetrcTransactionsRepository extends BaseRepository {
    * or `disputed` with `delivered_at` set, since a dispute does not undo
    * the sale) and have no metrc_transactions row at all. Oldest first so a
    * backlog drains in delivery order.
+   *
+   * `deliveredAtOrAfter` / `deliveredBefore` split the sweep (audit H-8):
+   * recent misses are enqueued for reporting, older ones are held for
+   * manual review instead of being POSTed long after the sale.
    */
-  async listCompletedSalesWithoutRow(limit: number): Promise<readonly string[]> {
+  async listCompletedSalesWithoutRow(
+    limit: number,
+    range: { readonly deliveredAtOrAfter?: Date; readonly deliveredBefore?: Date } = {},
+  ): Promise<readonly string[]> {
     if (!Number.isInteger(limit) || limit < 1) {
       throw new RepositoryError(
         `listCompletedSalesWithoutRow: limit must be a positive integer, got ${String(limit)}`,
@@ -223,6 +253,12 @@ export class MetrcTransactionsRepository extends BaseRepository {
         and(
           inArray(orders.status, ['delivered', 'disputed']),
           isNotNull(orders.deliveredAt),
+          range.deliveredAtOrAfter === undefined
+            ? undefined
+            : gte(orders.deliveredAt, range.deliveredAtOrAfter),
+          range.deliveredBefore === undefined
+            ? undefined
+            : lt(orders.deliveredAt, range.deliveredBefore),
           sql`NOT EXISTS (SELECT 1 FROM ${metrcTransactions} m WHERE m.order_id = ${orders.id})`,
         ),
       )
@@ -417,26 +453,34 @@ export class MetrcTransactionsRepository extends BaseRepository {
    * row to an upstream Metrc receipt. Sets `status='reconciled'` and
    * stamps the Metrc-assigned receipt id onto the row.
    *
-   * Each upstream receipt may be consumed by exactly one row: the UPDATE
-   * is guarded by `NOT EXISTS` on another row already holding the same
-   * receipt id, and returns null when that guard (or a missing row)
-   * stops it.
+   * Each upstream receipt may be consumed by exactly one row. The guarded
+   * UPDATE (`NOT EXISTS` another row holding the receipt) runs under a
+   * transaction-scoped advisory lock keyed on the receipt id, so two
+   * concurrent reconciliations (a manual rerun, a second replica) are
+   * serialised: under READ COMMITTED the second UPDATE takes its snapshot
+   * after the first committed and sees the holder. Returns null when the
+   * guard (or a missing row) stops it.
    */
   async markReconciled(id: string, receiptId: string): Promise<MetrcTransaction | null> {
     if (receiptId.length === 0) {
       throw new RepositoryError('markReconciled: receiptId must be a non-empty string');
     }
-    const [row] = await this.db
-      .update(metrcTransactions)
-      .set({ status: 'reconciled', metrcReceiptId: receiptId, updatedAt: new Date() })
-      .where(
-        and(
-          eq(metrcTransactions.id, id),
-          sql`NOT EXISTS (SELECT 1 FROM ${metrcTransactions} other WHERE other.metrc_receipt_id = ${receiptId} AND other.id <> ${id})`,
-        ),
-      )
-      .returning();
-    return row ?? null;
+    return this.db.transaction(async (tx) => {
+      await tx.execute(
+        sql`SELECT pg_advisory_xact_lock(${METRC_RECEIPT_LOCK_NAMESPACE}, hashtext(${receiptId}))`,
+      );
+      const [row] = await tx
+        .update(metrcTransactions)
+        .set({ status: 'reconciled', metrcReceiptId: receiptId, updatedAt: new Date() })
+        .where(
+          and(
+            eq(metrcTransactions.id, id),
+            sql`NOT EXISTS (SELECT 1 FROM ${metrcTransactions} other WHERE other.metrc_receipt_id = ${receiptId} AND other.id <> ${id})`,
+          ),
+        )
+        .returning();
+      return row ?? null;
+    });
   }
 
   private fence(id: string, leaseToken: string): SQL | undefined {

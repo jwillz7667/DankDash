@@ -43,6 +43,7 @@ import {
   newId,
   stableUuid,
 } from '../../src/index.js';
+import { METRC_RECEIPT_LOCK_NAMESPACE } from '../../src/repositories/compliance.repo.js';
 import { type GeoPoint } from '../../src/schema/custom-types.js';
 import { getPool, seedDefault } from '../setup.js';
 
@@ -2071,6 +2072,122 @@ describe('repository coverage', () => {
       expect(second.created).toBe(false);
       expect(second.row?.id).toBe(first.row?.id);
       expect(await metrc.listCompletedSalesWithoutRow(10_000)).not.toContain(orderId);
+    });
+
+    it('MetrcTransactionsRepository.markReconciled: concurrent claims on one receipt yield one holder (audit H-7)', async () => {
+      const pool = getPool();
+      const metrc = new MetrcTransactionsRepository(pool.db);
+      const rowIds: string[] = [];
+      for (let i = 0; i < 6; i += 1) {
+        const shortCode = `MK${Math.floor(Math.random() * 1_000_000)}`;
+        const [order] = await pool.sql<{ id: string }[]>`
+          INSERT INTO orders (
+            short_code, user_id, dispensary_id, delivery_address_id,
+            subtotal_cents, cannabis_tax_cents, sales_tax_cents,
+            delivery_fee_cents, total_cents,
+            compliance_check_payload, delivery_address_snapshot
+          )
+          VALUES (
+            ${shortCode}, ${ALICE}, ${MPLS}, ${ADDR_ALICE},
+            1_000, 0, 0, 0, 1_000,
+            '{}'::jsonb, '{}'::jsonb
+          )
+          RETURNING id
+        `;
+        const row = await metrc.create({ orderId: order!.id, packageTags: ['T'] });
+        rowIds.push(row.id);
+      }
+      const receiptId = `rcpt-race-${newId()}`;
+      const results = await Promise.all(rowIds.map((id) => metrc.markReconciled(id, receiptId)));
+      expect(results.filter((r) => r !== null)).toHaveLength(1);
+      expect(await metrc.listByReceiptIds([receiptId])).toHaveLength(1);
+
+      // Deterministic interleaving: another reconciler holds the receipt
+      // lock and has written its claim but not committed. Our call must
+      // wait for it and then see the holder, not race past the NOT EXISTS.
+      const [first, second] = rowIds.slice(-2) as [string, string];
+      await pool.sql`
+        UPDATE metrc_transactions SET status = 'pending', metrc_receipt_id = NULL
+        WHERE id IN (${first}, ${second})
+      `;
+      const contested = `rcpt-held-${newId()}`;
+      let releaseHolder: () => void = () => undefined;
+      const holderMayCommit = new Promise<void>((resolve) => {
+        releaseHolder = resolve;
+      });
+      let holderLocked: () => void = () => undefined;
+      const holderHasLock = new Promise<void>((resolve) => {
+        holderLocked = resolve;
+      });
+      const holder = pool.sql.begin(async (tx) => {
+        await tx`SELECT pg_advisory_xact_lock(${METRC_RECEIPT_LOCK_NAMESPACE}, hashtext(${contested}))`;
+        await tx`
+          UPDATE metrc_transactions SET status = 'reconciled', metrc_receipt_id = ${contested}
+          WHERE id = ${first}
+        `;
+        holderLocked();
+        await holderMayCommit;
+      });
+      await holderHasLock;
+      let settled = false;
+      const ours = metrc.markReconciled(second, contested).then((r) => {
+        settled = true;
+        return r;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      expect(settled).toBe(false);
+      releaseHolder();
+      await holder;
+      expect(await ours).toBeNull();
+      expect((await metrc.listByReceiptIds([contested])).map((r) => r.id)).toEqual([first]);
+    });
+
+    it('MetrcTransactionsRepository: listByOrderIds returns rows in any status, and the anti-join honours its delivered_at range (audit H-7/H-8)', async () => {
+      const pool = getPool();
+      const metrc = new MetrcTransactionsRepository(pool.db);
+      async function deliveredOrder(deliveredAt: Date): Promise<string> {
+        const shortCode = `MB${Math.floor(Math.random() * 1_000_000)}`;
+        const [order] = await pool.sql<{ id: string }[]>`
+          INSERT INTO orders (
+            short_code, user_id, dispensary_id, delivery_address_id,
+            subtotal_cents, cannabis_tax_cents, sales_tax_cents,
+            delivery_fee_cents, total_cents,
+            compliance_check_payload, delivery_address_snapshot
+          )
+          VALUES (
+            ${shortCode}, ${ALICE}, ${MPLS}, ${ADDR_ALICE},
+            1_000, 0, 0, 0, 1_000,
+            '{}'::jsonb, '{}'::jsonb
+          )
+          RETURNING id
+        `;
+        // Repository fixture only: the anti-join reads status + delivered_at.
+        await pool.sql`
+          UPDATE orders SET status = 'delivered', delivered_at = ${deliveredAt.toISOString()}::timestamptz
+          WHERE id = ${order!.id}
+        `;
+        return order!.id;
+      }
+      const cutoff = new Date();
+      const recent = await deliveredOrder(new Date(cutoff.getTime() + 60_000));
+      const old = await deliveredOrder(new Date(cutoff.getTime() - 30 * 24 * 3_600_000));
+
+      const recentOnly = await metrc.listCompletedSalesWithoutRow(10_000, {
+        deliveredAtOrAfter: cutoff,
+      });
+      expect(recentOnly).toContain(recent);
+      expect(recentOnly).not.toContain(old);
+      const oldOnly = await metrc.listCompletedSalesWithoutRow(10_000, {
+        deliveredBefore: cutoff,
+      });
+      expect(oldOnly).toContain(old);
+      expect(oldOnly).not.toContain(recent);
+
+      const failed = await metrc.create({ orderId: old, packageTags: [], status: 'failed' });
+      const pending = await metrc.create({ orderId: recent, packageTags: ['T'] });
+      const found = await metrc.listByOrderIds([old, recent]);
+      expect(new Set(found.map((r) => r.id))).toEqual(new Set([failed.id, pending.id]));
+      expect(await metrc.listByOrderIds([])).toEqual([]);
     });
 
     it('AgeVerificationsRepository: latestPassed + findForOrder + findByProviderSessionId', async () => {
