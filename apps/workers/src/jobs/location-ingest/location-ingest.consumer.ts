@@ -31,6 +31,13 @@
  *     it is copied to the dead-letter stream with the error and ACKed, so
  *     it can never wedge ingest for every driver again.
  *
+ *     Only a poison entry counts toward that cap: one whose write failed
+ *     with a data error (SQLSTATE class 22 or 23), or while other entries
+ *     of the same fallback were written fine. When every entry fails with
+ *     anything else (Postgres down, pool exhausted) the failure is the
+ *     infrastructure's, and the entries stay pending however often they
+ *     were delivered, so an outage never dead-letters the driver trail.
+ *
  * The writer persists history and `current_location` in one transaction,
  * idempotently per stream entry, so a redelivery is harmless.
  */
@@ -342,29 +349,40 @@ export class LocationIngestConsumer {
    */
   private async flushEachOnItsOwn(entries: readonly PendingEntry[]): Promise<PendingEntry[]> {
     const committed: PendingEntry[] = [];
+    const failures: Array<{ readonly entry: PendingEntry; readonly err: unknown }> = [];
     for (const entry of entries) {
       try {
         await this.flushBatch([entry.item]);
         await this.ack(entry.streamId);
         committed.push(entry);
       } catch (err) {
-        const deliveries = this.deliveries.get(entry.streamId) ?? 1;
-        const message = err instanceof Error ? err.message : String(err);
-        if (deliveries >= this.maxDeliveries) {
-          await this.deadLetter(entry, deliveries, message);
-        } else {
-          this.logger.warn(
-            {
-              event: 'location-ingest.entry_failed',
-              streamId: entry.streamId,
-              deliveries,
-              maxDeliveries: this.maxDeliveries,
-              err: message,
-            },
-            'location-ingest: entry persistence failed; will be redelivered',
-          );
-        }
+        failures.push({ entry, err });
       }
+    }
+    // A sibling written fine proves the database is up, so whatever made
+    // this entry fail is the entry itself.
+    const databaseHealthy = committed.length > 0;
+    for (const { entry, err } of failures) {
+      const deliveries = this.deliveries.get(entry.streamId) ?? 1;
+      const message = err instanceof Error ? err.message : String(err);
+      const poison = databaseHealthy || isDataError(err);
+      if (poison && deliveries >= this.maxDeliveries) {
+        await this.deadLetter(entry, deliveries, message);
+        continue;
+      }
+      this.logger.warn(
+        {
+          event: poison ? 'location-ingest.entry_failed' : 'location-ingest.entry_failed_transient',
+          streamId: entry.streamId,
+          deliveries,
+          maxDeliveries: this.maxDeliveries,
+          sqlState: sqlStateOf(err),
+          err: message,
+        },
+        poison
+          ? 'location-ingest: entry persistence failed; will be redelivered'
+          : 'location-ingest: entry persistence failed and no write succeeded; treated as an infrastructure failure, left pending',
+      );
     }
     return committed;
   }
@@ -461,6 +479,26 @@ export class LocationIngestConsumer {
       );
     }
   }
+}
+
+/**
+ * SQLSTATE of a database error, following `cause` links (drizzle wraps the
+ * driver's error). Undefined for anything that is not a database error.
+ */
+export function sqlStateOf(err: unknown): string | undefined {
+  let current: unknown = err;
+  for (let depth = 0; depth < 5 && typeof current === 'object' && current !== null; depth += 1) {
+    const code = (current as { code?: unknown }).code;
+    if (typeof code === 'string' && /^[0-9A-Z]{5}$/u.test(code)) return code;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return undefined;
+}
+
+/** Data exception (22xxx) or integrity violation (23xxx): the row itself is bad. */
+export function isDataError(err: unknown): boolean {
+  const state = sqlStateOf(err);
+  return state !== undefined && (state.startsWith('22') || state.startsWith('23'));
 }
 
 function sleep(ms: number): Promise<void> {

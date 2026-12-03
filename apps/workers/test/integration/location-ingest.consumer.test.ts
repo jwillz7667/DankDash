@@ -38,10 +38,18 @@ async function publishPing(redis: Redis, driverId: string): Promise<string> {
   });
 }
 
+function sqlError(code: string, message: string): Error {
+  // drizzle wraps the driver error; the SQLSTATE sits on the cause.
+  const cause = Object.assign(new Error(message), { code });
+  return new Error(`Failed query: ${message}`, { cause });
+}
+
 describe('LocationIngestConsumer poison handling', () => {
   let redis: Redis;
   let producer: Redis;
   const group = `test-ingest-${uuidv7()}`;
+  const transientGroup = `test-ingest-transient-${uuidv7()}`;
+  const dataGroup = `test-ingest-data-${uuidv7()}`;
   const deadLetter = `test:dead-letter:${uuidv7()}`;
 
   beforeAll(() => {
@@ -52,7 +60,9 @@ describe('LocationIngestConsumer poison handling', () => {
   });
 
   afterAll(async () => {
-    await redis.xgroup('DESTROY', REALTIME_STREAM_KEY, group);
+    for (const g of [group, transientGroup, dataGroup]) {
+      await redis.xgroup('DESTROY', REALTIME_STREAM_KEY, g);
+    }
     await redis.del(deadLetter);
     redis.disconnect();
     producer.disconnect();
@@ -71,7 +81,7 @@ describe('LocationIngestConsumer poison handling', () => {
       deadLetterStreamKey: deadLetter,
       flushBatch: (items: readonly LocationIngestItem[]) => {
         if (items.some((i) => i.payload.driverId === POISON_DRIVER)) {
-          return Promise.reject(new Error('numeric field overflow'));
+          return Promise.reject(sqlError('22003', 'numeric field overflow'));
         }
         written.push(...items.map((i) => i.streamId));
         return Promise.resolve();
@@ -101,7 +111,73 @@ describe('LocationIngestConsumer poison handling', () => {
     expect(parked).toHaveLength(1);
     const fields = parked[0]?.[1] ?? [];
     expect(fields[fields.indexOf('streamId') + 1]).toBe(poison);
-    expect(fields[fields.indexOf('error') + 1]).toBe('numeric field overflow');
+    expect(fields[fields.indexOf('error') + 1]).toBe('Failed query: numeric field overflow');
     expect(written).toEqual([goodA, goodB]);
+  });
+  it('never dead-letters during a database outage, however often entries were delivered', async () => {
+    const deadLetterKey = `${deadLetter}:transient`;
+    let databaseUp = false;
+    const written: string[] = [];
+    const consumer = new LocationIngestConsumer({
+      redis,
+      logger: LOGGER,
+      group: transientGroup,
+      blockMs: 50,
+      recoverIdleMs: 0,
+      maxDeliveries: 2,
+      deadLetterStreamKey: deadLetterKey,
+      flushBatch: (items: readonly LocationIngestItem[]) => {
+        if (!databaseUp) {
+          return Promise.reject(sqlError('08006', 'connection failure'));
+        }
+        written.push(...items.map((i) => i.streamId));
+        return Promise.resolve();
+      },
+    });
+    await consumer.ensureGroup();
+    const a = await publishPing(producer, uuidv7());
+    const b = await publishPing(producer, uuidv7());
+
+    for (let i = 0; i < 4; i += 1) await consumer.runOnce();
+    expect(await redis.xlen(deadLetterKey)).toBe(0);
+    const pending = (await redis.xpending(REALTIME_STREAM_KEY, transientGroup)) as [
+      number,
+      ...unknown[],
+    ];
+    expect(pending[0]).toBe(2);
+
+    databaseUp = true;
+    await consumer.runOnce();
+    expect(written).toEqual([a, b]);
+    const after = (await redis.xpending(REALTIME_STREAM_KEY, transientGroup)) as [
+      number,
+      ...unknown[],
+    ];
+    expect(after[0]).toBe(0);
+    await redis.del(deadLetterKey);
+  });
+
+  it('dead-letters a lone entry that fails with a data error (SQLSTATE 22/23)', async () => {
+    const deadLetterKey = `${deadLetter}:data`;
+    const consumer = new LocationIngestConsumer({
+      redis,
+      logger: LOGGER,
+      group: dataGroup,
+      blockMs: 50,
+      recoverIdleMs: 0,
+      maxDeliveries: 2,
+      deadLetterStreamKey: deadLetterKey,
+      flushBatch: () => Promise.reject(sqlError('22003', 'numeric field overflow')),
+    });
+    await consumer.ensureGroup();
+    const poison = await publishPing(producer, POISON_DRIVER);
+
+    await consumer.runOnce();
+    await consumer.runOnce();
+    const parked = await redis.xrange(deadLetterKey, '-', '+');
+    expect(parked).toHaveLength(1);
+    const fields = parked[0]?.[1] ?? [];
+    expect(fields[fields.indexOf('streamId') + 1]).toBe(poison);
+    await redis.del(deadLetterKey);
   });
 });
