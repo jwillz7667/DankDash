@@ -3,6 +3,7 @@
  * a consumer `refund.issued` dispatch addressed to the order owner, keyed
  * by refundId for idempotency, and that the listener never throws.
  */
+import { type OrdersRepository } from '@dankdash/db';
 import { describe, expect, it } from 'vitest';
 import { RefundIssuedEvent } from '../payments/refund-issued.events.js';
 import {
@@ -40,9 +41,17 @@ function buildEvent(): RefundIssuedEvent {
   });
 }
 
-function buildListener(dispatcher: FakeDispatcher): RefundNotificationsListener {
+const SHORT_CODE = 'DD4K2Q';
+
+function buildListener(
+  dispatcher: FakeDispatcher,
+  order: { readonly shortCode: string } | null = { shortCode: SHORT_CODE },
+): RefundNotificationsListener {
   return new RefundNotificationsListener({
     dispatcher: dispatcher as unknown as NotificationDispatcher,
+    orders: {
+      findById: () => Promise.resolve(order),
+    } as unknown as OrdersRepository,
   });
 }
 
@@ -56,7 +65,12 @@ describe('RefundNotificationsListener', () => {
       {
         userId: USER_ID,
         templateKey: 'refund.issued',
-        payload: { orderId: ORDER_ID, amountCents: 1_999, reason: 'Item out of stock.' },
+        payload: {
+          orderId: ORDER_ID,
+          shortCode: SHORT_CODE,
+          amountCents: 1_999,
+          reason: 'Item out of stock.',
+        },
         appVariant: 'consumer',
         idempotencyKey: REFUND_ID,
       },
@@ -68,5 +82,11 @@ describe('RefundNotificationsListener', () => {
     dispatcher.shouldThrow = true;
 
     await expect(buildListener(dispatcher).onRefundIssued(buildEvent())).resolves.toBeUndefined();
+  });
+
+  it('skips (without throwing) when the order cannot be found', async () => {
+    const dispatcher = new FakeDispatcher();
+    await buildListener(dispatcher, null).onRefundIssued(buildEvent());
+    expect(dispatcher.calls).toEqual([]);
   });
 });

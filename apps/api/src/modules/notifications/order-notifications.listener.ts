@@ -104,6 +104,7 @@ export class OrderNotificationsListener {
           // push; ASAP orders omit the field and read as before.
           payload: {
             orderId: order.id,
+            shortCode: order.shortCode,
             dispensaryName,
             ...(order.scheduledFor === null
               ? {}
@@ -118,7 +119,7 @@ export class OrderNotificationsListener {
         await this.deps.dispatcher.dispatch({
           userId: order.userId,
           templateKey: 'order.prepping',
-          payload: { orderId: order.id, dispensaryName },
+          payload: { orderId: order.id, shortCode: order.shortCode, dispensaryName },
           appVariant: 'consumer',
           idempotencyKey,
         });
@@ -128,7 +129,7 @@ export class OrderNotificationsListener {
         await this.deps.dispatcher.dispatch({
           userId: order.userId,
           templateKey: 'order.ready',
-          payload: { orderId: order.id, dispensaryName },
+          payload: { orderId: order.id, shortCode: order.shortCode, dispensaryName },
           appVariant: 'consumer',
           idempotencyKey,
         });
@@ -140,7 +141,7 @@ export class OrderNotificationsListener {
         await this.deps.dispatcher.dispatch({
           userId: order.userId,
           templateKey: 'order.driver_assigned',
-          payload: { orderId: order.id, driverFirstName },
+          payload: { orderId: order.id, shortCode: order.shortCode, driverFirstName },
           appVariant: 'consumer',
           idempotencyKey,
         });
@@ -152,7 +153,7 @@ export class OrderNotificationsListener {
         await this.deps.dispatcher.dispatch({
           userId: order.userId,
           templateKey: 'order.picked_up',
-          payload: { orderId: order.id, driverFirstName },
+          payload: { orderId: order.id, shortCode: order.shortCode, driverFirstName },
           appVariant: 'consumer',
           idempotencyKey,
         });
@@ -164,7 +165,7 @@ export class OrderNotificationsListener {
         await this.deps.dispatcher.dispatch({
           userId: order.userId,
           templateKey: 'order.arrived',
-          payload: { orderId: order.id, driverFirstName },
+          payload: { orderId: order.id, shortCode: order.shortCode, driverFirstName },
           appVariant: 'consumer',
           idempotencyKey,
         });
@@ -174,7 +175,7 @@ export class OrderNotificationsListener {
         await this.deps.dispatcher.dispatch({
           userId: order.userId,
           templateKey: 'order.completed',
-          payload: { orderId: order.id, totalCents: order.totalCents },
+          payload: { orderId: order.id, shortCode: order.shortCode, totalCents: order.totalCents },
           appVariant: 'consumer',
           idempotencyKey,
         });
@@ -186,6 +187,7 @@ export class OrderNotificationsListener {
           templateKey: 'payment.failed',
           payload: {
             orderId: order.id,
+            shortCode: order.shortCode,
             amountCents: order.totalCents,
             reason: 'Your payment method was declined.',
           },
@@ -200,6 +202,7 @@ export class OrderNotificationsListener {
           templateKey: 'order.canceled',
           payload: {
             orderId: order.id,
+            shortCode: order.shortCode,
             reason: order.cancelReason ?? 'Your order was canceled.',
           },
           appVariant: 'consumer',
@@ -213,6 +216,7 @@ export class OrderNotificationsListener {
           templateKey: 'order.rejected',
           payload: {
             orderId: order.id,
+            shortCode: order.shortCode,
             dispensaryName,
             reason: event.reason ?? 'The dispensary was unable to accept your order.',
           },

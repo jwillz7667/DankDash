@@ -178,6 +178,44 @@ describe('handleLocationUpdate — server-authoritative routing identity (H6)', 
     expect(payload['lng']).toBe(-93.265);
   });
 
+  it('drops out-of-range telemetry instead of publishing it, keeping the position (audit H-20)', async () => {
+    const { membership } = makeMembership(null);
+    const { socket } = makeSocket();
+    const { redis, lastEnvelope } = makeRedis();
+    const { logger } = makeLogger();
+
+    await handleLocationUpdate(
+      ctxOf({
+        membership,
+        socket,
+        redis,
+        logger,
+        payload: { ...VALID_PAYLOAD, speedMps: 1e9, accuracyMeters: 5e7, headingDeg: -1 },
+      }),
+    );
+
+    const payload = lastEnvelope().event.payload as Record<string, unknown>;
+    expect(payload['speedMps']).toBeNull();
+    expect(payload['accuracyMeters']).toBeNull();
+    expect(payload['headingDeg']).toBeNull();
+    expect(payload['lat']).toBe(44.978);
+  });
+
+  it('treats the iOS -1 speed sentinel as unknown', async () => {
+    const { membership } = makeMembership(null);
+    const { socket } = makeSocket();
+    const { redis, lastEnvelope } = makeRedis();
+    const { logger } = makeLogger();
+
+    await handleLocationUpdate(
+      ctxOf({ membership, socket, redis, logger, payload: { ...VALID_PAYLOAD, speedMps: -1 } }),
+    );
+
+    const payload = lastEnvelope().event.payload as Record<string, unknown>;
+    expect(payload['speedMps']).toBeNull();
+    expect(payload['accuracyMeters']).toBe(10);
+  });
+
   it('publishes null ids when the driver has no active delivery (router then drops it)', async () => {
     const { membership } = makeMembership(null);
     const { socket } = makeSocket();

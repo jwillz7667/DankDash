@@ -96,6 +96,20 @@ export class UsersRepository extends BaseRepository {
     return row ?? null;
   }
 
+  /**
+   * Active, non-deleted users holding any of `roles`. Used to address
+   * platform-admin escalations (Metrc failures) without a hardcoded list.
+   */
+  async listActiveByRoles(roles: readonly UserRole[]): Promise<readonly User[]> {
+    if (roles.length === 0) return [];
+    return this.db
+      .select()
+      .from(users)
+      .where(
+        and(inArray(users.role, [...roles]), eq(users.status, 'active'), isNull(users.deletedAt)),
+      );
+  }
+
   async findByEmail(email: string): Promise<User | null> {
     const [row] = await this.db.select().from(users).where(eq(users.email, email)).limit(1);
     return row ?? null;

@@ -38,3 +38,11 @@ export {
   decodeRealtimeControl,
   type RealtimeControlMessage,
 } from './control.js';
+
+export {
+  LOCATION_BOUNDS,
+  boundLocationField,
+  lenientLocationField,
+  strictLocationField,
+  type LocationBoundedField,
+} from './location-bounds.js';

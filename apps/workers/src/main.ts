@@ -6,12 +6,12 @@
  * own folder under `src/jobs/` — this file only wires them together.
  *
  * The process stays alive by virtue of the node-cron timers; SIGTERM
- * triggers a graceful shutdown that stops the cron, drains in-flight
- * jobs (none currently), closes the metrics HTTP listener, flushes
+ * triggers a graceful shutdown that stops the cron, waits (bounded) for
+ * in-flight ticks tracked by `workerTicks` and in-flight offer pushes,
+ * stops location ingest, closes the metrics HTTP listener, flushes
  * pending OTel spans, and finally closes the db pool. Railway sends
- * SIGTERM 30s before SIGKILL on rolling restarts, which is plenty for
- * the payout job — the only mutation it performs is bounded per
- * recipient.
+ * SIGKILL 30 s after SIGTERM; the drain budget and a hard deadline keep
+ * the whole sequence under that (audit M-5).
  *
  * Observability bootstrap order matters:
  *   1. `./tracing.js`  — must be FIRST so OTel's require-hooks can
@@ -29,24 +29,29 @@
 /* eslint-disable import/order -- tracing must be imported before any other module that OTel auto-instruments (pg, undici, etc.). */
 import { workersOtelHandle } from './tracing.js';
 import { AeropayAuth, AeropayClient, HttpClient, createUndiciDispatcher } from '@dankdash/aeropay';
-import { assertBootEnv, createLogger, loadEnv } from '@dankdash/config';
+import { apnsBundleIdsByAppVariant, assertBootEnv, createLogger, loadEnv } from '@dankdash/config';
 import {
   CartsRepository,
   DispatchOffersRepository,
   DispensariesRepository,
+  DispensaryStaffRepository,
   DriverLocationHistoryRepository,
   DriverShiftsRepository,
   DriversRepository,
   LedgerEntriesRepository,
   MetrcTransactionsRepository,
+  NotificationPreferencesRepository,
+  NotificationsRepository,
   OrderItemsRepository,
   OrdersRepository,
   PartitionsRepository,
   PaymentTransactionsRepository,
   PasswordResetTokensRepository,
   PayoutsRepository,
+  PushTokensRepository,
   RefundsRepository,
   SessionsRepository,
+  UsersRepository,
   WebhookEventsProcessedRepository,
   assignHeldDriverEarnings,
   claimUnpaidEntriesForPayout,
@@ -62,12 +67,20 @@ import {
   MetrcClient,
   createUndiciDispatcher as createMetrcDispatcher,
 } from '@dankdash/metrc';
+import {
+  ApnsProvider,
+  NotificationDispatcher,
+  ResendEmailProvider,
+  createResendHttpEmailsApi,
+  type NotificationProvider,
+} from '@dankdash/notifications';
 import { configureRegistry } from '@dankdash/observability';
 import { publishRealtimeEvent, type PublishRealtimeEventInput } from '@dankdash/realtime-events';
 import { R2Storage } from '@dankdash/storage';
 import { Redis } from 'ioredis';
 import { uuidv7 } from 'uuidv7';
 import { createCronMetrics } from './instrumentation/cron-spans.js';
+import { createMetrcMetrics } from './instrumentation/metrc-metrics.js';
 import { createMetricsServer } from './instrumentation/metrics-server.js';
 import { scheduleDispatchJob, scheduleOfferExpiryJob } from './jobs/dispatch/index.js';
 import { scheduleScheduledReleaseJob } from './jobs/scheduled-release/index.js';
@@ -80,15 +93,29 @@ import {
 } from './jobs/location-ingest/index.js';
 import { scheduleMetrcReconciliationJob } from './jobs/metrc-reconciliation/index.js';
 import { scheduleMetrcReportingJob } from './jobs/metrc-reporting/index.js';
+import { createMetrcAlertNotifier } from './jobs/metrc-shared/metrc-alert-notifier.js';
 import { scheduleMonthlyPartitionRolloverJob } from './jobs/monthly-partition-rollover/index.js';
+import { withOfferPush } from './jobs/offer-push/offer-push.js';
 import {
   ParquetPartitionArchiver,
   schedulePartitionManagementJob,
 } from './jobs/partition-management/index.js';
+import {
+  RefusingPartitionArchiver,
+  resolveArchiveBucket,
+} from './jobs/partition-management/archive-target.js';
 import { schedulePayoutReconciliationJob } from './jobs/payout-reconciliation/index.js';
 import { schedulePaymentReversalJob, schedulePayoutJob } from './jobs/payouts/index.js';
 import { scheduleTtlSweeperJob } from './jobs/ttl-sweeper/index.js';
 import { scheduleWebhookEventsCleanupJob } from './jobs/webhook-events/index.js';
+import { RedisDedupeStore } from './lib/redis-dedupe-store.js';
+import {
+  SHUTDOWN_HARD_DEADLINE_MS,
+  SHUTDOWN_TICK_DRAIN_MS,
+  assertMetrcEnabledInProduction,
+  requestRedisOptions,
+} from './lib/runtime-guards.js';
+import { workerTicks } from './lib/tick-guard.js';
 /* eslint-enable import/order */
 
 async function main(): Promise<void> {
@@ -97,6 +124,8 @@ async function main(): Promise<void> {
   // bypass on, Metrc off (unacknowledged), or a broken JWT pair.
   assertBootEnv(env);
   const logger = createLogger({ name: 'workers', environment: env.NODE_ENV });
+  // Audit H-5: never run production without Metrc reporting.
+  assertMetrcEnabledInProduction(env);
 
   // The registry is a process-global singleton inside @dankdash/observability;
   // configuring it here pins service+environment labels on every series and
@@ -110,6 +139,7 @@ async function main(): Promise<void> {
   });
 
   const cronMetrics = createCronMetrics(registry);
+  const metrcMetrics = createMetrcMetrics(registry);
   const metricsServer = createMetricsServer({ registry, port: env.WORKERS_METRICS_PORT });
   await metricsServer.start();
   logger.info({ port: env.WORKERS_METRICS_PORT }, 'workers metrics listener up');
@@ -127,6 +157,8 @@ async function main(): Promise<void> {
   const partitions = new PartitionsRepository(pool.db);
   const metricTransactions = new MetrcTransactionsRepository(pool.db);
   const orderItems = new OrderItemsRepository(pool.db);
+  const dispensaryStaff = new DispensaryStaffRepository(pool.db);
+  const users = new UsersRepository(pool.db);
   const encryption = createEncryptionServiceFromBase64(env.COLUMN_ENCRYPTION_KEY_BASE64);
 
   const http = new HttpClient({
@@ -168,11 +200,9 @@ async function main(): Promise<void> {
   // serialises commands per connection — an XADD must never queue behind the
   // ingest XREADGROUP. `family: 0` is required for Railway private networking
   // (see apps/api/src/infrastructure/redis.module.ts).
-  const realtimePublishRedis = new Redis(env.REDIS_URL, {
-    maxRetriesPerRequest: null,
-    enableReadyCheck: true,
-    family: 0,
-  });
+  // Request/response connection: commands fail fast during an outage
+  // instead of queueing forever (audit M-26).
+  const realtimePublishRedis = new Redis(env.REDIS_URL, requestRedisOptions());
   realtimePublishRedis.on('error', (err: Error) => {
     logger.error(
       { event: 'workers.redis_error', connection: 'realtime-publish', err: err.message },
@@ -181,6 +211,74 @@ async function main(): Promise<void> {
   });
   const publishRealtime = (input: PublishRealtimeEventInput): Promise<string> =>
     publishRealtimeEvent(realtimePublishRedis, input);
+
+  // Shared notification dispatcher (same implementation as the API) for
+  // worker-originated notifications: Metrc escalation emails and driver
+  // offer pushes. Dedupe keys live in the same Redis keyspace as the API's.
+  const notificationRedis = new Redis(env.REDIS_URL, requestRedisOptions());
+  notificationRedis.on('error', (err: Error) => {
+    logger.error(
+      { event: 'workers.redis_error', connection: 'notification-dedupe', err: err.message },
+      'workers: redis client error',
+    );
+  });
+  const emailProvider: NotificationProvider | undefined = env.ENABLE_RESEND
+    ? new ResendEmailProvider({
+        emails: createResendHttpEmailsApi({ apiKey: env.RESEND_API_KEY }),
+        defaultFromEmail: env.RESEND_FROM_EMAIL,
+      })
+    : undefined;
+  const apnsProvider = new ApnsProvider({
+    keyId: env.APNS_KEY_ID,
+    teamId: env.APNS_TEAM_ID,
+    privateKey: Buffer.from(env.APNS_PRIVATE_KEY_BASE64, 'base64'),
+    production: env.APNS_PRODUCTION,
+  });
+  const notificationDispatcher = new NotificationDispatcher({
+    config: {
+      // Driver offers go under the driver app's topic; a shared topic makes
+      // APNs reject every driver token (DeviceTokenNotForTopic).
+      apnsBundleIdByAppVariant: apnsBundleIdsByAppVariant(env),
+      dedupeTtlSeconds: 24 * 60 * 60,
+    },
+    dedupe: new RedisDedupeStore(notificationRedis),
+    notifications: new NotificationsRepository(pool.db),
+    notificationPreferences: new NotificationPreferencesRepository(pool.db),
+    pushTokens: new PushTokensRepository(pool.db),
+    users,
+    logger: {
+      debug: (message: string) => {
+        logger.debug({ component: 'notifications' }, message);
+      },
+      info: (message: string) => {
+        logger.info({ component: 'notifications' }, message);
+      },
+      warn: (message: string) => {
+        logger.warn({ component: 'notifications' }, message);
+      },
+    },
+    pushProvider: apnsProvider,
+    ...(emailProvider !== undefined ? { emailProvider } : {}),
+  });
+  const metrcAlertNotifier = createMetrcAlertNotifier({
+    dispatcher: notificationDispatcher,
+    dispensaries,
+    staff: dispensaryStaff,
+    users,
+    orders,
+  });
+
+  // Offer pushes are fire-and-forget from the dispatch tick; keep the
+  // promises so shutdown can wait for the ones in flight.
+  const pendingOfferPushes = new Set<Promise<void>>();
+  const publishWithOfferPush = withOfferPush(
+    publishRealtime,
+    { dispatcher: notificationDispatcher, drivers, orders, dispensaries, logger },
+    (pending) => {
+      pendingOfferPushes.add(pending);
+      void pending.finally(() => pendingOfferPushes.delete(pending));
+    },
+  );
 
   const payoutTask = schedulePayoutJob(
     {
@@ -250,7 +348,8 @@ async function main(): Promise<void> {
       maxRadiusMeters: env.DISPATCH_RADIUS_MILES * 1609.344,
     },
     offerPublisher: {
-      publish: publishRealtime,
+      // Also sends the dispatch.offer push to the driver (audit Info).
+      publish: publishWithOfferPush,
       idGen: uuidv7,
     },
   });
@@ -281,17 +380,29 @@ async function main(): Promise<void> {
   // Archive bucket shares the same R2 account as the rest of the storage
   // layer. We construct a dedicated client here rather than reuse one
   // from `apps/api` because the worker process owns its DI graph.
-  const archiveStorage = new R2Storage({
-    accountId: env.R2_ACCOUNT_ID,
-    accessKeyId: env.R2_ACCESS_KEY_ID,
-    secretAccessKey: env.R2_SECRET_ACCESS_KEY,
-    bucket: env.R2_BUCKET_NAME,
-  });
-  const partitionArchiver = new ParquetPartitionArchiver({
-    partitions,
-    storage: archiveStorage,
-    logger,
-  });
+  // Driver GPS archives go to the PRIVATE bucket only (audit H-19). With
+  // no private bucket configured, archiving is refused and partitions are
+  // retained rather than written somewhere public.
+  const archiveBucket = resolveArchiveBucket(env);
+  let partitionArchiver: ParquetPartitionArchiver | RefusingPartitionArchiver;
+  if (archiveBucket.ok) {
+    partitionArchiver = new ParquetPartitionArchiver({
+      partitions,
+      storage: new R2Storage({
+        accountId: env.R2_ACCOUNT_ID,
+        accessKeyId: env.R2_ACCESS_KEY_ID,
+        secretAccessKey: env.R2_SECRET_ACCESS_KEY,
+        bucket: archiveBucket.bucket,
+      }),
+      logger,
+    });
+  } else {
+    logger.error(
+      { event: 'workers.archive_disabled', reason: archiveBucket.reason },
+      'driver location archiving disabled: partitions will be retained, not archived',
+    );
+    partitionArchiver = new RefusingPartitionArchiver(archiveBucket.reason);
+  }
   const partitionTask = schedulePartitionManagementJob({
     partitions,
     archiver: partitionArchiver,
@@ -323,6 +434,8 @@ async function main(): Promise<void> {
         metrc: metrcClient,
         encryption,
         logger,
+        notifier: metrcAlertNotifier,
+        metrics: metrcMetrics,
       })
     : null;
 
@@ -334,10 +447,13 @@ async function main(): Promise<void> {
     ? scheduleMetrcReconciliationJob({
         metricTransactions,
         orders,
+        orderItems,
         dispensaries,
         metrc: metrcClient,
         encryption,
         logger,
+        notifier: metrcAlertNotifier,
+        metrics: metrcMetrics,
       })
     : null;
 
@@ -349,11 +465,7 @@ async function main(): Promise<void> {
   // `family: 0` is required for Railway private networking — see the
   // commentary on apps/api/src/infrastructure/redis.module.ts. The XADD
   // publish path reuses `realtimePublishRedis` created above.
-  const etaCacheRedis = new Redis(env.REDIS_URL, {
-    maxRetriesPerRequest: null,
-    enableReadyCheck: true,
-    family: 0,
-  });
+  const etaCacheRedis = new Redis(env.REDIS_URL, requestRedisOptions());
   etaCacheRedis.on('error', (err: Error) => {
     logger.error(
       { event: 'workers.redis_error', connection: 'eta-cache', err: err.message },
@@ -405,8 +517,20 @@ async function main(): Promise<void> {
 
   logger.info({ env: env.NODE_ENV }, 'workers started');
 
+  let shuttingDown = false;
   const shutdown = async (signal: NodeJS.Signals): Promise<void> => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     logger.info({ signal }, 'workers shutting down');
+    // Exit before Railway's SIGKILL even if a close below hangs.
+    const hardDeadline = setTimeout(() => {
+      logger.error(
+        { event: 'workers.shutdown_deadline', runningTicks: workerTicks.runningNames() },
+        'workers: graceful shutdown exceeded its deadline; exiting',
+      );
+      process.exit(1);
+    }, SHUTDOWN_HARD_DEADLINE_MS);
+    hardDeadline.unref();
     payoutTask.stop();
     paymentReversalTask.stop();
     payoutReconciliationTask.stop();
@@ -420,9 +544,24 @@ async function main(): Promise<void> {
     monthlyPartitionRolloverTask.stop();
     metrcReportingTask?.stop();
     metrcReconciliationTask?.stop();
+    // Let in-flight ticks (a Metrc POST between send and markReported, a
+    // reconciliation run) and offer pushes finish before tearing down the
+    // connections they use (audit M-5).
+    const [drain] = await Promise.all([
+      workerTicks.drain(SHUTDOWN_TICK_DRAIN_MS),
+      Promise.allSettled([...pendingOfferPushes]),
+    ]);
+    if (!drain.drained) {
+      logger.warn(
+        { event: 'workers.shutdown_ticks_pending', pending: drain.pending },
+        'workers: ticks still running at the drain deadline; leases will expire and rows retry',
+      );
+    }
     await locationIngest.stop();
     etaCacheRedis.disconnect();
     realtimePublishRedis.disconnect();
+    notificationRedis.disconnect();
+    await apnsProvider.shutdown();
     // Close the HTTP listener before flushing OTel so the final scrape
     // (if any) sees the same counters the trace exporter is about to
     // ship; then flush spans before closing the pool so any in-flight

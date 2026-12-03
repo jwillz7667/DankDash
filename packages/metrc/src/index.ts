@@ -1,5 +1,18 @@
 export { buildBasicAuthHeader } from './auth.js';
-export { MetrcClient, type MetrcClientConfig } from './client.js';
+export {
+  DEFAULT_LIST_PAGE_SIZE,
+  MAX_LAST_MODIFIED_WINDOW_MS,
+  MetrcClient,
+  type MetrcClientConfig,
+  sliceWindow,
+} from './client.js';
+export {
+  classifyStatus,
+  classifyTransportError,
+  readErrorCode,
+  readMetrcFailureKind,
+  type MetrcFailureKind,
+} from './errors.js';
 export {
   HttpClient,
   type HttpClientConfig,
@@ -14,6 +27,8 @@ export type {
   CreateReceiptOutcome,
   GetReceiptInput,
   ListActiveReceiptsInput,
+  ListReceiptsInput,
+  MetrcReceiptListState,
   MetrcReceipt,
   MetrcReceiptTransaction,
   MetrcSalesCustomerType,

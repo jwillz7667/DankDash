@@ -4,9 +4,10 @@
  * The provider wraps `@parse/node-apn` and is the only place push tokens
  * actually leave the process. The contract we pin here:
  *   - successful sends return the device token echo for `provider_ref`
- *   - APNs "dead token" reasons (BadDeviceToken / Unregistered /
- *     DeviceTokenNotForTopic) surface `retireApnsToken` so the dispatcher
- *     deactivates the token row in `push_tokens`
+ *   - APNs "dead token" reasons (BadDeviceToken / Unregistered) surface
+ *     `retireApnsToken` so the dispatcher deactivates the token row in
+ *     `push_tokens`; DeviceTokenNotForTopic is a config error and never
+ *     retires a token
  *   - non-dead 4xx reasons stay non-retryable to avoid replay loops
  *   - missing reason / transient transport failures stay retryable
  *   - wrong-channel inputs throw TypeError (caller programming error)
@@ -181,7 +182,7 @@ describe('ApnsProvider.send — success path', () => {
 });
 
 describe('ApnsProvider.send — dead-token retirement', () => {
-  it.each([['BadDeviceToken'], ['Unregistered'], ['DeviceTokenNotForTopic']])(
+  it.each([['BadDeviceToken'], ['Unregistered']])(
     'treats %s as a dead token and emits retireApnsToken',
     async (reason) => {
       const failed: apn.ResponseFailure = {
@@ -199,12 +200,78 @@ describe('ApnsProvider.send — dead-token retirement', () => {
         error: `apns rejected token: ${reason}`,
         retryable: false,
         retireApnsToken: 'device-token-aaaa',
+        retireApnsTokens: ['device-token-aaaa'],
       });
     },
   );
 });
 
+describe('ApnsProvider.send — per-device results (audit L-18)', () => {
+  it('counts a push delivered to one device as sent and retires the other dead devices', async () => {
+    const stub = buildStub([
+      {
+        sent: [{ device: 'device-ok' }],
+        failed: [
+          { device: 'device-dead-1', status: 410, response: { reason: 'Unregistered' } },
+          { device: 'device-dead-2', status: 400, response: { reason: 'BadDeviceToken' } },
+        ],
+      },
+    ]);
+    const provider = buildProvider(stub.handle);
+    const result = await provider.send(pushRecipient(), renderedPush());
+    expect(result).toEqual({
+      ok: true,
+      providerRef: 'device-ok',
+      retireApnsTokens: ['device-dead-1', 'device-dead-2'],
+    });
+  });
+
+  it('reports a transient failure while still retiring dead devices in the same batch', async () => {
+    const stub = buildStub([
+      {
+        sent: [],
+        failed: [
+          { device: 'device-dead', status: 410, response: { reason: 'Unregistered' } },
+          { device: 'device-flaky', error: new Error('socket hang up') },
+        ],
+      },
+    ]);
+    const provider = buildProvider(stub.handle);
+    const result = await provider.send(pushRecipient(), renderedPush());
+    expect(result).toEqual({
+      ok: false,
+      error: 'apns failure: socket hang up',
+      retryable: true,
+      retireApnsTokens: ['device-dead'],
+    });
+  });
+});
+
 describe('ApnsProvider.send — non-dead failures', () => {
+  it('does not retire tokens on DeviceTokenNotForTopic: the topic is our config, not the device', async () => {
+    const stub = buildStub([
+      {
+        sent: [],
+        failed: [
+          {
+            device: 'device-token-aaaa',
+            status: 400,
+            response: { reason: 'DeviceTokenNotForTopic' },
+          },
+        ],
+      },
+    ]);
+    const provider = buildProvider(stub.handle);
+
+    const result = await provider.send(pushRecipient(), renderedPush());
+
+    expect(result).toEqual({
+      ok: false,
+      error: 'apns failure: DeviceTokenNotForTopic',
+      retryable: false,
+    });
+  });
+
   it('marks a 4xx-class reason (e.g. PayloadTooLarge) non-retryable without retiring the token', async () => {
     const failed: apn.ResponseFailure = {
       device: 'device-token-aaaa',

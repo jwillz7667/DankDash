@@ -40,6 +40,9 @@ export function createUndiciDispatcher(config: UndiciDispatcherConfig = {}): Htt
     if (req.body !== undefined) {
       options.body = req.body;
     }
+    if (req.signal !== undefined) {
+      options.signal = req.signal;
+    }
     if (req.timeoutMs !== undefined) {
       options.bodyTimeout = req.timeoutMs;
       options.headersTimeout = req.timeoutMs;

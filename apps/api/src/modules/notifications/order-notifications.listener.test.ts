@@ -302,7 +302,7 @@ describe('OrderNotificationsListener', () => {
       {
         userId: USER_ID,
         templateKey: 'order.accepted',
-        payload: { orderId: ORDER_ID, dispensaryName: 'Green Roots' },
+        payload: { orderId: ORDER_ID, shortCode: 'AB123', dispensaryName: 'Green Roots' },
         appVariant: 'consumer',
         idempotencyKey: `${ORDER_ID}:accepted:${EVENT_ID}`,
       },
@@ -316,6 +316,7 @@ describe('OrderNotificationsListener', () => {
 
     expect(h.dispatcher.calls[0]?.payload).toEqual({
       orderId: ORDER_ID,
+      shortCode: 'AB123',
       dispensaryName: 'Green Roots LLC',
     });
   });
@@ -343,7 +344,7 @@ describe('OrderNotificationsListener', () => {
       {
         userId: USER_ID,
         templateKey: 'order.driver_assigned',
-        payload: { orderId: ORDER_ID, driverFirstName: 'Alex' },
+        payload: { orderId: ORDER_ID, shortCode: 'AB123', driverFirstName: 'Alex' },
         appVariant: 'consumer',
         idempotencyKey: `${ORDER_ID}:driver_assigned:${EVENT_ID}`,
       },
@@ -388,7 +389,7 @@ describe('OrderNotificationsListener', () => {
       {
         userId: USER_ID,
         templateKey: 'order.picked_up',
-        payload: { orderId: ORDER_ID, driverFirstName: 'Alex' },
+        payload: { orderId: ORDER_ID, shortCode: 'AB123', driverFirstName: 'Alex' },
         appVariant: 'consumer',
         idempotencyKey: `${ORDER_ID}:picked_up:${EVENT_ID}`,
       },
@@ -405,6 +406,7 @@ describe('OrderNotificationsListener', () => {
     expect(h.dispatcher.calls[0]?.templateKey).toBe('order.arrived');
     expect(h.dispatcher.calls[0]?.payload).toEqual({
       orderId: ORDER_ID,
+      shortCode: 'AB123',
       driverFirstName: 'Jordan',
     });
   });
@@ -440,7 +442,11 @@ describe('OrderNotificationsListener', () => {
     await h.listener.onOrderTransitioned(buildEvent('delivered'));
 
     expect(h.dispatcher.calls[0]?.templateKey).toBe('order.completed');
-    expect(h.dispatcher.calls[0]?.payload).toEqual({ orderId: ORDER_ID, totalCents: 7_499 });
+    expect(h.dispatcher.calls[0]?.payload).toEqual({
+      orderId: ORDER_ID,
+      shortCode: 'AB123',
+      totalCents: 7_499,
+    });
   });
 
   it('routes payment_failed → payment.failed with amountCents and a reason', async () => {
@@ -449,6 +455,7 @@ describe('OrderNotificationsListener', () => {
     expect(h.dispatcher.calls[0]?.templateKey).toBe('payment.failed');
     expect(h.dispatcher.calls[0]?.payload).toMatchObject({
       orderId: ORDER_ID,
+      shortCode: 'AB123',
       amountCents: 6_250,
     });
     expect((h.dispatcher.calls[0]?.payload as { reason: string }).reason).toMatch(/declined/i);
@@ -469,7 +476,7 @@ describe('OrderNotificationsListener', () => {
       {
         userId: USER_ID,
         templateKey: 'order.canceled',
-        payload: { orderId: ORDER_ID, reason: 'Store ran out of stock.' },
+        payload: { orderId: ORDER_ID, shortCode: 'AB123', reason: 'Store ran out of stock.' },
         appVariant: 'consumer',
         idempotencyKey: `${ORDER_ID}:canceled:${EVENT_ID}`,
       },
@@ -481,6 +488,7 @@ describe('OrderNotificationsListener', () => {
 
     expect(h.dispatcher.calls[0]?.payload).toEqual({
       orderId: ORDER_ID,
+      shortCode: 'AB123',
       reason: 'Your order was canceled.',
     });
   });
@@ -496,6 +504,7 @@ describe('OrderNotificationsListener', () => {
         templateKey: 'order.rejected',
         payload: {
           orderId: ORDER_ID,
+          shortCode: 'AB123',
           dispensaryName: 'Green Roots',
           reason: 'Out of the requested strain.',
         },

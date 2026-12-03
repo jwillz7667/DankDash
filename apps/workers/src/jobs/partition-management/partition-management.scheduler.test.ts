@@ -18,8 +18,8 @@ const {
 } = await import('./partition-management.scheduler.js');
 
 describe('PARTITION_MANAGEMENT_CRON constants', () => {
-  it('fires at 02:30 every Sunday, America/Chicago', () => {
-    expect(PARTITION_MANAGEMENT_CRON_EXPRESSION).toBe('30 2 * * 0');
+  it('fires at 03:30 every Sunday, America/Chicago (outside the DST-skipped hour)', () => {
+    expect(PARTITION_MANAGEMENT_CRON_EXPRESSION).toBe('30 3 * * 0');
     expect(PARTITION_MANAGEMENT_CRON_TIMEZONE).toBe('America/Chicago');
   });
 });
@@ -49,7 +49,7 @@ describe('schedulePartitionManagementJob', () => {
     schedulePartitionManagementJob(deps);
 
     expect(scheduleMock).toHaveBeenCalledTimes(1);
-    expect(scheduleMock.mock.calls[0]?.[0]).toBe('30 2 * * 0');
+    expect(scheduleMock.mock.calls[0]?.[0]).toBe('30 3 * * 0');
     expect(scheduleMock.mock.calls[0]?.[2]).toEqual({ timezone: 'America/Chicago' });
     expect(typeof scheduleMock.mock.calls[0]?.[1]).toBe('function');
   });

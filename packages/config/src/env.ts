@@ -13,6 +13,13 @@ const positiveInt = z.coerce.number().int().positive();
 export const EnvSchema = z
   .object({
     NODE_ENV: z.enum(['development', 'test', 'staging', 'production']).default('development'),
+    // Which deployment this process serves, independent of NODE_ENV (every
+    // Railway service file pins NODE_ENV=production, including staging and
+    // preview environments that share it). Guards that must only fire for
+    // the real production deployment (e.g. "Metrc must be enabled") key on
+    // this. When unset it is inferred from NODE_ENV, so production stays
+    // strict by default; staging/preview set it explicitly.
+    DEPLOYMENT_ENVIRONMENT: z.enum(['local', 'preview', 'staging', 'production']).optional(),
 
     DATABASE_URL: z.string().url(),
     DATABASE_URL_TEST: z.string().url().optional(),
@@ -58,10 +65,13 @@ export const EnvSchema = z
     R2_SECRET_ACCESS_KEY: z.string().min(1),
     R2_BUCKET_NAME: z.string().min(1),
     R2_PUBLIC_BASE_URL: z.string().url().optional(),
-    // Private bucket for Restricted objects (driver license / insurance /
-    // registration scans, audit H-21). Never served publicly; reachable only
-    // through short-lived presigned URLs. Optional so environments without
-    // driver onboarding boot; the upload surface fails closed (503) without it.
+    // Private bucket for Restricted and sensitive objects: driver license /
+    // insurance / registration scans (audit H-21) and driver GPS archives
+    // (audit H-19). Never served publicly and must not be the public
+    // product-image bucket; reachable only through short-lived presigned
+    // URLs. Optional so dev/preview and environments without driver
+    // onboarding boot; consumers fail closed (the upload surface with a 503,
+    // the archiver by refusing to archive) when it is missing.
     R2_PRIVATE_BUCKET_NAME: z.string().min(1).optional(),
 
     AEROPAY_CLIENT_ID: z.string().min(1),
@@ -120,8 +130,20 @@ export const EnvSchema = z
 
     APNS_KEY_ID: z.string().min(1),
     APNS_TEAM_ID: z.string().min(1),
+    // APNs topic for the consumer app (DankDash).
     APNS_BUNDLE_ID: z.string().min(1),
+    // APNs topic for the driver app (DankDasher). Driver device tokens are
+    // bound to this bundle; pushing them under the consumer topic is
+    // rejected with DeviceTokenNotForTopic. Must differ from APNS_BUNDLE_ID
+    // (enforced in loadEnv).
+    APNS_DRIVER_BUNDLE_ID: z.string().min(1),
     APNS_PRIVATE_KEY_BASE64: z.string().min(1),
+    // APNs environment, set explicitly per deployment (audit L-18). TestFlight
+    // and App Store builds hold production tokens whatever NODE_ENV says.
+    // The `false` default only applies outside production: loadEnv refuses a
+    // NODE_ENV=production boot that leaves it unset, because sandbox pushes
+    // of production tokens fail with BadDeviceToken and retire every token.
+    APNS_PRODUCTION: booleanFromString.default(false),
 
     SENTRY_DSN: z.string().url().optional(),
     OTEL_EXPORTER_OTLP_ENDPOINT: z.string().url().optional(),
@@ -306,6 +328,61 @@ export function partialKeepingDefaults<T extends z.ZodRawShape>(
   return z.object(shape).passthrough();
 }
 
+/**
+ * The deployment this process serves: `DEPLOYMENT_ENVIRONMENT` when set,
+ * otherwise inferred from NODE_ENV (production stays production).
+ */
+export type DeploymentEnvironment = NonNullable<Env['DEPLOYMENT_ENVIRONMENT']>;
+
+export function resolveDeploymentEnvironment(
+  env: Pick<Env, 'NODE_ENV' | 'DEPLOYMENT_ENVIRONMENT'>,
+): DeploymentEnvironment {
+  if (env.DEPLOYMENT_ENVIRONMENT !== undefined) return env.DEPLOYMENT_ENVIRONMENT;
+  if (env.NODE_ENV === 'production') return 'production';
+  if (env.NODE_ENV === 'staging') return 'staging';
+  return 'local';
+}
+
+/** APNs topic per app variant. The dispatcher picks the topic by variant. */
+export function apnsBundleIdsByAppVariant(
+  env: Pick<Env, 'APNS_BUNDLE_ID' | 'APNS_DRIVER_BUNDLE_ID'>,
+): { readonly consumer: string; readonly driver: string } {
+  return { consumer: env.APNS_BUNDLE_ID, driver: env.APNS_DRIVER_BUNDLE_ID };
+}
+
+/**
+ * Cross-field rules a per-field schema cannot express. `EnvSchema` stays a
+ * plain ZodObject (partialKeepingDefaults needs its shape), so these run
+ * after the parse.
+ */
+function crossFieldIssues(
+  source: NodeJS.ProcessEnv,
+  data: Readonly<Record<string, unknown>>,
+): Array<{ path: string; message: string }> {
+  const issues: Array<{ path: string; message: string }> = [];
+  const rawApnsProduction = source['APNS_PRODUCTION'];
+  if (
+    data['NODE_ENV'] === 'production' &&
+    (rawApnsProduction === undefined || rawApnsProduction.trim() === '')
+  ) {
+    issues.push({
+      path: 'APNS_PRODUCTION',
+      message:
+        'APNS_PRODUCTION must be set explicitly when NODE_ENV=production (audit L-18): a sandbox default would retire every production push token',
+    });
+  }
+  const consumer = data['APNS_BUNDLE_ID'];
+  const driver = data['APNS_DRIVER_BUNDLE_ID'];
+  if (typeof consumer === 'string' && typeof driver === 'string' && consumer === driver) {
+    issues.push({
+      path: 'APNS_DRIVER_BUNDLE_ID',
+      message:
+        'APNS_DRIVER_BUNDLE_ID must differ from APNS_BUNDLE_ID: driver tokens belong to the driver app bundle',
+    });
+  }
+  return issues;
+}
+
 export function loadEnv(options: LoadEnvOptions = {}): Env {
   const source = options.source ?? process.env;
   const requestedPartial = options.allowPartial ?? source['ALLOW_PARTIAL_ENV'] === '1';
@@ -334,6 +411,9 @@ export function loadEnv(options: LoadEnvOptions = {}): Env {
     }));
     throw new EnvValidationError(issues);
   }
+
+  const crossIssues = crossFieldIssues(source, result.data);
+  if (crossIssues.length > 0) throw new EnvValidationError(crossIssues);
 
   return result.data as Env;
 }

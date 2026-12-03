@@ -8,7 +8,7 @@
  * keep that runway intact and to archive+drop partitions past the
  * retention horizon.
  *
- * The job runs once a week at 02:30 America/Chicago (see scheduler.ts).
+ * The job runs once a week at 03:30 America/Chicago (see scheduler.ts).
  * Per run:
  *
  *   1. Drop any orphans left over from a crashed previous run. An

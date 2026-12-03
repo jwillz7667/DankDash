@@ -11,11 +11,13 @@
  * the in-process event bus so the transition stays oblivious to who
  * cares about which state changes.
  *
- * Idempotency: `metric_transactions.order_id` is `UNIQUE`. A duplicate
- * `OrderTransitionedEvent` for the same order (e.g. a future at-least-
- * once delivery on an external bus) trips the unique violation; we map
- * SQLSTATE 23505 to a no-op and log at info level. Every other DB or
- * application error is caught and logged at error level so a listener
+ * Idempotency: `metric_transactions.order_id` is `UNIQUE` and the insert
+ * goes through `MetrcTransactionsRepository.createIfAbsent` (`ON CONFLICT
+ * (order_id) DO NOTHING`), the same enqueue the workers' nightly backfill
+ * uses. A duplicate `OrderTransitionedEvent` for the same order (e.g. a
+ * future at-least-once delivery on an external bus), or a race with the
+ * backfill, is a no-op logged at info level. Every DB or application
+ * error is caught and logged at error level so a listener
  * fault does not propagate back up through `OrderTransitionService.
  * emitDeferred` — the transition is already durable and the caller's
  * HTTP response must not 500 because Metrc bookkeeping had a hiccup.
@@ -43,16 +45,6 @@ import {
   ORDER_TRANSITIONED_EVENT,
   OrderTransitionedEvent,
 } from '../orders/order-transition.events.js';
-
-interface PgUniqueViolation {
-  readonly code: '23505';
-}
-
-function isUniqueViolation(err: unknown): err is PgUniqueViolation {
-  if (typeof err !== 'object' || err === null) return false;
-  const code = (err as { code?: unknown }).code;
-  return code === '23505';
-}
 
 export interface MetrcEnqueueListenerDeps {
   readonly orderItems: OrderItemsRepository;
@@ -85,9 +77,9 @@ export class MetrcEnqueueListener {
     try {
       await this.enqueueOrder(event.orderId);
     } catch (err) {
-      // Defensive catch — `isUniqueViolation` is the only expected
-      // failure and is handled below. Anything else (db down, table
-      // missing during a botched migration) lands here and must not
+      // Defensive catch — a duplicate enqueue is not an error (see
+      // createIfAbsent). Anything else (db down, table missing during a
+      // botched migration) lands here and must not
       // bubble: the event emit path discards rejected promises but Node
       // logs them as unhandled, polluting prod logs. Log + swallow.
       const message = err instanceof Error ? err.message : String(err);
@@ -110,34 +102,30 @@ export class MetrcEnqueueListener {
       .map((item) => item.metrcPackageTag)
       .filter((tag): tag is string => tag !== null);
 
-    try {
-      const row = await this.deps.metric.create({
-        orderId,
-        packageTags,
-        status: 'pending',
-      });
+    const { row, created } = await this.deps.metric.createIfAbsent({
+      orderId,
+      packageTags,
+      status: 'pending',
+    });
+    if (!created) {
       this.logger.log(
-        `metric enqueued for order ${orderId} (transaction ${row.id}, ${String(packageTags.length)} package tag(s))`,
+        `metric already enqueued for order ${orderId} (transaction ${row?.id ?? 'unknown'}; duplicate event or backfill won the race — idempotent no-op)`,
       );
-      if (packageTags.length === 0) {
-        // Loud warning: every cannabis delivery should produce at least
-        // one tagged package. An empty array means catalog admission
-        // accepted an untagged product or items lost their tag mid-
-        // flight — both are data-integrity bugs the worker will surface
-        // as `failed` after its first Metrc call, but flagging here
-        // gives ops a same-second signal.
-        this.logger.warn(
-          `metric enqueue: order ${orderId} has zero Metrc package tags — worker will fail this row terminal`,
-        );
-      }
-    } catch (err) {
-      if (isUniqueViolation(err)) {
-        this.logger.log(
-          `metric already enqueued for order ${orderId} (duplicate ORDER_TRANSITIONED_EVENT — idempotent no-op)`,
-        );
-        return;
-      }
-      throw err;
+      return;
+    }
+    this.logger.log(
+      `metric enqueued for order ${orderId} (transaction ${row?.id ?? 'unknown'}, ${String(packageTags.length)} package tag(s))`,
+    );
+    if (packageTags.length === 0) {
+      // Loud warning: every cannabis delivery should produce at least
+      // one tagged package. An empty array means catalog admission
+      // accepted an untagged product or items lost their tag mid-
+      // flight — both are data-integrity bugs the worker will surface
+      // as `failed` after its first Metrc call, but flagging here
+      // gives ops a same-second signal.
+      this.logger.warn(
+        `metric enqueue: order ${orderId} has zero Metrc package tags — worker will fail this row terminal`,
+      );
     }
   }
 }

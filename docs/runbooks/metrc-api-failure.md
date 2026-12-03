@@ -16,20 +16,33 @@ returning 5xx, or rejecting valid receipts. The compliance and
 legal posture here is the dominant constraint, not the technical
 one.
 
-The companion code:
+The companion code (as of the 2026-12-02 audit remediation):
 
-- `packages/metrc/` — the Metrc API client (OAuth, per-license
-  facility scoping, request signing).
-- `apps/workers/src/jobs/metrc-emit.cron.ts` — fires on every
-  `order.delivered` event, builds the receipt payload, posts to
-  Metrc. Failures enqueue a retry on the `metrc-retry` BullMQ
-  queue with exponential backoff (5min → 15min → 1h → 4h → 24h).
-- `apps/workers/src/jobs/metrc-reconcile.cron.ts` — nightly
-  03:30 America/Chicago, compares our `metrc_receipts` table
-  against Metrc's daily transfer ledger, flags drift.
-- `apps/api/src/features/compliance/metrc-status.controller.ts`
-  — exposes `/v1/admin/metrc/status` so the back office can see
-  the queue depth and the last successful emission per dispensary.
+- `packages/metrc/` — the Metrc v2 client: Basic auth per facility,
+  paged receipt lists sliced into 24h `lastModified` windows, and a
+  `failureKind` on every error (`connect`, `retryable_status`,
+  `unknown_outcome`, `rejected`, `local`).
+- `apps/workers/src/jobs/metrc-reporting/` — every minute, claims one due
+  `metrc_transactions` row at a time under its own lease, POSTs the
+  receipt with `ExternalReceiptNumber = order id`, and retries on the
+  1m/5m/15m/1h/3h/6h/12h ladder (under 24h). After an ambiguous failure
+  (timeout or reset after send, 502/504) it looks the receipt up in
+  Metrc before re-POSTing. Terminal failures are emailed to the
+  dispensary owners/managers and platform admins
+  (`vendor.metrc.report_failed`).
+- `apps/workers/src/jobs/metrc-reconciliation/` — nightly 04:00
+  America/Chicago: backfills a row for any completed sale that has none,
+  matches rows to Metrc receipts (external number first, then exact
+  lines + sales time, each receipt used once), and emails a discrepancy
+  summary per dispensary. Only sales delivered in the last 72 h are
+  backfilled as `pending`; older ones get a `failed` row whose
+  `failure_reason` starts with `held for manual review` (see "Held
+  backfill rows" below).
+- Metrics: `metrc_report_total{outcome}`,
+  `metrc_reconciliation_discrepancies_total{kind}`,
+  `metrc_escalations_total{kind,result}`,
+  `metrc_reporting_last_tick_timestamp_seconds`. Alert rules live in
+  `infra/grafana/alerts/metrc-reporting.yaml`.
 
 ## When to fire
 
@@ -229,6 +242,41 @@ When Metrc comes back:
 4. Acknowledge PagerDuty resolved.
 5. Reverse any OCM filing if the resolution closed within the
    24-hour window before regulator action was triggered.
+
+## Held backfill rows and `failed_but_present_upstream`
+
+The nightly backfill never POSTs a sale older than 72 h on its own (the
+first run after Metrc is enabled would otherwise file every historical
+delivery). Those orders get a `failed` row with
+`failure_reason LIKE 'held for manual review%'`, which the escalation
+path emails like any other terminal failure (batched per dispensary).
+
+For each held row: confirm in the Metrc UI whether the sale was already
+filed out of band. If it was, leave the row `failed` and note the
+receipt number in the incident. If it was not and must be filed, reset
+it so the reporting job POSTs it on its next tick:
+
+```sql
+UPDATE metrc_transactions
+   SET status = 'pending', next_retry_at = now(), retry_count = 0,
+       failure_reason = NULL, escalated_at = NULL
+ WHERE id = '<row id>' AND status = 'failed';
+```
+
+`failed_but_present_upstream` in a discrepancy email means Metrc holds a
+receipt whose `ExternalReceiptNumber` is our order id while our row says
+it was never reported (terminal `failed`, or `pending` with no ambiguous
+attempt outstanding). Do not re-POST. Set the row to `reconciled` with
+that receipt id and disregard the earlier failure alert.
+
+## Non-production deployments
+
+`infra/railway.workers.toml` pins `NODE_ENV=production` for every Railway
+environment. Staging and preview services must set
+`DEPLOYMENT_ENVIRONMENT=staging` (or `preview`); with `ENABLE_METRC=true`
+they must also point `METRC_API_BASE_URL` at the Metrc sandbox. The
+workers refuse to boot a non-production deployment that would report to
+production Metrc, and refuse to boot production with Metrc disabled.
 
 ## Per-dispensary failure path (not a full outage)
 

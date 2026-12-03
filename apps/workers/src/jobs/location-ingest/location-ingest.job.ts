@@ -78,18 +78,16 @@ export async function startLocationIngest(deps: LocationIngestDeps): Promise<Loc
     redis,
     logger: deps.logger,
     flushBatch: (items) =>
-      writeLocationBatch({ drivers: deps.drivers, history: deps.history }, items).then(
-        (summary) => {
-          deps.logger.debug(
-            {
-              event: 'location-ingest.batch_committed',
-              historyRows: summary.historyRows,
-              driversUpdated: summary.driversUpdated,
-            },
-            'location-ingest: batch committed',
-          );
-        },
-      ),
+      writeLocationBatch({ history: deps.history }, items).then((summary) => {
+        deps.logger.debug(
+          {
+            event: 'location-ingest.batch_committed',
+            historyRows: summary.historyRows,
+            driversUpdated: summary.driversUpdated,
+          },
+          'location-ingest: batch committed',
+        );
+      }),
     ...(deps.onCommitted !== undefined ? { onCommitted: deps.onCommitted } : {}),
     ...(deps.batchSize !== undefined ? { batchSize: deps.batchSize } : {}),
     ...(deps.batchLatencyMs !== undefined ? { batchLatencyMs: deps.batchLatencyMs } : {}),

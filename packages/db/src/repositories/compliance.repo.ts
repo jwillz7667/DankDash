@@ -1,5 +1,19 @@
 import { RepositoryError } from '@dankdash/types';
-import { and, asc, desc, eq, gte, inArray, lte, sql } from 'drizzle-orm';
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  gte,
+  inArray,
+  isNotNull,
+  isNull,
+  lt,
+  lte,
+  or,
+  sql,
+  type SQL,
+} from 'drizzle-orm';
 import {
   ageVerifications,
   complianceChecks,
@@ -16,6 +30,7 @@ import {
   type MetrcStatus,
   type VerificationContext,
 } from '../schema/enums.js';
+import { orders } from '../schema/orders.js';
 import { BaseRepository, newId } from './base.js';
 
 export class ComplianceChecksRepository extends BaseRepository {
@@ -74,6 +89,37 @@ export class ComplianceChecksRepository extends BaseRepository {
   }
 }
 
+/**
+ * Outcome writes on a claimed row are fenced on the claim's lease token.
+ * A `null` return from any fenced write means the lease was lost (the row
+ * was re-claimed by another tick or already settled) and the caller must
+ * not assume its outcome was recorded.
+ */
+export interface MetrcRetryInput {
+  readonly nextRetryAt: Date;
+  readonly failureReason: string;
+  readonly responsePayload?: unknown;
+  /**
+   * New value for `outcome_unknown_since`. Omit to leave it unchanged.
+   * The worker passes the earliest ambiguous attempt time (so the lookup
+   * window always covers the first POST that may have landed), or `null`
+   * once it knows nothing is outstanding.
+   */
+  readonly outcomeUnknownSince?: Date | null;
+}
+
+export interface MetrcCreateIfAbsentResult {
+  readonly row: MetrcTransaction | null;
+  readonly created: boolean;
+}
+
+/**
+ * First key of the two-key advisory lock taken per Metrc receipt id in
+ * `markReconciled`. A fixed namespace keeps these locks from colliding
+ * with single-key advisory locks taken elsewhere (push tokens, migrations).
+ */
+export const METRC_RECEIPT_LOCK_NAMESPACE = 734_201;
+
 export class MetrcTransactionsRepository extends BaseRepository {
   async findById(id: string): Promise<MetrcTransaction | null> {
     const [row] = await this.db
@@ -125,6 +171,34 @@ export class MetrcTransactionsRepository extends BaseRepository {
       .orderBy(asc(metrcTransactions.reportedAt));
   }
 
+  /**
+   * Rows already reconciled against any of the given Metrc receipt ids.
+   * Reconciliation uses it so a receipt consumed by an earlier run (or by
+   * a row outside the current window) is never paired with a second row.
+   */
+  async listByReceiptIds(receiptIds: readonly string[]): Promise<readonly MetrcTransaction[]> {
+    if (receiptIds.length === 0) return [];
+    return this.db
+      .select()
+      .from(metrcTransactions)
+      .where(inArray(metrcTransactions.metrcReceiptId, [...receiptIds]));
+  }
+
+  /**
+   * Rows for the given orders, in any status. Reconciliation uses it
+   * before calling an upstream receipt "unexpected": a receipt carrying
+   * `ExternalReceiptNumber = order id` may belong to a row that is still
+   * pending after an ambiguous POST, or that went terminal `failed` even
+   * though the POST landed (audit H-7).
+   */
+  async listByOrderIds(orderIds: readonly string[]): Promise<readonly MetrcTransaction[]> {
+    if (orderIds.length === 0) return [];
+    return this.db
+      .select()
+      .from(metrcTransactions)
+      .where(inArray(metrcTransactions.orderId, [...orderIds]));
+  }
+
   async create(
     input: Omit<NewMetrcTransaction, 'id'> & { readonly id?: string },
   ): Promise<MetrcTransaction> {
@@ -137,57 +211,101 @@ export class MetrcTransactionsRepository extends BaseRepository {
   }
 
   /**
-   * Atomically reserves up to `limit` pending rows whose `next_retry_at`
-   * has elapsed, advancing each one's `next_retry_at` by `leaseMs` so a
-   * concurrent claim by another worker pod cannot re-pick the same row.
-   * The lease is the safety net for worker crashes: if this worker dies
-   * before reporting outcome, the next cron tick after the lease window
-   * re-claims the row and tries again. `SELECT … FOR UPDATE SKIP LOCKED`
-   * inside the tx means competing claimers walk past locked rows
-   * instead of stacking up behind them.
-   *
-   * Caller responsibility: every claimed row MUST be terminated by one
-   * of `markReported`, `scheduleRetry`, or `markFailedTerminal` before
-   * the lease elapses — otherwise the row remains in `pending` and
-   * another worker re-claims it after the lease, doubling the upstream
-   * call. The reporting job's per-row timeout is configured tighter
-   * than the lease for exactly this reason.
+   * Idempotent enqueue: `INSERT … ON CONFLICT (order_id) DO NOTHING`. Both
+   * the API's post-commit listener and the workers' nightly anti-join
+   * sweep go through here, so whichever runs second is a no-op instead of
+   * a unique-violation error.
    */
-  async claimDueForReporting(
-    now: Date,
+  async createIfAbsent(
+    input: Omit<NewMetrcTransaction, 'id'> & { readonly id?: string },
+  ): Promise<MetrcCreateIfAbsentResult> {
+    const [row] = await this.db
+      .insert(metrcTransactions)
+      .values({ ...input, id: input.id ?? newId() })
+      .onConflictDoNothing({ target: metrcTransactions.orderId })
+      .returning();
+    if (row !== undefined) return { row, created: true };
+    return { row: await this.findByOrderId(input.orderId), created: false };
+  }
+
+  /**
+   * Anti-join: orders that represent a completed sale (status `delivered`,
+   * or `disputed` with `delivered_at` set, since a dispute does not undo
+   * the sale) and have no metrc_transactions row at all. Oldest first so a
+   * backlog drains in delivery order.
+   *
+   * `deliveredAtOrAfter` / `deliveredBefore` split the sweep (audit H-8):
+   * recent misses are enqueued for reporting, older ones are held for
+   * manual review instead of being POSTed long after the sale.
+   */
+  async listCompletedSalesWithoutRow(
     limit: number,
-    leaseMs: number,
-  ): Promise<readonly MetrcTransaction[]> {
+    range: { readonly deliveredAtOrAfter?: Date; readonly deliveredBefore?: Date } = {},
+  ): Promise<readonly string[]> {
     if (!Number.isInteger(limit) || limit < 1) {
       throw new RepositoryError(
-        `claimDueForReporting: limit must be a positive integer, got ${String(limit)}`,
+        `listCompletedSalesWithoutRow: limit must be a positive integer, got ${String(limit)}`,
       );
     }
+    const rows = await this.db
+      .select({ id: orders.id })
+      .from(orders)
+      .where(
+        and(
+          inArray(orders.status, ['delivered', 'disputed']),
+          isNotNull(orders.deliveredAt),
+          range.deliveredAtOrAfter === undefined
+            ? undefined
+            : gte(orders.deliveredAt, range.deliveredAtOrAfter),
+          range.deliveredBefore === undefined
+            ? undefined
+            : lt(orders.deliveredAt, range.deliveredBefore),
+          sql`NOT EXISTS (SELECT 1 FROM ${metrcTransactions} m WHERE m.order_id = ${orders.id})`,
+        ),
+      )
+      .orderBy(asc(orders.deliveredAt))
+      .limit(limit);
+    return rows.map((r) => r.id);
+  }
+
+  /**
+   * Claims the single oldest due `pending` row for this worker: locks it
+   * with `FOR UPDATE SKIP LOCKED`, stamps a fresh `lease_token` and pushes
+   * `next_retry_at` to `now + leaseMs`. The lease is taken at processing
+   * time for exactly one row, so a long tick can no longer let the tail of
+   * a batch lease expire while it is still queued behind earlier rows.
+   *
+   * The caller must settle the row with one of the fenced writes below
+   * (passing the returned `leaseToken`) and must abort its Metrc call
+   * before the lease elapses.
+   */
+  async claimNextDue(now: Date, leaseMs: number): Promise<MetrcTransaction | null> {
     if (!Number.isInteger(leaseMs) || leaseMs < 1) {
       throw new RepositoryError(
-        `claimDueForReporting: leaseMs must be a positive integer, got ${String(leaseMs)}`,
+        `claimNextDue: leaseMs must be a positive integer, got ${String(leaseMs)}`,
       );
     }
     return this.db.transaction(async (tx) => {
-      const locked = await tx
-        .select()
+      const [locked] = await tx
+        .select({ id: metrcTransactions.id })
         .from(metrcTransactions)
         .where(
           and(eq(metrcTransactions.status, 'pending'), lte(metrcTransactions.nextRetryAt, now)),
         )
         .orderBy(asc(metrcTransactions.nextRetryAt))
-        .limit(limit)
+        .limit(1)
         .for('update', { skipLocked: true });
-      if (locked.length === 0) return [];
-      const ids = locked.map((r) => r.id);
-      const leaseUntil = new Date(now.getTime() + leaseMs);
-      await tx
+      if (locked === undefined) return null;
+      const [row] = await tx
         .update(metrcTransactions)
-        .set({ nextRetryAt: leaseUntil, updatedAt: now })
-        .where(inArray(metrcTransactions.id, ids));
-      // Surface the leased value to the caller so the worker's logs and
-      // the test harness can assert on the new schedule directly.
-      return locked.map((row) => ({ ...row, nextRetryAt: leaseUntil, updatedAt: now }));
+        .set({
+          leaseToken: newId(),
+          nextRetryAt: new Date(now.getTime() + leaseMs),
+          updatedAt: now,
+        })
+        .where(eq(metrcTransactions.id, locked.id))
+        .returning();
+      return row ?? null;
     });
   }
 
@@ -196,15 +314,12 @@ export class MetrcTransactionsRepository extends BaseRepository {
    * `reportedAt`, and the raw response payload. Metrc's
    * `POST /sales/v2/receipts` returns 200 with an empty body and does
    * not echo the freshly-minted receipt id — discovery is the
-   * reconciliation cron's job, via `/sales/v2/receipts/active` on a
-   * window bounded by `reportedAt`. We deliberately leave
-   * `metricReceiptId` NULL here and let `markReconciled` fill it.
-   *
-   * Also clears `failureReason` so a subsequent admin view of the row
-   * does not show a stale error from a prior retry.
+   * reconciliation cron's job. Clears `failureReason`, the lease and the
+   * unknown-outcome marker.
    */
   async markReported(
     id: string,
+    leaseToken: string,
     responsePayload: unknown,
     reportedAt = new Date(),
   ): Promise<MetrcTransaction | null> {
@@ -215,11 +330,32 @@ export class MetrcTransactionsRepository extends BaseRepository {
         responsePayload,
         reportedAt,
         failureReason: null,
+        leaseToken: null,
+        outcomeUnknownSince: null,
         updatedAt: new Date(),
       })
-      .where(eq(metrcTransactions.id, id))
+      .where(this.fence(id, leaseToken))
       .returning();
     return row ?? null;
+  }
+
+  /**
+   * Write-ahead marker for a POST: stamps `outcome_unknown_since` (keeping
+   * an earlier value) before the request leaves the process. If the
+   * worker dies between Metrc accepting the receipt and `markReported`,
+   * the next attempt sees the marker and looks the receipt up instead of
+   * POSTing a duplicate. Fenced; returns false if the lease is gone.
+   */
+  async markAttemptStarted(id: string, leaseToken: string, at: Date): Promise<boolean> {
+    const rows = await this.db
+      .update(metrcTransactions)
+      .set({
+        outcomeUnknownSince: sql`COALESCE(${metrcTransactions.outcomeUnknownSince}, ${at.toISOString()}::timestamptz)`,
+        updatedAt: new Date(),
+      })
+      .where(this.fence(id, leaseToken))
+      .returning({ id: metrcTransactions.id });
+    return rows.length > 0;
   }
 
   /**
@@ -231,24 +367,29 @@ export class MetrcTransactionsRepository extends BaseRepository {
    */
   async scheduleRetry(
     id: string,
-    nextRetryAt: Date,
-    failureReason: string,
-    responsePayload?: unknown,
+    leaseToken: string,
+    input: MetrcRetryInput,
   ): Promise<MetrcTransaction | null> {
     const patch: Partial<NewMetrcTransaction> = {};
-    if (responsePayload !== undefined) {
-      patch.responsePayload = responsePayload;
+    if (input.responsePayload !== undefined) {
+      patch.responsePayload = input.responsePayload;
     }
+    const unknownSince =
+      input.outcomeUnknownSince === undefined
+        ? {}
+        : { outcomeUnknownSince: input.outcomeUnknownSince };
     const [row] = await this.db
       .update(metrcTransactions)
       .set({
         ...patch,
-        failureReason,
-        nextRetryAt,
+        ...unknownSince,
+        failureReason: input.failureReason,
+        nextRetryAt: input.nextRetryAt,
+        leaseToken: null,
         retryCount: sql`${metrcTransactions.retryCount} + 1`,
         updatedAt: new Date(),
       })
-      .where(eq(metrcTransactions.id, id))
+      .where(this.fence(id, leaseToken))
       .returning();
     return row ?? null;
   }
@@ -256,12 +397,13 @@ export class MetrcTransactionsRepository extends BaseRepository {
   /**
    * Terminal failure — the worker exhausted the backoff schedule, or
    * the Metrc response was non-retryable (4xx). Status flips to
-   * `failed`; admin alerting watches `metrc_transactions_failed_idx`.
+   * `failed`; the worker escalates it (see `listUnescalatedFailed`).
    * Also increments `retryCount` so the value reflects total attempts
    * including the final one.
    */
   async markFailedTerminal(
     id: string,
+    leaseToken: string,
     failureReason: string,
     responsePayload?: unknown,
   ): Promise<MetrcTransaction | null> {
@@ -275,36 +417,112 @@ export class MetrcTransactionsRepository extends BaseRepository {
         ...patch,
         status: 'failed',
         failureReason,
+        leaseToken: null,
         retryCount: sql`${metrcTransactions.retryCount} + 1`,
         updatedAt: new Date(),
       })
-      .where(eq(metrcTransactions.id, id))
+      .where(this.fence(id, leaseToken))
       .returning();
     return row ?? null;
   }
 
   /**
+   * Terminal failures nobody has been told about yet, oldest first.
+   * Rows whose last escalation attempt failed are skipped until their
+   * `escalation_next_attempt_at` (see `deferEscalation`).
+   */
+  async listUnescalatedFailed(
+    limit = 100,
+    now: Date = new Date(),
+  ): Promise<readonly MetrcTransaction[]> {
+    return this.db
+      .select()
+      .from(metrcTransactions)
+      .where(
+        and(
+          eq(metrcTransactions.status, 'failed'),
+          isNull(metrcTransactions.escalatedAt),
+          or(
+            isNull(metrcTransactions.escalationNextAttemptAt),
+            lte(metrcTransactions.escalationNextAttemptAt, now),
+          ),
+        ),
+      )
+      .orderBy(asc(metrcTransactions.updatedAt))
+      .limit(limit);
+  }
+
+  /**
+   * Records an escalation that could not be delivered: bumps
+   * `escalation_attempts` and holds the row back until `nextAttemptAt`.
+   * No-op (returns false) once the row was escalated.
+   */
+  async deferEscalation(id: string, nextAttemptAt: Date): Promise<boolean> {
+    const rows = await this.db
+      .update(metrcTransactions)
+      .set({
+        escalationAttempts: sql`${metrcTransactions.escalationAttempts} + 1`,
+        escalationNextAttemptAt: nextAttemptAt,
+      })
+      .where(and(eq(metrcTransactions.id, id), isNull(metrcTransactions.escalatedAt)))
+      .returning({ id: metrcTransactions.id });
+    return rows.length > 0;
+  }
+
+  /**
+   * Stamps `escalated_at` once. Returns false if another worker already
+   * escalated the row, so the caller does not send a second alert.
+   */
+  async markEscalated(id: string, at: Date): Promise<boolean> {
+    const rows = await this.db
+      .update(metrcTransactions)
+      .set({ escalatedAt: at, updatedAt: at })
+      .where(and(eq(metrcTransactions.id, id), isNull(metrcTransactions.escalatedAt)))
+      .returning({ id: metrcTransactions.id });
+    return rows.length > 0;
+  }
+
+  /**
    * Records the outcome of the reconciliation cron matching a reported
-   * row to an upstream Metrc receipt discovered via
-   * `/sales/v2/receipts/active`. Sets `status='reconciled'` and stamps
-   * the Metrc-assigned receipt id onto the row so admin views can
-   * cross-link an order to its receipt without re-querying Metrc.
+   * row to an upstream Metrc receipt. Sets `status='reconciled'` and
+   * stamps the Metrc-assigned receipt id onto the row.
    *
-   * `receiptId` is required — if reconciliation cannot identify the
-   * receipt, the row stays in `reported` until the next cron tick. The
-   * spec calls out emailing discrepancies to admin after the 7-day
-   * window elapses without a match (Phase 11.4).
+   * Each upstream receipt may be consumed by exactly one row. The guarded
+   * UPDATE (`NOT EXISTS` another row holding the receipt) runs under a
+   * transaction-scoped advisory lock keyed on the receipt id, so two
+   * concurrent reconciliations (a manual rerun, a second replica) are
+   * serialised: under READ COMMITTED the second UPDATE takes its snapshot
+   * after the first committed and sees the holder. Returns null when the
+   * guard (or a missing row) stops it.
    */
   async markReconciled(id: string, receiptId: string): Promise<MetrcTransaction | null> {
     if (receiptId.length === 0) {
       throw new RepositoryError('markReconciled: receiptId must be a non-empty string');
     }
-    const [row] = await this.db
-      .update(metrcTransactions)
-      .set({ status: 'reconciled', metrcReceiptId: receiptId, updatedAt: new Date() })
-      .where(eq(metrcTransactions.id, id))
-      .returning();
-    return row ?? null;
+    return this.db.transaction(async (tx) => {
+      await tx.execute(
+        sql`SELECT pg_advisory_xact_lock(${METRC_RECEIPT_LOCK_NAMESPACE}, hashtext(${receiptId}))`,
+      );
+      const [row] = await tx
+        .update(metrcTransactions)
+        .set({ status: 'reconciled', metrcReceiptId: receiptId, updatedAt: new Date() })
+        .where(
+          and(
+            eq(metrcTransactions.id, id),
+            sql`NOT EXISTS (SELECT 1 FROM ${metrcTransactions} other WHERE other.metrc_receipt_id = ${receiptId} AND other.id <> ${id})`,
+          ),
+        )
+        .returning();
+      return row ?? null;
+    });
+  }
+
+  private fence(id: string, leaseToken: string): SQL | undefined {
+    return and(
+      eq(metrcTransactions.id, id),
+      eq(metrcTransactions.leaseToken, leaseToken),
+      eq(metrcTransactions.status, 'pending'),
+    );
   }
 }
 

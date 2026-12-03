@@ -26,7 +26,7 @@
  *   `driver:heartbeat` — connection keepalive; the server replies with
  *      `driver:heartbeat:ack` so the client can detect a one-way break.
  */
-import { publishRealtimeEvent } from '@dankdash/realtime-events';
+import { lenientLocationField, publishRealtimeEvent } from '@dankdash/realtime-events';
 import { ForbiddenError, ValidationError } from '@dankdash/types';
 import { uuidv7 } from 'uuidv7';
 import { z } from 'zod';
@@ -89,12 +89,18 @@ interface DriverSocketData {
 // `orderId`/`customerId` are deliberately absent: the routing identity is
 // derived server-side from the driver's active order, never the client. A
 // non-strict object silently strips any such keys a legacy client still sends.
+//
+// Optional telemetry (accuracy, speed, heading) is bounded to what
+// driver_location_history can store (audit H-20). An unusable value (out of
+// range, NaN, iOS's -1 "unknown speed") is dropped rather than failing the
+// ping, so the position still lands; it can never reach the stream, where
+// one bad value used to fail the workers' batched INSERT for every driver.
 const driverLocationUpdateSchema = z.object({
   lat: z.number().min(-90).max(90),
   lng: z.number().min(-180).max(180),
-  accuracyMeters: z.number().positive().optional(),
-  speedMps: z.number().optional(),
-  headingDeg: z.number().min(0).max(360).optional(),
+  accuracyMeters: lenientLocationField('accuracyMeters'),
+  speedMps: lenientLocationField('speedMps'),
+  headingDeg: lenientLocationField('headingDeg'),
   batteryPct: z.number().int().min(0).max(100).optional(),
 });
 

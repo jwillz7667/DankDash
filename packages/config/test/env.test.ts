@@ -8,7 +8,12 @@
  * silently serving traffic with no signing/encryption key.
  */
 import { describe, expect, it } from 'vitest';
-import { EnvValidationError, loadEnv } from '../src/env.js';
+import {
+  EnvValidationError,
+  apnsBundleIdsByAppVariant,
+  loadEnv,
+  resolveDeploymentEnvironment,
+} from '../src/env.js';
 
 // A complete, schema-valid source. Tests delete keys from a clone to exercise
 // the missing-secret paths. Lengths satisfy the min() constraints (the base64
@@ -45,6 +50,7 @@ function validSource(overrides: Record<string, string> = {}): Record<string, str
     APNS_KEY_ID: 'apns-key-id',
     APNS_TEAM_ID: 'apns-team',
     APNS_BUNDLE_ID: 'apns-bundle',
+    APNS_DRIVER_BUNDLE_ID: 'apns-driver-bundle',
     APNS_PRIVATE_KEY_BASE64: 'apns-key',
     ...overrides,
   };
@@ -84,7 +90,11 @@ describe('loadEnv partial-mode production guard', () => {
   });
 
   it('a leftover ALLOW_PARTIAL_ENV in production is harmless when all secrets are present', () => {
-    const source = validSource({ NODE_ENV: 'production', ALLOW_PARTIAL_ENV: '1' });
+    const source = validSource({
+      NODE_ENV: 'production',
+      ALLOW_PARTIAL_ENV: '1',
+      APNS_PRODUCTION: 'true',
+    });
 
     const env = loadEnv({ source });
 
@@ -119,5 +129,91 @@ describe('DISPATCH_RADIUS_MILES', () => {
     const source = validSource({ NODE_ENV: 'development', DISPATCH_RADIUS_MILES: '0' });
 
     expect(() => loadEnv({ source })).toThrow(EnvValidationError);
+  });
+});
+
+function issuePaths(fn: () => unknown): string[] {
+  try {
+    fn();
+  } catch (err) {
+    if (err instanceof EnvValidationError) return err.issues.map((i) => i.path);
+    throw err;
+  }
+  return [];
+}
+
+describe('APNS_PRODUCTION (audit L-18)', () => {
+  it('refuses a production boot that leaves APNS_PRODUCTION unset', () => {
+    const source = validSource({ NODE_ENV: 'production' });
+
+    expect(issuePaths(() => loadEnv({ source }))).toEqual(['APNS_PRODUCTION']);
+  });
+
+  it('refuses an empty APNS_PRODUCTION in production', () => {
+    const source = validSource({ NODE_ENV: 'production', APNS_PRODUCTION: ' ' });
+
+    expect(issuePaths(() => loadEnv({ source }))).toContain('APNS_PRODUCTION');
+  });
+
+  it('accepts an explicit value in production, including false for a staging backend', () => {
+    expect(
+      loadEnv({ source: validSource({ NODE_ENV: 'production', APNS_PRODUCTION: 'true' }) })
+        .APNS_PRODUCTION,
+    ).toBe(true);
+    expect(
+      loadEnv({ source: validSource({ NODE_ENV: 'production', APNS_PRODUCTION: 'false' }) })
+        .APNS_PRODUCTION,
+    ).toBe(false);
+  });
+
+  it('defaults to sandbox outside production', () => {
+    expect(loadEnv({ source: validSource({ NODE_ENV: 'development' }) }).APNS_PRODUCTION).toBe(
+      false,
+    );
+  });
+});
+
+describe('APNS_DRIVER_BUNDLE_ID', () => {
+  it('is required', () => {
+    const source = validSource({ NODE_ENV: 'development' });
+    delete source['APNS_DRIVER_BUNDLE_ID'];
+
+    expect(issuePaths(() => loadEnv({ source }))).toContain('APNS_DRIVER_BUNDLE_ID');
+  });
+
+  it('must differ from the consumer bundle', () => {
+    const source = validSource({ NODE_ENV: 'development', APNS_DRIVER_BUNDLE_ID: 'apns-bundle' });
+
+    expect(issuePaths(() => loadEnv({ source }))).toEqual(['APNS_DRIVER_BUNDLE_ID']);
+  });
+
+  it('maps the driver variant to the driver topic and the consumer variant to the consumer topic', () => {
+    const env = loadEnv({ source: validSource({ NODE_ENV: 'development' }) });
+
+    expect(apnsBundleIdsByAppVariant(env)).toEqual({
+      consumer: 'apns-bundle',
+      driver: 'apns-driver-bundle',
+    });
+  });
+});
+
+describe('resolveDeploymentEnvironment', () => {
+  it('prefers the explicit DEPLOYMENT_ENVIRONMENT over NODE_ENV', () => {
+    expect(
+      resolveDeploymentEnvironment({ NODE_ENV: 'production', DEPLOYMENT_ENVIRONMENT: 'staging' }),
+    ).toBe('staging');
+  });
+
+  it('infers production from NODE_ENV when unset', () => {
+    expect(resolveDeploymentEnvironment({ NODE_ENV: 'production' })).toBe('production');
+    expect(resolveDeploymentEnvironment({ NODE_ENV: 'staging' })).toBe('staging');
+    expect(resolveDeploymentEnvironment({ NODE_ENV: 'development' })).toBe('local');
+    expect(resolveDeploymentEnvironment({ NODE_ENV: 'test' })).toBe('local');
+  });
+
+  it('rejects an unknown value at load time', () => {
+    const source = validSource({ NODE_ENV: 'development', DEPLOYMENT_ENVIRONMENT: 'qa' });
+
+    expect(issuePaths(() => loadEnv({ source }))).toContain('DEPLOYMENT_ENVIRONMENT');
   });
 });

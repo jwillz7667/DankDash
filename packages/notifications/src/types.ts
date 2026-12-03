@@ -58,6 +58,8 @@ export type NotificationTemplateKey =
   | 'vendor.new_order'
   | 'vendor.payout.completed'
   | 'vendor.metrc.reconciliation_discrepancy'
+  | 'vendor.metrc.report_failed'
+  | 'vendor.metrc.report_failed_digest'
   // Order dispute / support loop.
   | 'dispute.opened'
   | 'dispute.resolved'
@@ -169,6 +171,11 @@ export type ProviderSendResult =
   | {
       readonly ok: true;
       readonly providerRef: string;
+      /**
+       * Push only: device tokens APNs rejected as dead while other devices
+       * of the same user received the push. Retired by the dispatcher.
+       */
+      readonly retireApnsTokens?: readonly string[];
     }
   | {
       readonly ok: false;
@@ -180,4 +187,6 @@ export type ProviderSendResult =
        * repository so a redelivery never picks it up again.
        */
       readonly retireApnsToken?: string;
+      /** Push only: every dead device token in the batch (per-device handling). */
+      readonly retireApnsTokens?: readonly string[];
     };

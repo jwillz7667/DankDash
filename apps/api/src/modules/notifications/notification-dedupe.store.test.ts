@@ -25,6 +25,13 @@ class FakeRedis {
     }
     return Promise.resolve(next);
   };
+
+  deleted: string[] = [];
+
+  del = (key: string): Promise<number> => {
+    this.deleted.push(key);
+    return Promise.resolve(1);
+  };
 }
 
 describe('RedisNotificationDedupeStore', () => {
@@ -73,5 +80,24 @@ describe('RedisNotificationDedupeStore', () => {
     await store.acquire('k', 1);
 
     expect(redis.calls[0]).toEqual(['notif:dedupe:k', '1', 'EX', 1, 'NX']);
+  });
+
+  it('commit extends the key to the full window without NX', async () => {
+    const redis = new FakeRedis();
+    redis.responses = ['OK'];
+    const store = new RedisNotificationDedupeStore(redis as unknown as Redis);
+
+    await store.commit('k', 86_400);
+
+    expect(redis.calls[0]).toEqual(['notif:dedupe:k', '1', 'EX', 86_400]);
+  });
+
+  it('release deletes the key so a retry can deliver (audit M-25)', async () => {
+    const redis = new FakeRedis();
+    const store = new RedisNotificationDedupeStore(redis as unknown as Redis);
+
+    await store.release('k');
+
+    expect(redis.deleted).toEqual(['notif:dedupe:k']);
   });
 });

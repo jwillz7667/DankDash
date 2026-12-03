@@ -3,7 +3,7 @@
  * scheduler tests — pins the cron expression constant and verifies the
  * (expression, fn) pair handed to node-cron. The fn itself is wrapped to
  * swallow per-tick errors so the cron continues firing; we assert that
- * behavior by handing it a deps-shape whose `claimDueForReporting` throws
+ * behavior by handing it a deps-shape whose `claimNextDue` throws
  * and confirming the wrapper logs but does not re-throw.
  */
 import { describe, expect, it, vi } from 'vitest';
@@ -71,10 +71,10 @@ describe('scheduleMetrcReportingJob', () => {
     const claimErr = new Error('postgres pool drained');
     const logger = makeLogger();
     const deps = {
-      // Only `metricTransactions.claimDueForReporting` is touched by the
-      // job's first await — every other dep can stay an empty shell.
+      // Only `metricTransactions.claimNextDue` is touched by the job's
+      // first await — every other dep can stay an empty shell.
       metricTransactions: {
-        claimDueForReporting: () => Promise.reject(claimErr),
+        claimNextDue: () => Promise.reject(claimErr),
       } as never,
       orders: {} as never,
       orderItems: {} as never,
@@ -95,5 +95,79 @@ describe('scheduleMetrcReportingJob', () => {
 
     expect(logger.error).toHaveBeenCalledTimes(1);
     expect(logger.error.mock.calls[0]?.[0]).toMatchObject({ err: 'postgres pool drained' });
+  });
+
+  it('skips a tick while the previous one is still running (audit H-6)', async () => {
+    scheduleMock.mockReset();
+    scheduleMock.mockReturnValue({ stop: vi.fn(), start: vi.fn() });
+    const { TickTracker } = await import('../../lib/tick-guard.js');
+    const tracker = new TickTracker();
+    let release: () => void = () => undefined;
+    const claimNextDue = vi.fn(
+      () =>
+        new Promise<null>((resolve) => {
+          release = () => resolve(null);
+        }),
+    );
+    const logger = makeLogger();
+    const deps = {
+      metricTransactions: { claimNextDue } as never,
+      orders: {} as never,
+      orderItems: {} as never,
+      dispensaries: {} as never,
+      metrc: {} as never,
+      encryption: {} as never,
+      logger: logger as never,
+    };
+    scheduleMetrcReportingJob(deps, tracker);
+    const tickFn = scheduleMock.mock.calls[0]?.[1] as () => void;
+    tickFn();
+    tickFn();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(claimNextDue).toHaveBeenCalledTimes(1);
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ event: 'workers.tick_skipped_overlap' }),
+      expect.any(String),
+    );
+    release();
+    const drained = await tracker.drain(1_000);
+    expect(drained.drained).toBe(true);
+  });
+  it('stops claiming rows once shutdown starts mid-tick (audit M-5)', async () => {
+    scheduleMock.mockReset();
+    scheduleMock.mockReturnValue({ stop: vi.fn(), start: vi.fn() });
+    const { TickTracker } = await import('../../lib/tick-guard.js');
+    const tracker = new TickTracker();
+    let release: () => void = () => undefined;
+    // The first claim blocks until released; any further claim would hand
+    // out another row. A row without a lease token is skipped without
+    // touching Metrc, so the fake needs no other repository.
+    const claimNextDue = vi.fn(
+      () =>
+        new Promise<{ id: string; orderId: string; leaseToken: null }>((resolve) => {
+          release = () => resolve({ id: 'r', orderId: 'o', leaseToken: null });
+        }),
+    );
+    const deps = {
+      metricTransactions: { claimNextDue } as never,
+      orders: {} as never,
+      orderItems: {} as never,
+      dispensaries: {} as never,
+      metrc: {} as never,
+      encryption: {} as never,
+      logger: makeLogger() as never,
+    };
+    scheduleMetrcReportingJob(deps, tracker);
+    const tickFn = scheduleMock.mock.calls[0]?.[1] as () => void;
+    tickFn();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(claimNextDue).toHaveBeenCalledTimes(1);
+
+    const draining = tracker.drain(1_000);
+    release();
+    const drained = await draining;
+
+    expect(drained.drained).toBe(true);
+    expect(claimNextDue).toHaveBeenCalledTimes(1);
   });
 });

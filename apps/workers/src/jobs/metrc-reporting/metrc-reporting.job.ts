@@ -1,33 +1,40 @@
 /**
- * Metrc reporting worker — Phase 11.3.
+ * Metrc reporting worker — Phase 11.3, hardened by the 2026-12-02 audit
+ * (C-3, H-6, H-6b, H-9, M-10, L-6).
  *
- * Tick contract: claim up to `claimLimit` `pending` rows whose
- * `next_retry_at` has elapsed, and for each one assemble the receipt
- * payload, POST it to Metrc, and persist the outcome:
- *   - 2xx                                      → markReported
- *   - terminal 4xx (400/403/404/422)            → markFailedTerminal
- *   - transient (408/425/429, 5xx, network)    → scheduleRetry on the
- *     1m/5m/15m/1h/6h/24h ladder; if the ladder is exhausted, terminate
- *   - DB/data-integrity gaps (missing order,
- *     missing dispensary creds, zero package
- *     tags, etc.)                              → markFailedTerminal
+ * Tick contract: up to `claimLimit` times, claim ONE due `pending` row
+ * (`claimNextDue` stamps a fresh lease token and pushes `next_retry_at`
+ * out by `leaseMs`), process it under an AbortSignal that fires before
+ * the lease can expire, and record the outcome with a write fenced on the
+ * lease token:
  *
- * Concurrency: `MetrcTransactionsRepository.claimDueForReporting` uses
- * `SELECT … FOR UPDATE SKIP LOCKED` plus a lease bump on `next_retry_at`,
- * so two worker pods racing on the same tick walk past each other's
- * leases instead of double-posting. The per-row processing is its own
- * try/catch — a row's failure never bleeds into the next row.
+ *   - 2xx                                  → markReported
+ *   - `connect` / `retryable_status`       → scheduleRetry on the ladder
+ *     (nothing reached Metrc, or Metrc said "try later")
+ *   - `unknown_outcome` (post-send timeout/reset, abort, 500/502/504)
+ *                                          → scheduleRetry AND mark the
+ *     row `outcome_unknown_since`; the next attempt first looks the
+ *     receipt up in Metrc (by ExternalReceiptNumber = order id, else by
+ *     exact content) and only re-POSTs if it is not there
+ *   - `rejected` / `local` / bad data      → markFailedTerminal
+ *   - ladder exhausted                     → markFailedTerminal
  *
- * No transaction wraps the whole tick. The Metrc POST is the only
- * write to the external system and lives outside Postgres entirely;
- * wrapping the tick would just extend the open-transaction window past
- * the network round-trip for no integrity benefit.
+ * Every terminal failure is escalated to humans at the end of the tick
+ * (see `escalateFailedReports`) and every outcome is counted in
+ * `metrc_report_total{outcome}`.
  *
- * Important: this job does NOT discover the Metrc receipt id. Metrc's
- * `POST /sales/v2/receipts` returns 200 with an empty body and never
- * echoes the freshly-minted id — the spec's reconciliation cron
- * (Phase 11.4) is responsible for joining our `reported` rows to the
- * upstream id via `/sales/v2/receipts/active`.
+ * Why per-row leases: a 25-row batch lease (the previous design) expired
+ * for the tail rows while the head rows were still being POSTed when
+ * Metrc was slow, and the next tick re-claimed and re-POSTed them. Now
+ * each row's lease starts when its processing starts and the row's own
+ * deadline (`rowTimeoutMs`) is strictly shorter than the lease. The
+ * scheduler additionally refuses to start a tick while the previous one
+ * is still running (`TickTracker`).
+ *
+ * Which orders are reportable: any order with `delivered_at` set whose
+ * status is `delivered` or `disputed` (a dispute does not undo the sale;
+ * audit H-6b). Anything else is a data-integrity error and is failed
+ * terminal, which escalates it.
  */
 import { type Logger } from '@dankdash/config';
 import {
@@ -35,7 +42,7 @@ import {
   type EncryptionService,
   type MetrcTransaction,
   type MetrcTransactionsRepository,
-  type OrderItem,
+  type Order,
   type OrderItemsRepository,
   type OrdersRepository,
   ENCRYPTION_CONTEXT,
@@ -43,22 +50,40 @@ import {
 import {
   type CreateReceiptInput,
   type MetrcClient,
-  type MetrcTransactionLine,
-  type MetrcUnitOfMeasure,
+  type MetrcFailureKind,
+  type MetrcReceipt,
+  readMetrcFailureKind,
 } from '@dankdash/metrc';
-import { ExternalServiceError } from '@dankdash/types';
+import { ExternalServiceError, ValidationError } from '@dankdash/types';
+import {
+  NOOP_METRC_METRICS,
+  type MetrcMetrics,
+  type MetrcReportOutcome,
+} from '../../instrumentation/metrc-metrics.js';
+import { escalateFailedReports, type MetrcAlertNotifier } from '../metrc-shared/escalation.js';
+import {
+  ReceiptBuildError,
+  buildTransactions,
+  findReceiptFor,
+  type ExpectedReceipt,
+} from '../metrc-shared/receipt-matching.js';
 import { MAX_RETRY_ATTEMPTS, nextRetryAt } from './backoff.js';
 
-/**
- * Default claim batch + lease. The lease must be strictly larger than
- * the worst-case per-row processing time so a slow row never has its
- * lease elapse mid-flight and become eligible for re-claim by a sibling
- * pod. Empirically a Metrc round-trip is sub-second; 60s gives us 60×
- * safety while still letting a crashed worker's rows recover on the
- * very next tick.
- */
+/** Rows processed per tick at most. */
 export const DEFAULT_CLAIM_LIMIT = 25;
-export const DEFAULT_LEASE_MS = 60_000;
+/** Per-row lease. Must exceed `DEFAULT_ROW_TIMEOUT_MS` plus the DB writes around it. */
+export const DEFAULT_LEASE_MS = 120_000;
+/** Per-row deadline for every Metrc call made while processing that row. */
+export const DEFAULT_ROW_TIMEOUT_MS = 30_000;
+/** Stop claiming new rows once a tick has run this long (cron fires every minute). */
+export const DEFAULT_TICK_BUDGET_MS = 50_000;
+/**
+ * Padding around the unknown-outcome window when looking a receipt up.
+ * Covers clock skew between us and Metrc's `LastModified`.
+ */
+export const LOOKUP_SKEW_MS = 5 * 60_000;
+/** Minimum gap the lease must leave after the row deadline for the outcome write. */
+const LEASE_HEADROOM_MS = 10_000;
 
 export interface MetrcReportingJobDeps {
   readonly metricTransactions: MetrcTransactionsRepository;
@@ -68,137 +93,241 @@ export interface MetrcReportingJobDeps {
   readonly metrc: MetrcClient;
   readonly encryption: EncryptionService;
   readonly logger: Logger;
+  readonly notifier?: MetrcAlertNotifier;
+  readonly metrics?: MetrcMetrics;
   readonly claimLimit?: number;
   readonly leaseMs?: number;
+  readonly rowTimeoutMs?: number;
+  readonly tickBudgetMs?: number;
+  /** Wall clock; injected by tests. */
+  readonly clock?: () => Date;
 }
 
 export interface MetrcReportingJobInput {
   readonly now: Date;
   readonly deps: MetrcReportingJobDeps;
+  /**
+   * Checked before every claim (audit M-5). Returns false once the process
+   * is shutting down: the tick finishes the row it holds and claims no
+   * more, so SIGTERM never lands in the middle of a fresh POST. Defaults
+   * to always-continue.
+   */
+  readonly shouldContinue?: () => boolean;
 }
 
 export interface MetrcReportingJobSummary {
-  /** Rows the tick claimed (some may end in errors). */
+  /** Rows the tick claimed. */
   readonly claimed: number;
-  /** Rows we successfully POSTed and flipped to `reported`. */
+  /** Rows POSTed and flipped to `reported`. */
   readonly reported: number;
-  /** Rows we rescheduled (transient failure with budget remaining). */
+  /** Rows whose earlier ambiguous POST was found in Metrc and marked `reported` without re-POSTing. */
+  readonly recovered: number;
+  /** Rows rescheduled (transient or unknown-outcome failure with budget remaining). */
   readonly retried: number;
-  /** Rows we flipped to terminal `failed` (4xx, missing creds, exhausted budget). */
+  /** Rows flipped to terminal `failed`. */
   readonly failedTerminal: number;
-  /** Rows the tick claimed but could not even decide on (unexpected per-row crashes). */
+  /** Rows whose outcome write found the lease already gone (another tick owns the row). */
+  readonly leaseLost: number;
+  /**
+   * Rows that crashed unexpectedly. Each is still settled with a fenced
+   * retry (or terminal failure once the ladder is spent) when the DB lets
+   * us; see `settleAfterCrash`.
+   */
   readonly errors: number;
+  /** Terminal failures escalated to humans this tick. */
+  readonly escalated: number;
 }
+
+type PerRowOutcome = 'reported' | 'recovered' | 'retried' | 'failedTerminal' | 'leaseLost';
+
+interface Counters {
+  reported: number;
+  recovered: number;
+  retried: number;
+  failedTerminal: number;
+  leaseLost: number;
+  errors: number;
+}
+
+const METRIC_FOR_OUTCOME: Readonly<Record<PerRowOutcome, MetrcReportOutcome>> = {
+  reported: 'reported',
+  recovered: 'recovered',
+  retried: 'retried',
+  failedTerminal: 'failed_terminal',
+  leaseLost: 'lease_lost',
+};
 
 export async function runMetrcReportingJob(
   input: MetrcReportingJobInput,
 ): Promise<MetrcReportingJobSummary> {
   const { now, deps } = input;
+  const shouldContinue = input.shouldContinue ?? ((): boolean => true);
   const limit = deps.claimLimit ?? DEFAULT_CLAIM_LIMIT;
   const leaseMs = deps.leaseMs ?? DEFAULT_LEASE_MS;
+  const rowTimeoutMs = deps.rowTimeoutMs ?? DEFAULT_ROW_TIMEOUT_MS;
+  const tickBudgetMs = deps.tickBudgetMs ?? DEFAULT_TICK_BUDGET_MS;
+  const metrics = deps.metrics ?? NOOP_METRC_METRICS;
+  const startedAtMs = now.getTime();
+  const wallStart = Date.now();
+  const clock = deps.clock ?? ((): Date => new Date(startedAtMs + (Date.now() - wallStart)));
   const log = deps.logger.child({ job: 'metrc-reporting' });
 
-  const claimed = await deps.metricTransactions.claimDueForReporting(now, limit, leaseMs);
-  const summary: MetrcReportingJobSummary = {
-    claimed: claimed.length,
-    reported: 0,
-    retried: 0,
-    failedTerminal: 0,
-    errors: 0,
-  };
-
-  if (claimed.length === 0) {
-    log.debug({ summary }, 'metrc reporting tick: nothing to do');
-    return summary;
+  if (rowTimeoutMs + LEASE_HEADROOM_MS > leaseMs) {
+    throw new ValidationError(
+      'metrc reporting: rowTimeoutMs plus headroom must be shorter than leaseMs',
+      { rowTimeoutMs, leaseMs, headroomMs: LEASE_HEADROOM_MS },
+    );
   }
 
-  // Mutable accumulators because we touch summary inside the per-row
-  // try/catch — typescript widens the per-key updates fine with a
-  // discriminated outcome string returned by `processOne`.
-  const counters: Record<keyof Omit<MetrcReportingJobSummary, 'claimed'>, number> = {
+  const counters: Counters = {
     reported: 0,
+    recovered: 0,
     retried: 0,
     failedTerminal: 0,
+    leaseLost: 0,
     errors: 0,
   };
+  let claimed = 0;
 
-  for (const row of claimed) {
+  let stoppedForShutdown = false;
+  while (claimed < limit) {
+    if (!shouldContinue()) {
+      stoppedForShutdown = true;
+      break;
+    }
+    const tickNow = clock();
+    if (tickNow.getTime() - startedAtMs >= tickBudgetMs) break;
+    const row = await deps.metricTransactions.claimNextDue(tickNow, leaseMs);
+    if (row === null) break;
+    claimed += 1;
+
+    const leaseToken = row.leaseToken;
+    if (leaseToken === null) {
+      counters.errors += 1;
+      metrics.reportOutcome('error');
+      log.error(
+        { metrcTransactionId: row.id, orderId: row.orderId },
+        'metrc reporting: claimed row has no lease token',
+      );
+      continue;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      controller.abort();
+    }, rowTimeoutMs);
     try {
-      const outcome = await processOne(row, now, deps);
+      const outcome = await processOne(
+        { row, leaseToken, now: tickNow, signal: controller.signal },
+        deps,
+        log,
+      );
       counters[outcome] += 1;
+      metrics.reportOutcome(METRIC_FOR_OUTCOME[outcome]);
     } catch (err) {
       counters.errors += 1;
-      const message = err instanceof Error ? err.message : String(err);
+      metrics.reportOutcome('error');
       log.error(
-        { metrcTransactionId: row.id, orderId: row.orderId, err: message },
-        'metrc reporting: per-row failure',
+        {
+          metrcTransactionId: row.id,
+          orderId: row.orderId,
+          err: err instanceof Error ? err.message : String(err),
+        },
+        'metrc reporting: unexpected per-row failure',
       );
+      await settleAfterCrash({ row, leaseToken, now: tickNow }, deps, log, err);
+    } finally {
+      clearTimeout(timer);
     }
   }
 
-  const finalSummary: MetrcReportingJobSummary = { claimed: claimed.length, ...counters };
-  log.info({ summary: finalSummary }, 'metrc reporting tick complete');
-  return finalSummary;
+  let escalated = 0;
+  // Escalation sends email; during shutdown the next process does it.
+  if (deps.notifier !== undefined && !stoppedForShutdown) {
+    const escalation = await escalateFailedReports(
+      {
+        metricTransactions: deps.metricTransactions,
+        orders: deps.orders,
+        notifier: deps.notifier,
+        metrics,
+        logger: log,
+      },
+      clock(),
+    );
+    escalated = escalation.escalated;
+  }
+
+  const summary: MetrcReportingJobSummary = { claimed, ...counters, escalated };
+  metrics.reportingTickCompleted(clock());
+  if (stoppedForShutdown) {
+    log.info({ summary }, 'metrc reporting tick stopped early for shutdown');
+  } else if (claimed === 0 && escalated === 0) {
+    log.debug({ summary }, 'metrc reporting tick: nothing to do');
+  } else {
+    log.info({ summary }, 'metrc reporting tick complete');
+  }
+  return summary;
 }
 
-type PerRowOutcome = 'reported' | 'retried' | 'failedTerminal';
+interface RowContext {
+  readonly row: MetrcTransaction;
+  readonly leaseToken: string;
+  readonly now: Date;
+  readonly signal: AbortSignal;
+}
+
+/** Statuses that represent a completed sale (with `delivered_at` set). */
+function isCompletedSale(order: Order): order is Order & { deliveredAt: Date } {
+  return (
+    order.deliveredAt !== null && (order.status === 'delivered' || order.status === 'disputed')
+  );
+}
 
 async function processOne(
-  row: MetrcTransaction,
-  now: Date,
+  ctx: RowContext,
   deps: MetrcReportingJobDeps,
+  log: Logger,
 ): Promise<PerRowOutcome> {
+  const { row } = ctx;
   const order = await deps.orders.findById(row.orderId);
   if (order === null) {
-    // Orphan: the metrc_transactions row references an order that no
-    // longer exists. This is a data-integrity bug worth alerting on,
-    // but the worker can't recover by retrying. Terminate with a
-    // structured reason so admin sees it in the failed-list view.
-    return terminate(deps, row, 'order not found', undefined);
+    return terminate(ctx, deps, log, 'order not found', undefined);
   }
-  if (order.status !== 'delivered' || order.deliveredAt === null) {
-    // The listener (apps/api compliance.module) only enqueues on the
-    // `delivered` transition, so this should be impossible — but the
-    // metric_transactions row was inserted post-commit and could in
-    // principle co-exist with a future `disputed`/`canceled` reversal
-    // that wiped `delivered_at`. Don't burn the budget; reschedule to
-    // give the operational team a window to investigate.
-    const nextAt = nextRetryAt(now, row.retryCount);
-    if (nextAt === null) {
-      return terminate(
-        deps,
-        row,
-        `order status ${order.status} (delivered_at=${String(order.deliveredAt)}) — retries exhausted`,
-        undefined,
-      );
-    }
-    await deps.metricTransactions.scheduleRetry(
-      row.id,
-      nextAt,
-      `order not in delivered state (status=${order.status})`,
+  if (!isCompletedSale(order)) {
+    // Rows are only enqueued for completed sales, so this is a data
+    // integrity problem. Burning the retry ladder would only delay the
+    // alert; terminal failure escalates it to a human now.
+    return terminate(
+      ctx,
+      deps,
+      log,
+      `order status ${order.status} with delivered_at=${order.deliveredAt === null ? 'null' : order.deliveredAt.toISOString()} is not a completed sale`,
+      undefined,
     );
-    return 'retried';
   }
 
   const dispensary = await deps.dispensaries.findById(order.dispensaryId);
   if (dispensary === null) {
-    return terminate(deps, row, 'dispensary not found', undefined);
+    return terminate(ctx, deps, log, 'dispensary not found', undefined);
   }
   if (dispensary.metrcApiKeyEnc === null) {
-    return terminate(deps, row, 'dispensary has no metrc_api_key_enc — not provisioned', undefined);
+    return terminate(
+      ctx,
+      deps,
+      log,
+      'dispensary has no metrc_api_key_enc — not provisioned',
+      undefined,
+    );
   }
 
   const items = await deps.orderItems.listForOrder(row.orderId);
   if (items.length === 0) {
-    return terminate(deps, row, 'order has no order_items', undefined);
+    return terminate(ctx, deps, log, 'order has no order_items', undefined);
   }
 
   const transactions = buildTransactions(items);
-  if (transactions instanceof Error) {
-    // buildTransactions surfaces a structured reason — empty tags, bad
-    // unit derivation, malformed snapshot — that callers want logged
-    // verbatim. Terminal because re-running won't change the snapshot.
-    return terminate(deps, row, transactions.message, undefined);
+  if (transactions instanceof ReceiptBuildError) {
+    return terminate(ctx, deps, log, transactions.message, undefined);
   }
 
   let userKey: string;
@@ -208,74 +337,209 @@ async function processOne(
       ENCRYPTION_CONTEXT.DISPENSARY_METRC_API_KEY,
     );
   } catch (err) {
-    // Decryption failed — almost always means the master key changed
-    // without re-encrypting this column, or the column was written under
-    // a different AAD context. Either way, terminal; the worker cannot
-    // self-heal a credential rewrap.
+    // Master key rotated without re-encrypting, or wrong AAD context:
+    // the worker cannot self-heal a credential rewrap.
     const message = err instanceof Error ? err.message : String(err);
-    return terminate(deps, row, `metrc credential decrypt failed: ${message}`, undefined);
+    return terminate(ctx, deps, log, `metrc credential decrypt failed: ${message}`, undefined);
   }
 
-  const input: CreateReceiptInput = {
+  const expected: ExpectedReceipt = {
+    orderId: order.id,
+    salesDateTime: order.deliveredAt,
+    lines: transactions,
+  };
+
+  // A previous attempt may have landed in Metrc without us seeing the
+  // answer. Look before re-POSTing: a second POST would create a second
+  // receipt and double-deduct the packages (audit C-3 / M-10).
+  if (row.outcomeUnknownSince !== null) {
+    let existing: MetrcReceipt | null;
+    try {
+      existing = await lookupExistingReceipt({
+        deps,
+        expected,
+        licenseNumber: dispensary.licenseNumber,
+        userKey,
+        since: row.outcomeUnknownSince,
+        now: ctx.now,
+        signal: ctx.signal,
+      });
+    } catch (err) {
+      // We still do not know; keep the marker and try again later.
+      return handleCallFailure(ctx, deps, log, err, { lookup: true });
+    }
+    if (existing !== null) {
+      const marked = await deps.metricTransactions.markReported(row.id, ctx.leaseToken, {
+        recoveredReceiptId: existing.id,
+        recoveredReceiptNumber: existing.receiptNumber,
+        transactionCount: transactions.length,
+      });
+      if (marked === null) return leaseLost(ctx, log);
+      log.info(
+        {
+          metrcTransactionId: row.id,
+          orderId: row.orderId,
+          upstreamReceiptId: existing.id,
+        },
+        'metrc reporting: earlier ambiguous POST found in Metrc; not re-posting',
+      );
+      return 'recovered';
+    }
+  }
+
+  const receiptInput: CreateReceiptInput = {
     salesDateTime: order.deliveredAt,
     salesCustomerType: 'Consumer',
     transactions,
     licenseNumber: dispensary.licenseNumber,
     userKey,
+    externalReceiptNumber: order.id,
+    signal: ctx.signal,
   };
 
+  // Write-ahead: if this process dies after Metrc accepts the receipt
+  // but before markReported, the next attempt will look it up instead of
+  // POSTing again.
+  const attemptAt = ctx.now;
+  if (!(await deps.metricTransactions.markAttemptStarted(row.id, ctx.leaseToken, attemptAt))) {
+    return leaseLost(ctx, log);
+  }
+
+  let acceptedAt: Date;
   try {
-    const outcome = await deps.metrc.createReceipt(input);
-    await deps.metricTransactions.markReported(row.id, {
-      acceptedAt: outcome.acceptedAt.toISOString(),
-      transactionCount: transactions.length,
-    });
-    deps.logger.info(
-      {
-        metrcTransactionId: row.id,
-        orderId: row.orderId,
-        dispensaryId: dispensary.id,
-        transactionCount: transactions.length,
-      },
-      'metrc reporting: receipt accepted',
-    );
-    return 'reported';
+    ({ acceptedAt } = await deps.metrc.createReceipt(receiptInput));
   } catch (err) {
-    return handleCallFailure(row, err, now, deps);
+    return handleCallFailure(ctx, deps, log, err, { lookup: false });
+  }
+
+  const marked = await deps.metricTransactions.markReported(row.id, ctx.leaseToken, {
+    acceptedAt: acceptedAt.toISOString(),
+    transactionCount: transactions.length,
+  });
+  if (marked === null) return leaseLost(ctx, log);
+  log.info(
+    {
+      metrcTransactionId: row.id,
+      orderId: row.orderId,
+      dispensaryId: dispensary.id,
+      transactionCount: transactions.length,
+    },
+    'metrc reporting: receipt accepted',
+  );
+  return 'reported';
+}
+
+interface LookupArgs {
+  readonly deps: MetrcReportingJobDeps;
+  readonly expected: ExpectedReceipt;
+  readonly licenseNumber: string;
+  readonly userKey: string;
+  readonly since: Date;
+  readonly now: Date;
+  readonly signal: AbortSignal;
+}
+
+/**
+ * Finds our receipt among the receipts Metrc modified since the first
+ * ambiguous attempt. Receipts another row already reconciled are skipped
+ * so a content match can never steal another order's receipt.
+ */
+async function lookupExistingReceipt(args: LookupArgs): Promise<MetrcReceipt | null> {
+  const window = {
+    lastModifiedStart: new Date(args.since.getTime() - LOOKUP_SKEW_MS),
+    lastModifiedEnd: new Date(args.now.getTime() + LOOKUP_SKEW_MS),
+    licenseNumber: args.licenseNumber,
+    userKey: args.userKey,
+    signal: args.signal,
+  };
+  const active = await args.deps.metrc.listActiveReceipts(window);
+  const inactive = await args.deps.metrc.listInactiveReceipts(window);
+  const receipts = [...active, ...inactive];
+  if (receipts.length === 0) return null;
+  const held = await args.deps.metricTransactions.listByReceiptIds(
+    receipts.map((r) => String(r.id)),
+  );
+  const consumed = new Set(
+    held.filter((h) => h.orderId !== args.expected.orderId).map((h) => Number(h.metrcReceiptId)),
+  );
+  return findReceiptFor(args.expected, receipts, consumed)?.receipt ?? null;
+}
+
+type FailureDecision = 'retry' | 'retry_unknown' | 'terminal';
+
+/**
+ * Maps the package's failure taxonomy onto what the worker does next.
+ * Anything that did not come from the Metrc client (an unexpected throw)
+ * is treated as `unknown_outcome`: we cannot prove the POST did not go out.
+ */
+function decide(kind: MetrcFailureKind | undefined): FailureDecision {
+  switch (kind) {
+    case 'connect':
+    case 'retryable_status':
+      return 'retry';
+    case 'unknown_outcome':
+    case undefined:
+      return 'retry_unknown';
+    case 'rejected':
+    case 'local':
+      return 'terminal';
   }
 }
 
 async function handleCallFailure(
-  row: MetrcTransaction,
-  err: unknown,
-  now: Date,
+  ctx: RowContext,
   deps: MetrcReportingJobDeps,
+  log: Logger,
+  err: unknown,
+  opts: { readonly lookup: boolean },
 ): Promise<PerRowOutcome> {
-  const classification = classifyError(err);
+  const decision = decide(readMetrcFailureKind(err));
   const responsePayload = errorPayload(err);
+  const reason = `${opts.lookup ? 'receipt lookup failed: ' : ''}${summarizeError(err)}`;
 
-  if (classification === 'terminal') {
-    return terminate(deps, row, summarizeError(err), responsePayload);
+  // A failed lookup never POSTed anything, so it never becomes terminal
+  // on its own account: the row keeps its unknown-outcome marker and the
+  // ladder decides when to give up.
+  if (decision === 'terminal' && !opts.lookup) {
+    return terminate(ctx, deps, log, reason, responsePayload);
   }
 
-  const nextAt = nextRetryAt(now, row.retryCount);
+  const nextAt = nextRetryAt(ctx.now, ctx.row.retryCount);
   if (nextAt === null) {
     return terminate(
+      ctx,
       deps,
-      row,
-      `retry budget exhausted (${String(MAX_RETRY_ATTEMPTS)} attempts): ${summarizeError(err)}`,
+      log,
+      `retry budget exhausted (${String(MAX_RETRY_ATTEMPTS)} retries): ${reason}`,
       responsePayload,
     );
   }
-  await deps.metricTransactions.scheduleRetry(row.id, nextAt, summarizeError(err), responsePayload);
-  deps.logger.warn(
+  // outcome_unknown_since after this attempt:
+  //   - lookup failed: unchanged (we still do not know).
+  //   - POST may have landed: the earliest ambiguous attempt.
+  //   - POST provably not processed: whatever was outstanding before this
+  //     attempt (the write-ahead marker for this attempt is withdrawn).
+  const previous = ctx.row.outcomeUnknownSince;
+  const outcomeUnknown = decision === 'retry_unknown' && !opts.lookup;
+  const unknownSince: { outcomeUnknownSince?: Date | null } = opts.lookup
+    ? {}
+    : { outcomeUnknownSince: outcomeUnknown ? (previous ?? ctx.now) : previous };
+  const updated = await deps.metricTransactions.scheduleRetry(ctx.row.id, ctx.leaseToken, {
+    nextRetryAt: nextAt,
+    failureReason: reason,
+    responsePayload,
+    ...unknownSince,
+  });
+  if (updated === null) return leaseLost(ctx, log);
+  log.warn(
     {
-      metrcTransactionId: row.id,
-      orderId: row.orderId,
+      metrcTransactionId: ctx.row.id,
+      orderId: ctx.row.orderId,
       nextRetryAt: nextAt.toISOString(),
-      attempt: row.retryCount + 1,
-      maxAttempts: MAX_RETRY_ATTEMPTS,
-      err: summarizeError(err),
+      attempt: ctx.row.retryCount + 1,
+      maxRetries: MAX_RETRY_ATTEMPTS,
+      outcomeUnknown,
+      err: reason,
     },
     'metrc reporting: transient failure, rescheduled',
   );
@@ -283,17 +547,24 @@ async function handleCallFailure(
 }
 
 async function terminate(
+  ctx: RowContext,
   deps: MetrcReportingJobDeps,
-  row: MetrcTransaction,
+  log: Logger,
   reason: string,
   responsePayload: unknown,
-): Promise<'failedTerminal'> {
-  await deps.metricTransactions.markFailedTerminal(row.id, reason, responsePayload);
-  deps.logger.error(
+): Promise<'failedTerminal' | 'leaseLost'> {
+  const updated = await deps.metricTransactions.markFailedTerminal(
+    ctx.row.id,
+    ctx.leaseToken,
+    reason,
+    responsePayload,
+  );
+  if (updated === null) return leaseLost(ctx, log);
+  log.error(
     {
-      metrcTransactionId: row.id,
-      orderId: row.orderId,
-      attempt: row.retryCount + 1,
+      metrcTransactionId: ctx.row.id,
+      orderId: ctx.row.orderId,
+      attempt: ctx.row.retryCount + 1,
       reason,
     },
     'metrc reporting: terminal failure',
@@ -302,84 +573,70 @@ async function terminate(
 }
 
 /**
- * Build the `MetrcTransactionLine[]` payload from one order's items.
- * Returns an `Error` (not throws) so the caller can route it to the
- * terminate path without losing the structured reason — `processOne`
- * pattern-matches `instanceof Error` because that keeps the happy-path
- * type as `readonly MetrcTransactionLine[]` instead of a discriminated
- * union the consumer would have to unwrap twice.
+ * Audit H-6/H-9: an unexpected per-row throw (a repository call that
+ * always fails for this row, a bug in receipt building) used to leave the
+ * row leased and pending with no retry counted, so it came back every
+ * lease period forever and never reached terminal failure or escalation.
+ * Settle it on the ladder like any other failure instead.
+ *
+ * `outcome_unknown_since` is left untouched: if the POST may have gone
+ * out, `markAttemptStarted` already stamped it before the request left,
+ * so the next attempt looks the receipt up before re-POSTing.
+ *
+ * If this write fails too (the DB itself is the problem) the row keeps its
+ * lease and is claimed again once the lease expires.
  */
-function buildTransactions(items: readonly OrderItem[]): readonly MetrcTransactionLine[] | Error {
-  const lines: MetrcTransactionLine[] = [];
-  for (const item of items) {
-    if (item.metrcPackageTag === null || item.metrcPackageTag.length === 0) {
-      return new Error(
-        `order item ${item.id} has no metrc_package_tag — cannot build receipt line`,
-      );
-    }
-    const productType = readProductType(item.productSnapshot);
-    if (productType === null) {
-      return new Error(
-        `order item ${item.id} snapshot is missing productType — cannot derive Metrc unit of measure`,
-      );
-    }
-    lines.push({
-      packageLabel: item.metrcPackageTag,
-      // Flower/concentrate is sold by weight; everything else is sold
-      // by discrete unit count. Per-line weight is `weightGramsTotal`
-      // for the row (already includes the per-unit weight × quantity).
-      quantity:
-        unitOfMeasureFor(productType) === 'Grams' ? item.weightGramsTotal : String(item.quantity),
-      unitOfMeasure: unitOfMeasureFor(productType),
-      totalAmountCents: item.lineSubtotalCents,
-    });
-  }
-  return lines;
-}
-
-function readProductType(snapshot: unknown): string | null {
-  if (typeof snapshot !== 'object' || snapshot === null) return null;
-  const candidate = (snapshot as { productType?: unknown }).productType;
-  return typeof candidate === 'string' && candidate.length > 0 ? candidate : null;
-}
-
-/**
- * Metrc's UnitOfMeasure enum is exhaustive over a small set; we only
- * ever emit `Grams` or `Each`. Loose flower and concentrate are
- * inventory-tracked by weight in Metrc; pre-rolls/edibles/beverages/
- * vapes/tinctures/topicals are tracked by unit count. The default
- * branch picks `Each` so a future product type added to the enum
- * defaults to the safer choice (over-reporting unit count rather than
- * misreporting weight).
- */
-function unitOfMeasureFor(productType: string): MetrcUnitOfMeasure {
-  switch (productType) {
-    case 'flower':
-    case 'concentrate':
-      return 'Grams';
-    default:
-      return 'Each';
+async function settleAfterCrash(
+  ctx: Omit<RowContext, 'signal'>,
+  deps: MetrcReportingJobDeps,
+  log: Logger,
+  err: unknown,
+): Promise<void> {
+  const reason = `unexpected worker error: ${summarizeError(err)}`;
+  const responsePayload = errorPayload(err);
+  try {
+    const nextAt = nextRetryAt(ctx.now, ctx.row.retryCount);
+    const updated =
+      nextAt === null
+        ? await deps.metricTransactions.markFailedTerminal(
+            ctx.row.id,
+            ctx.leaseToken,
+            `retry budget exhausted (${String(MAX_RETRY_ATTEMPTS)} retries): ${reason}`,
+            responsePayload,
+          )
+        : await deps.metricTransactions.scheduleRetry(ctx.row.id, ctx.leaseToken, {
+            nextRetryAt: nextAt,
+            failureReason: reason,
+            responsePayload,
+          });
+    log.warn(
+      {
+        metrcTransactionId: ctx.row.id,
+        orderId: ctx.row.orderId,
+        attempt: ctx.row.retryCount + 1,
+        terminal: nextAt === null,
+        leaseLost: updated === null,
+      },
+      'metrc reporting: crashed row settled on the retry ladder',
+    );
+  } catch (settleErr) {
+    log.error(
+      {
+        metrcTransactionId: ctx.row.id,
+        orderId: ctx.row.orderId,
+        err: settleErr instanceof Error ? settleErr.message : String(settleErr),
+      },
+      'metrc reporting: could not settle crashed row; it is retried after the lease',
+    );
   }
 }
 
-type ErrorClassification = 'transient' | 'terminal';
-
-function classifyError(err: unknown): ErrorClassification {
-  if (err instanceof ExternalServiceError) {
-    const status = readStatus(err);
-    if (status === undefined) {
-      // Errors we threw locally before the request even went out
-      // (validation errors). Don't retry — the input is bad.
-      return 'terminal';
-    }
-    if (status === 408 || status === 425 || status === 429) return 'transient';
-    if (status >= 500) return 'transient';
-    return 'terminal';
-  }
-  // Anything that isn't an ExternalServiceError originated below the
-  // metrc client — most commonly an undici socket error or DNS hiccup.
-  // Both are transient by nature.
-  return 'transient';
+function leaseLost(ctx: RowContext, log: Logger): 'leaseLost' {
+  log.warn(
+    { metrcTransactionId: ctx.row.id, orderId: ctx.row.orderId },
+    'metrc reporting: lease lost before outcome write; another tick owns this row',
+  );
+  return 'leaseLost';
 }
 
 function readStatus(err: ExternalServiceError): number | undefined {
@@ -402,12 +659,9 @@ function errorPayload(err: unknown): unknown {
 }
 
 /**
- * Side-effect-free helpers exposed for unit tests. Keep this barrel
- * small — production code should import `runMetrcReportingJob` and
- * leave the internals untouched.
+ * Side-effect-free helpers exposed for unit tests.
  */
 export const __INTERNALS__ = Object.freeze({
-  buildTransactions,
-  classifyError,
-  unitOfMeasureFor,
+  decide,
+  isCompletedSale,
 });

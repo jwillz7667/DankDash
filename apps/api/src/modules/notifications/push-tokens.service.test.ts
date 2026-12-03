@@ -2,7 +2,7 @@
  * PushTokensService unit tests with hand-rolled in-memory fakes for the
  * PushTokensRepository. Coverage targets:
  *
- *   - register() forwards every field to repo.upsert and projects the row
+ *   - register() forwards every field to repo.registerExclusive and projects the row
  *     back into the response envelope.
  *   - deactivate() refuses cross-user access (NotFoundError), refuses
  *     missing rows (NotFoundError), is a no-op on already-deactivated
@@ -63,6 +63,14 @@ class FakePushTokensRepository {
     }
     return Promise.resolve(this.upsertResponse);
   };
+
+  /** Same recording as `upsert`; the cross-user exclusivity is covered by the db integration suite. */
+  registerExclusive = async (
+    input: Omit<NewPushToken, 'id'> & { readonly id?: string },
+  ): Promise<{ row: PushToken; deactivatedOthers: number }> => ({
+    row: await this.upsert(input),
+    deactivatedOthers: 0,
+  });
 
   findById = (id: string): Promise<PushToken | null> => {
     this.calls.findById.push(id);

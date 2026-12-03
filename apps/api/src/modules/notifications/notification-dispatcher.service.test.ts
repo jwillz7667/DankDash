@@ -55,11 +55,25 @@ class FakeDedupe implements NotificationDedupeStore {
   calls: Array<{ key: string; ttl: number }> = [];
   acquired = new Set<string>();
 
+  committed: Array<{ key: string; ttl: number }> = [];
+  released: string[] = [];
+
   acquire = (key: string, ttlSeconds: number): Promise<boolean> => {
     this.calls.push({ key, ttl: ttlSeconds });
     if (this.acquired.has(key)) return Promise.resolve(false);
     this.acquired.add(key);
     return Promise.resolve(true);
+  };
+
+  commit = (key: string, ttlSeconds: number): Promise<void> => {
+    this.committed.push({ key, ttl: ttlSeconds });
+    return Promise.resolve();
+  };
+
+  release = (key: string): Promise<void> => {
+    this.released.push(key);
+    this.acquired.delete(key);
+    return Promise.resolve();
   };
 }
 
@@ -290,7 +304,7 @@ describe('NotificationDispatcher.dispatch', () => {
     const first = await h.dispatcher.dispatch({
       userId: USER_ID,
       templateKey: 'order.accepted',
-      payload: { orderId: ORDER_ID, dispensaryName: 'Green Roots' },
+      payload: { orderId: ORDER_ID, shortCode: 'DD1001', dispensaryName: 'Green Roots' },
       appVariant: 'consumer',
       idempotencyKey: `${ORDER_ID}:accepted`,
     });
@@ -299,7 +313,7 @@ describe('NotificationDispatcher.dispatch', () => {
     const second = await h.dispatcher.dispatch({
       userId: USER_ID,
       templateKey: 'order.accepted',
-      payload: { orderId: ORDER_ID, dispensaryName: 'Green Roots' },
+      payload: { orderId: ORDER_ID, shortCode: 'DD1001', dispensaryName: 'Green Roots' },
       appVariant: 'consumer',
       idempotencyKey: `${ORDER_ID}:accepted`,
     });
@@ -311,13 +325,13 @@ describe('NotificationDispatcher.dispatch', () => {
     expect(h.pushProvider.calls).toHaveLength(1);
   });
 
-  it('builds the dedup key as userId:templateKey:idempotencyKey with config TTL', async () => {
+  it('reserves the dedup key for the in-flight window, then commits it for the config TTL', async () => {
     h.pushProvider.responses = [{ ok: true, providerRef: 'apns-1' }];
 
     await h.dispatcher.dispatch({
       userId: USER_ID,
       templateKey: 'order.accepted',
-      payload: { orderId: ORDER_ID, dispensaryName: 'Green Roots' },
+      payload: { orderId: ORDER_ID, shortCode: 'DD1001', dispensaryName: 'Green Roots' },
       appVariant: 'consumer',
       idempotencyKey: `${ORDER_ID}:accepted`,
     });
@@ -325,9 +339,13 @@ describe('NotificationDispatcher.dispatch', () => {
     expect(h.dedupe.calls).toEqual([
       {
         key: `${USER_ID}:order.accepted:${ORDER_ID}:accepted`,
-        ttl: 86_400,
+        ttl: 300,
       },
     ]);
+    expect(h.dedupe.committed).toEqual([
+      { key: `${USER_ID}:order.accepted:${ORDER_ID}:accepted`, ttl: 86_400 },
+    ]);
+    expect(h.dedupe.released).toEqual([]);
   });
 
   it('short-circuits when the user is missing AFTER dedup is acquired', async () => {
@@ -336,7 +354,7 @@ describe('NotificationDispatcher.dispatch', () => {
     const result = await h.dispatcher.dispatch({
       userId: USER_ID,
       templateKey: 'order.accepted',
-      payload: { orderId: ORDER_ID, dispensaryName: 'Green Roots' },
+      payload: { orderId: ORDER_ID, shortCode: 'DD1001', dispensaryName: 'Green Roots' },
       appVariant: 'consumer',
       idempotencyKey: `${ORDER_ID}:accepted`,
     });
@@ -353,7 +371,7 @@ describe('NotificationDispatcher.dispatch', () => {
     const result = await h.dispatcher.dispatch({
       userId: USER_ID,
       templateKey: 'order.accepted',
-      payload: { orderId: ORDER_ID, dispensaryName: 'Green Roots' },
+      payload: { orderId: ORDER_ID, shortCode: 'DD1001', dispensaryName: 'Green Roots' },
       appVariant: 'consumer',
       idempotencyKey: `${ORDER_ID}:accepted`,
     });
@@ -390,6 +408,7 @@ describe('NotificationDispatcher.dispatch', () => {
       payload: {
         offerId: 'offer-1',
         orderId: ORDER_ID,
+        shortCode: 'DD1001',
         dispensaryName: 'Green Roots',
         distanceMiles: 2.5,
         expiresInSeconds: 30,
@@ -412,7 +431,7 @@ describe('NotificationDispatcher.dispatch', () => {
     const result = await h.dispatcher.dispatch({
       userId: USER_ID,
       templateKey: 'order.accepted',
-      payload: { orderId: ORDER_ID, dispensaryName: 'Green Roots' },
+      payload: { orderId: ORDER_ID, shortCode: 'DD1001', dispensaryName: 'Green Roots' },
       appVariant: 'consumer',
       idempotencyKey: `${ORDER_ID}:accepted`,
     });
@@ -433,7 +452,7 @@ describe('NotificationDispatcher.dispatch', () => {
     await h.dispatcher.dispatch({
       userId: USER_ID,
       templateKey: 'order.accepted',
-      payload: { orderId: ORDER_ID, dispensaryName: 'Green Roots' },
+      payload: { orderId: ORDER_ID, shortCode: 'DD1001', dispensaryName: 'Green Roots' },
       appVariant: 'consumer',
       idempotencyKey: `${ORDER_ID}:accepted`,
     });
@@ -450,7 +469,7 @@ describe('NotificationDispatcher.dispatch', () => {
     const result = await h.dispatcher.dispatch({
       userId: USER_ID,
       templateKey: 'order.accepted',
-      payload: { orderId: ORDER_ID, dispensaryName: 'Green Roots' },
+      payload: { orderId: ORDER_ID, shortCode: 'DD1001', dispensaryName: 'Green Roots' },
       appVariant: 'consumer',
       idempotencyKey: `${ORDER_ID}:accepted`,
     });
@@ -474,7 +493,7 @@ describe('NotificationDispatcher.dispatch', () => {
     const result = await h.dispatcher.dispatch({
       userId: USER_ID,
       templateKey: 'order.picked_up',
-      payload: { orderId: ORDER_ID, driverFirstName: 'Alex' },
+      payload: { orderId: ORDER_ID, shortCode: 'DD1001', driverFirstName: 'Alex' },
       appVariant: 'consumer',
       idempotencyKey: `${ORDER_ID}:picked_up`,
     });
@@ -494,7 +513,7 @@ describe('NotificationDispatcher.dispatch', () => {
     const result = await h.dispatcher.dispatch({
       userId: USER_ID,
       templateKey: 'order.accepted',
-      payload: { orderId: ORDER_ID, dispensaryName: 'Green Roots' },
+      payload: { orderId: ORDER_ID, shortCode: 'DD1001', dispensaryName: 'Green Roots' },
       appVariant: 'consumer',
       idempotencyKey: `${ORDER_ID}:accepted`,
     });
@@ -511,7 +530,7 @@ describe('NotificationDispatcher.dispatch', () => {
     const result = await h.dispatcher.dispatch({
       userId: USER_ID,
       templateKey: 'order.accepted',
-      payload: { orderId: ORDER_ID, dispensaryName: 'Green Roots' },
+      payload: { orderId: ORDER_ID, shortCode: 'DD1001', dispensaryName: 'Green Roots' },
       appVariant: 'consumer',
       idempotencyKey: `${ORDER_ID}:accepted`,
     });
@@ -529,7 +548,7 @@ describe('NotificationDispatcher.dispatch', () => {
     const result = await h.dispatcher.dispatch({
       userId: USER_ID,
       templateKey: 'order.completed',
-      payload: { orderId: ORDER_ID, totalCents: 6_499 },
+      payload: { orderId: ORDER_ID, shortCode: 'DD1001', totalCents: 6_499 },
       appVariant: 'consumer',
       idempotencyKey: `${ORDER_ID}:delivered`,
     });
@@ -552,7 +571,7 @@ describe('NotificationDispatcher.dispatch', () => {
     await h.dispatcher.dispatch({
       userId: USER_ID,
       templateKey: 'order.completed',
-      payload: { orderId: ORDER_ID, totalCents: 6_499 },
+      payload: { orderId: ORDER_ID, shortCode: 'DD1001', totalCents: 6_499 },
       appVariant: 'consumer',
       idempotencyKey: `${ORDER_ID}:delivered`,
     });
@@ -584,6 +603,83 @@ describe('NotificationDispatcher.dispatch', () => {
   });
 });
 
+describe('NotificationDispatcher.dispatch dedupe + redaction (audit M-25)', () => {
+  let h: Harness;
+
+  beforeEach(() => {
+    h = buildHarness();
+    h.users.rowsById.set(USER_ID, buildUser());
+  });
+
+  it('releases the key when every channel failed so a retry can deliver', async () => {
+    h.emailProvider.responses = [
+      { ok: false, error: 'resend 500', retryable: true },
+      { ok: true, providerRef: 'resend-2' },
+    ];
+    const input = {
+      userId: USER_ID,
+      templateKey: 'auth.password_reset' as const,
+      payload: { code: 'ABCDE-FGHJK', expiresInMinutes: 15 },
+      appVariant: 'consumer' as const,
+      idempotencyKey: 'reset-1',
+    };
+    const first = await h.dispatcher.dispatch(input);
+    expect(first.skipped).toBe(false);
+    expect(h.dedupe.released).toEqual([`${USER_ID}:auth.password_reset:reset-1`]);
+    expect(h.dedupe.committed).toEqual([]);
+
+    const retry = await h.dispatcher.dispatch(input);
+    expect(retry.skipped).toBe(false);
+    expect(h.emailProvider.calls).toHaveLength(2);
+    expect(h.dedupe.committed).toHaveLength(1);
+  });
+
+  it('sends the reset code but persists only a redacted rendering', async () => {
+    h.emailProvider.responses = [{ ok: true, providerRef: 'resend-1' }];
+    await h.dispatcher.dispatch({
+      userId: USER_ID,
+      templateKey: 'auth.password_reset',
+      payload: { code: 'ABCDE-FGHJK', expiresInMinutes: 15 },
+      appVariant: 'consumer',
+      idempotencyKey: 'reset-2',
+    });
+    const sent = h.emailProvider.calls[0]?.rendered;
+    expect(sent?.channel === 'email' ? sent.text : '').toContain('ABCDE-FGHJK');
+    const persisted = JSON.stringify(h.notifications.calls.create[0]?.payload);
+    expect(persisted).not.toContain('ABCDE-FGHJK');
+    expect(persisted).toContain('[redacted]');
+  });
+
+  it('releases the key and rethrows when a store fails mid-dispatch', async () => {
+    h.notifications.create = (): Promise<Notification> => Promise.reject(new Error('db down'));
+    await expect(
+      h.dispatcher.dispatch({
+        userId: USER_ID,
+        templateKey: 'auth.password_reset',
+        payload: { code: 'X', expiresInMinutes: 15 },
+        appVariant: 'consumer',
+        idempotencyKey: 'reset-3',
+      }),
+    ).rejects.toThrow('db down');
+    expect(h.dedupe.released).toEqual([`${USER_ID}:auth.password_reset:reset-3`]);
+  });
+
+  it('retires every dead APNs device a successful multi-device push reports', async () => {
+    h.pushTokens.tokensByUser.set(`${USER_ID}:consumer`, [buildPushToken()]);
+    h.pushProvider.responses = [
+      { ok: true, providerRef: 'device-ok', retireApnsTokens: ['dead-1', 'dead-2'] },
+    ];
+    await h.dispatcher.dispatch({
+      userId: USER_ID,
+      templateKey: 'order.prepping',
+      payload: { orderId: ORDER_ID, shortCode: 'DD1001', dispensaryName: 'Green Roots' },
+      appVariant: 'consumer',
+      idempotencyKey: `${ORDER_ID}:prepping:evt-1`,
+    });
+    expect(h.pushTokens.calls.deactivateByApnsToken).toEqual(['dead-1', 'dead-2']);
+  });
+});
+
 describe('NotificationDispatcher.dispatch preference gating', () => {
   let h: Harness;
   beforeEach(() => {
@@ -598,7 +694,7 @@ describe('NotificationDispatcher.dispatch preference gating', () => {
     const result = await h.dispatcher.dispatch({
       userId: USER_ID,
       templateKey: 'order.accepted',
-      payload: { orderId: ORDER_ID, dispensaryName: 'Green Roots' },
+      payload: { orderId: ORDER_ID, shortCode: 'DD1001', dispensaryName: 'Green Roots' },
       appVariant: 'consumer',
       idempotencyKey: `${ORDER_ID}:accepted`,
     });
@@ -615,7 +711,7 @@ describe('NotificationDispatcher.dispatch preference gating', () => {
     const result = await h.dispatcher.dispatch({
       userId: USER_ID,
       templateKey: 'order.accepted',
-      payload: { orderId: ORDER_ID, dispensaryName: 'Green Roots' },
+      payload: { orderId: ORDER_ID, shortCode: 'DD1001', dispensaryName: 'Green Roots' },
       appVariant: 'consumer',
       idempotencyKey: `${ORDER_ID}:accepted`,
     });
@@ -643,7 +739,7 @@ describe('NotificationDispatcher.dispatch preference gating', () => {
     const result = await h.dispatcher.dispatch({
       userId: USER_ID,
       templateKey: 'order.accepted',
-      payload: { orderId: ORDER_ID, dispensaryName: 'Green Roots' },
+      payload: { orderId: ORDER_ID, shortCode: 'DD1001', dispensaryName: 'Green Roots' },
       appVariant: 'consumer',
       idempotencyKey: `${ORDER_ID}:accepted`,
     });
@@ -667,7 +763,7 @@ describe('NotificationDispatcher.dispatch preference gating', () => {
     const result = await h.dispatcher.dispatch({
       userId: USER_ID,
       templateKey: 'order.picked_up',
-      payload: { orderId: ORDER_ID, driverFirstName: 'Alex' },
+      payload: { orderId: ORDER_ID, shortCode: 'DD1001', driverFirstName: 'Alex' },
       appVariant: 'consumer',
       idempotencyKey: `${ORDER_ID}:picked_up`,
     });
@@ -724,7 +820,12 @@ describe('NotificationDispatcher.dispatch preference gating', () => {
     const result = await h.dispatcher.dispatch({
       userId: USER_ID,
       templateKey: 'payment.failed',
-      payload: { orderId: ORDER_ID, amountCents: 4_200, reason: 'insufficient funds' },
+      payload: {
+        orderId: ORDER_ID,
+        shortCode: 'DD1001',
+        amountCents: 4_200,
+        reason: 'insufficient funds',
+      },
       appVariant: 'consumer',
       idempotencyKey: `${ORDER_ID}:payment_failed`,
     });

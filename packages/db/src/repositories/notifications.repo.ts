@@ -1,5 +1,5 @@
 import { RepositoryError } from '@dankdash/types';
-import { and, desc, eq, isNull } from 'drizzle-orm';
+import { and, desc, eq, isNull, ne, sql } from 'drizzle-orm';
 import {
   notificationPreferences,
   notifications,
@@ -106,6 +106,50 @@ export class PushTokensRepository extends BaseRepository {
       .returning();
     if (row === undefined) throw new RepositoryError('push_tokens upsert returned no row');
     return row;
+  }
+
+  /**
+   * Registers a device token so that exactly one active row holds it
+   * (audit M-20). An APNs token identifies one app install on one device;
+   * when user B signs in on a phone user A used, A's row for that token is
+   * deactivated so A's order pushes stop landing on B's lock screen.
+   *
+   * Runs in one transaction under a transaction-scoped advisory lock keyed
+   * on the token, so two concurrent registrations of the same token
+   * serialize instead of both leaving an active row.
+   */
+  async registerExclusive(
+    input: Omit<NewPushToken, 'id'> & { readonly id?: string },
+  ): Promise<{ readonly row: PushToken; readonly deactivatedOthers: number }> {
+    return this.db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${input.apnsToken}))`);
+      const [row] = await tx
+        .insert(pushTokens)
+        .values({ ...input, id: input.id ?? newId() })
+        .onConflictDoUpdate({
+          target: [pushTokens.userId, pushTokens.deviceId, pushTokens.appVariant],
+          set: {
+            apnsToken: input.apnsToken,
+            platform: input.platform,
+            isActive: true,
+            updatedAt: new Date(),
+          },
+        })
+        .returning();
+      if (row === undefined) throw new RepositoryError('push_tokens upsert returned no row');
+      const others = await tx
+        .update(pushTokens)
+        .set({ isActive: false, updatedAt: new Date() })
+        .where(
+          and(
+            eq(pushTokens.apnsToken, input.apnsToken),
+            eq(pushTokens.isActive, true),
+            ne(pushTokens.id, row.id),
+          ),
+        )
+        .returning({ id: pushTokens.id });
+      return { row, deactivatedOthers: others.length };
+    });
   }
 
   async deactivate(id: string): Promise<void> {

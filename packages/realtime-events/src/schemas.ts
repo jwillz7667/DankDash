@@ -16,6 +16,7 @@
  * payload, so a malformed event cannot leave the producer process.
  */
 import { z } from 'zod';
+import { strictLocationField } from './location-bounds.js';
 
 const uuid = z.string().uuid();
 const isoTimestamp = z.string().datetime({ offset: true });
@@ -68,9 +69,12 @@ export const driverLocationPayloadSchema = z.object({
   dispensaryId: uuid.nullable(),
   lat: z.number().min(-90).max(90),
   lng: z.number().min(-180).max(180),
-  accuracyMeters: positiveNumber.nullable(),
-  speedMps: z.number().nullable(),
-  headingDeg: z.number().min(0).max(360).nullable(),
+  // Bounded to what driver_location_history can store (audit H-20); see
+  // location-bounds.ts. An out-of-range value fails validation here instead
+  // of failing the workers' batched INSERT.
+  accuracyMeters: strictLocationField('accuracyMeters'),
+  speedMps: strictLocationField('speedMps'),
+  headingDeg: strictLocationField('headingDeg'),
   recordedAt: isoTimestamp,
 });
 export type DriverLocationPayload = z.infer<typeof driverLocationPayloadSchema>;

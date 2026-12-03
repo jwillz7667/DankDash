@@ -111,7 +111,7 @@ describe('location-ingest → dispatch (online-idle) integration', () => {
     const now = Date.now();
 
     // First idle ping: right at the dispensary.
-    const summary = await writeLocationBatch({ drivers, history }, [
+    const summary = await writeLocationBatch({ history }, [
       idlePing(driverId, MPLS_LNG, MPLS_LAT, new Date(now).toISOString()),
     ]);
     expect(summary).toEqual({ historyRows: 1, driversUpdated: 1 });
@@ -133,7 +133,7 @@ describe('location-ingest → dispatch (online-idle) integration', () => {
     // distance must reflect the NEW position, proving idle ingest keeps
     // `drivers.current_location` fresh rather than pinning the shift-start seed.
     const later = new Date(Date.now() + 60_000).toISOString();
-    await writeLocationBatch({ drivers, history }, [idlePing(driverId, -93.3, MPLS_LAT, later)]);
+    await writeLocationBatch({ history }, [idlePing(driverId, -93.3, MPLS_LAT, later)]);
 
     const candidates = await drivers.findDispatchCandidatesNearDispensary(MPLS_ID, RADIUS_METERS);
     const me = candidates.find((c) => c.driverId === driverId);

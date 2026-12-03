@@ -26,6 +26,8 @@ export {
   AgeVerificationsRepository,
   ComplianceChecksRepository,
   MetrcTransactionsRepository,
+  type MetrcCreateIfAbsentResult,
+  type MetrcRetryInput,
 } from './compliance.repo.js';
 export { OrderInventoryRestorationsRepository } from './inventory-restorations.repo.js';
 export {

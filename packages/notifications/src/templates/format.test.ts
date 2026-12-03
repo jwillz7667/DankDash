@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { formatMilesShort, formatMinutes, formatOrderShort, formatUsdCents } from './format.js';
+import {
+  SMS_NAME_MAX,
+  formatMilesShort,
+  formatMinutes,
+  formatOrderShort,
+  formatUsdCents,
+  sanitizeSmsField,
+} from './format.js';
 
 describe('formatUsdCents', () => {
   it('formats whole-dollar cents with $ prefix and two decimals', () => {
@@ -38,11 +45,29 @@ describe('formatMinutes', () => {
 });
 
 describe('formatOrderShort', () => {
-  it('takes the first 8 hex chars uppercased and prefixes with #', () => {
-    expect(formatOrderShort('01935f3d-0000-7000-8000-0000000000aa')).toBe('#01935F3D');
+  it('prefixes the order short code with # (audit L-18)', () => {
+    expect(formatOrderShort('DD7K2Q')).toBe('#DD7K2Q');
   });
 
-  it('handles inputs shorter than 8 chars without throwing', () => {
-    expect(formatOrderShort('abc')).toBe('#ABC');
+  it('gives two orders placed in the same minute different references', () => {
+    // UUIDv7 ids minted ms apart share their first 8 hex chars; short codes do not.
+    expect(formatOrderShort('AB12CD')).not.toBe(formatOrderShort('XY98ZW'));
+  });
+});
+
+describe('sanitizeSmsField', () => {
+  it('removes URLs, schemes and bare domains', () => {
+    expect(sanitizeSmsField('Ann https://evil.test/x', SMS_NAME_MAX)).toBe('Ann');
+    expect(sanitizeSmsField('Ann www.evil.test', SMS_NAME_MAX)).toBe('Ann');
+    expect(sanitizeSmsField('Ann evil.co/claim', SMS_NAME_MAX)).toBe('Ann');
+  });
+
+  it('keeps accented letters, apostrophes and hyphens; drops the rest', () => {
+    expect(sanitizeSmsField("José O'Neil-Ruiz!! 💸", SMS_NAME_MAX)).toBe("José O'Neil-Ruiz");
+  });
+
+  it('truncates and falls back when nothing is left', () => {
+    expect(sanitizeSmsField('A'.repeat(50), 10)).toBe('A'.repeat(10));
+    expect(sanitizeSmsField('http://only.link', 10)).toBe('Your driver');
   });
 });
