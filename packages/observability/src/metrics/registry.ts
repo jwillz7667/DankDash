@@ -16,6 +16,7 @@
  * histogram, event-loop lag, active handles). These are always-on;
  * the cost is ~50 µs per scrape per process.
  */
+import { ConfigError } from '@dankdash/types';
 import { Registry, collectDefaultMetrics } from 'prom-client';
 
 export interface RegistryConfig {
@@ -67,9 +68,8 @@ export function resetRegistry(): void {
   registry = undefined;
 }
 
-export class RegistryNotConfiguredError extends Error {
-  public override readonly name = 'RegistryNotConfiguredError';
+export class RegistryNotConfiguredError extends ConfigError {
   constructor() {
-    super('observability: getRegistry() called before configureRegistry()');
+    super('CONFIG_MISSING', 'observability: getRegistry() called before configureRegistry()');
   }
 }

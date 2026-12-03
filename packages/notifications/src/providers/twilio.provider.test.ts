@@ -9,8 +9,9 @@
  *      unsubscribed, 30007 spam, etc.) map to `retryable: false`. Anything
  *      else, including SDK throws without a code, stays retryable.
  *   3. Channel discipline — wrong-channel recipient/rendered payloads
- *      throw TypeError instead of returning a failure (caller bug).
+ *      throw InvariantError instead of returning a failure (caller bug).
  */
+import { ConfigError, InvariantError } from '@dankdash/types';
 import { describe, expect, it } from 'vitest';
 import {
   TwilioSmsProvider,
@@ -65,9 +66,9 @@ function successMessage(sid = 'SMxxxx'): TwilioMessageInstance {
 }
 
 describe('TwilioSmsProvider constructor', () => {
-  it('throws TypeError when neither messagingServiceSid nor fromNumber is configured', () => {
+  it('throws ConfigError when neither messagingServiceSid nor fromNumber is configured', () => {
     const messages = buildMessagesApi([]);
-    expect(() => new TwilioSmsProvider({ messages: messages.api })).toThrow(TypeError);
+    expect(() => new TwilioSmsProvider({ messages: messages.api })).toThrow(ConfigError);
   });
 
   it('treats an empty-string messagingServiceSid as unconfigured (falls through to fromNumber)', async () => {
@@ -86,7 +87,7 @@ describe('TwilioSmsProvider constructor', () => {
     expect(call.messagingServiceSid).toBeUndefined();
   });
 
-  it('throws TypeError when both messagingServiceSid and fromNumber are empty strings', () => {
+  it('throws ConfigError when both messagingServiceSid and fromNumber are empty strings', () => {
     const messages = buildMessagesApi([]);
     expect(
       () =>
@@ -95,7 +96,7 @@ describe('TwilioSmsProvider constructor', () => {
           messagingServiceSid: '',
           fromNumber: '',
         }),
-    ).toThrow(TypeError);
+    ).toThrow(ConfigError);
   });
 });
 
@@ -269,7 +270,7 @@ describe('TwilioSmsProvider.send — SDK throws', () => {
 });
 
 describe('TwilioSmsProvider.send — guard clauses', () => {
-  it('throws TypeError when the recipient is the wrong channel', async () => {
+  it('throws InvariantError when the recipient is the wrong channel', async () => {
     const messages = buildMessagesApi([]);
     const provider = new TwilioSmsProvider({
       messages: messages.api,
@@ -284,9 +285,10 @@ describe('TwilioSmsProvider.send — guard clauses', () => {
     await expect(provider.send(wrong, renderedSms())).rejects.toThrow(
       'TwilioSmsProvider only handles sms recipients, got channel=email',
     );
+    await expect(provider.send(wrong, renderedSms())).rejects.toBeInstanceOf(InvariantError);
   });
 
-  it('throws TypeError when the rendered payload is the wrong channel', async () => {
+  it('throws InvariantError when the rendered payload is the wrong channel', async () => {
     const messages = buildMessagesApi([]);
     const provider = new TwilioSmsProvider({
       messages: messages.api,
@@ -303,6 +305,7 @@ describe('TwilioSmsProvider.send — guard clauses', () => {
     await expect(provider.send(smsRecipient(), wrong)).rejects.toThrow(
       'TwilioSmsProvider only handles sms rendered payloads, got channel=push',
     );
+    await expect(provider.send(smsRecipient(), wrong)).rejects.toBeInstanceOf(InvariantError);
   });
 });
 

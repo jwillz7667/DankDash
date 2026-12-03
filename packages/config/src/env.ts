@@ -1,3 +1,4 @@
+import { ConfigError } from '@dankdash/types';
 import { z } from 'zod';
 
 const booleanFromString = z
@@ -284,13 +285,14 @@ export interface LoadEnvOptions {
   readonly allowPartial?: boolean;
 }
 
-export class EnvValidationError extends Error {
+export class EnvValidationError extends ConfigError {
   public readonly issues: ReadonlyArray<{ path: string; message: string }>;
 
   constructor(issues: ReadonlyArray<{ path: string; message: string }>) {
     const summary = issues.map((issue) => `  - ${issue.path}: ${issue.message}`).join('\n');
-    super(`Environment validation failed:\n${summary}`);
-    this.name = 'EnvValidationError';
+    super('CONFIG_INVALID', `Environment validation failed:\n${summary}`, {
+      issueCount: issues.length,
+    });
     this.issues = issues;
   }
 }

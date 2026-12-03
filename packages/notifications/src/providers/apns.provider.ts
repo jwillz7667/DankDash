@@ -1,3 +1,4 @@
+import { InvariantError } from '@dankdash/types';
 import apn from '@parse/node-apn';
 import type {
   ProviderSendResult,
@@ -74,12 +75,12 @@ export class ApnsProvider implements NotificationProvider {
 
   async send(recipient: Recipient, rendered: RenderedNotification): Promise<ProviderSendResult> {
     if (recipient.channel !== 'push') {
-      throw new TypeError(
+      throw new InvariantError(
         `ApnsProvider only handles push recipients, got channel=${recipient.channel}`,
       );
     }
     if (rendered.channel !== 'push') {
-      throw new TypeError(
+      throw new InvariantError(
         `ApnsProvider only handles push rendered payloads, got channel=${rendered.channel}`,
       );
     }

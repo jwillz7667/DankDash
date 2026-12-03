@@ -1,16 +1,14 @@
+import { ConfigError } from '@dankdash/types';
 import { tokens } from './tokens.js';
 
 /**
- * Build-time codegen failures. Distinct from runtime DomainError types
- * (`@dankdash/types`) because this code never runs at request time — it's
- * a pnpm build step that produces Swift source. Subclassing Error keeps
- * `@typescript-eslint/only-throw-error` happy without pulling a runtime
- * dependency into the design-tokens package.
+ * Build-time codegen failures: a token value the Swift emitter cannot
+ * represent. It only fires during the pnpm build step, so it is a
+ * configuration error (bad token source), not a request-time failure.
  */
-export class TokenCodegenError extends Error {
+export class TokenCodegenError extends ConfigError {
   constructor(message: string) {
-    super(message);
-    this.name = 'TokenCodegenError';
+    super('CONFIG_INVALID', message);
   }
 }
 

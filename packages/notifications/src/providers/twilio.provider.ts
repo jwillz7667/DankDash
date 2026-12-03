@@ -1,3 +1,4 @@
+import { ConfigError, InvariantError } from '@dankdash/types';
 import type { ProviderSendResult, Recipient, RenderedNotification } from '../types.js';
 import type { NotificationProvider } from './provider.js';
 
@@ -84,7 +85,8 @@ export class TwilioSmsProvider implements NotificationProvider {
     } else if (config.fromNumber !== undefined && config.fromNumber !== '') {
       this.sender = { from: config.fromNumber };
     } else {
-      throw new TypeError(
+      throw new ConfigError(
+        'CONFIG_MISSING',
         'TwilioSmsProvider requires messagingServiceSid or fromNumber to be configured',
       );
     }
@@ -93,12 +95,12 @@ export class TwilioSmsProvider implements NotificationProvider {
 
   async send(recipient: Recipient, rendered: RenderedNotification): Promise<ProviderSendResult> {
     if (recipient.channel !== 'sms') {
-      throw new TypeError(
+      throw new InvariantError(
         `TwilioSmsProvider only handles sms recipients, got channel=${recipient.channel}`,
       );
     }
     if (rendered.channel !== 'sms') {
-      throw new TypeError(
+      throw new InvariantError(
         `TwilioSmsProvider only handles sms rendered payloads, got channel=${rendered.channel}`,
       );
     }

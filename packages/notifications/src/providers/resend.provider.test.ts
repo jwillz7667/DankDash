@@ -10,6 +10,7 @@
  *   3. Error classification — Resend's permanent error names map to
  *      `retryable: false`; transient names + SDK throws stay retryable.
  */
+import { InvariantError } from '@dankdash/types';
 import { describe, expect, it } from 'vitest';
 import {
   ResendEmailProvider,
@@ -216,7 +217,7 @@ describe('ResendEmailProvider.send — SDK throws', () => {
 });
 
 describe('ResendEmailProvider.send — guard clauses', () => {
-  it('throws TypeError when the recipient is the wrong channel', async () => {
+  it('throws InvariantError when the recipient is the wrong channel', async () => {
     const emails = buildEmailsApi([]);
     const provider = buildProvider(emails.api);
     const wrong: Recipient = {
@@ -228,9 +229,10 @@ describe('ResendEmailProvider.send — guard clauses', () => {
     await expect(provider.send(wrong, renderedEmail())).rejects.toThrow(
       'ResendEmailProvider only handles email recipients, got channel=sms',
     );
+    await expect(provider.send(wrong, renderedEmail())).rejects.toBeInstanceOf(InvariantError);
   });
 
-  it('throws TypeError when the rendered payload is the wrong channel', async () => {
+  it('throws InvariantError when the rendered payload is the wrong channel', async () => {
     const emails = buildEmailsApi([]);
     const provider = buildProvider(emails.api);
     const wrong: RenderedSmsNotification = { channel: 'sms', body: 'b' };
@@ -238,6 +240,7 @@ describe('ResendEmailProvider.send — guard clauses', () => {
     await expect(provider.send(emailRecipient(), wrong)).rejects.toThrow(
       'ResendEmailProvider only handles email rendered payloads, got channel=sms',
     );
+    await expect(provider.send(emailRecipient(), wrong)).rejects.toBeInstanceOf(InvariantError);
   });
 });
 

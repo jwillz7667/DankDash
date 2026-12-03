@@ -1,3 +1,4 @@
+import { InvariantError } from '@dankdash/types';
 import type { ProviderSendResult, Recipient, RenderedNotification } from '../types.js';
 import type { NotificationProvider } from './provider.js';
 
@@ -62,12 +63,12 @@ export class ResendEmailProvider implements NotificationProvider {
 
   async send(recipient: Recipient, rendered: RenderedNotification): Promise<ProviderSendResult> {
     if (recipient.channel !== 'email') {
-      throw new TypeError(
+      throw new InvariantError(
         `ResendEmailProvider only handles email recipients, got channel=${recipient.channel}`,
       );
     }
     if (rendered.channel !== 'email') {
-      throw new TypeError(
+      throw new InvariantError(
         `ResendEmailProvider only handles email rendered payloads, got channel=${rendered.channel}`,
       );
     }

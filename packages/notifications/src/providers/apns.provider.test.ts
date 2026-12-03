@@ -10,12 +10,13 @@
  *     retires a token
  *   - non-dead 4xx reasons stay non-retryable to avoid replay loops
  *   - missing reason / transient transport failures stay retryable
- *   - wrong-channel inputs throw TypeError (caller programming error)
+ *   - wrong-channel inputs throw InvariantError (caller programming error)
  *
  * We stub `apn.Provider` through the `provider` config field so we never
  * actually open an HTTP/2 socket; the SDK's Notification class is real
  * because its mutations are trivial setters.
  */
+import { InvariantError } from '@dankdash/types';
 import { describe, expect, it, vi } from 'vitest';
 import { ApnsProvider, type ApnsProviderHandle } from './apns.provider.js';
 import type { Recipient, RenderedEmailNotification, RenderedPushNotification } from '../types.js';
@@ -354,7 +355,7 @@ describe('ApnsProvider.send — guard clauses', () => {
     expect(stub.calls).toHaveLength(0);
   });
 
-  it('throws TypeError when the recipient is the wrong channel', async () => {
+  it('throws InvariantError when the recipient is the wrong channel', async () => {
     const stub = buildStub([]);
     const provider = buildProvider(stub.handle);
     const wrongRecipient = {
@@ -366,9 +367,12 @@ describe('ApnsProvider.send — guard clauses', () => {
     await expect(provider.send(wrongRecipient, renderedPush())).rejects.toThrow(
       'ApnsProvider only handles push recipients, got channel=sms',
     );
+    await expect(provider.send(wrongRecipient, renderedPush())).rejects.toBeInstanceOf(
+      InvariantError,
+    );
   });
 
-  it('throws TypeError when the rendered payload is the wrong channel', async () => {
+  it('throws InvariantError when the rendered payload is the wrong channel', async () => {
     const stub = buildStub([]);
     const provider = buildProvider(stub.handle);
     const wrongRendered: RenderedEmailNotification = {
@@ -379,6 +383,9 @@ describe('ApnsProvider.send — guard clauses', () => {
 
     await expect(provider.send(pushRecipient(), wrongRendered)).rejects.toThrow(
       'ApnsProvider only handles push rendered payloads, got channel=email',
+    );
+    await expect(provider.send(pushRecipient(), wrongRendered)).rejects.toBeInstanceOf(
+      InvariantError,
     );
   });
 });
