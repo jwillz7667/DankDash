@@ -332,6 +332,66 @@ describe('auth hardening flow (H-15, H-16, L-5, M-6)', () => {
     });
   });
 
+  it('a driver who accepts a manager invite must enroll in MFA and can (H-15, C-5)', async () => {
+    const userId = randomUUID();
+    const email = `driver.mgr.${randomUUID()}@example.com`;
+    const hash = await app.get(PasswordService).hash(PASSWORD);
+    await getPool().sql.unsafe(
+      `INSERT INTO users (id, email, password_hash, role, status)
+       VALUES ($1::uuid, $2, $3, 'driver', 'active')`,
+      [userId, email, hash],
+    );
+    await getPool().sql.unsafe(
+      `INSERT INTO dispensary_staff (dispensary_id, user_id, role)
+       VALUES ($1::uuid, $2::uuid, 'manager')`,
+      [SEED_IDS.dispensary.mpls, userId],
+    );
+
+    // A pending invite grants nothing yet, so it does not force enrollment.
+    const beforeAccept = await login(email);
+    expect(beforeAccept.status).toBe(200);
+    expect(beforeAccept.body['mfaEnrollmentRequired']).toBe(false);
+    const accept = await app.inject({
+      method: 'POST',
+      url: `/v1/me/dispensaries/${SEED_IDS.dispensary.mpls}/accept-invite`,
+      headers: {
+        authorization: `Bearer ${(beforeAccept.body['tokens'] as Tokens).accessToken}`,
+      },
+    });
+    expect(accept.statusCode, accept.body).toBe(200);
+
+    // The global role stays `driver`; the accepted manager seat is what
+    // requires a second factor.
+    const asManager = await login(email);
+    expect(asManager.status).toBe(200);
+    expect(asManager.body['mfaEnrollmentRequired']).toBe(true);
+    const tokens = asManager.body['tokens'] as Tokens;
+    expect(claimsOf(tokens.accessToken)).toMatchObject({ role: 'driver', amr: ['pwd'] });
+    expect(await vendorProbe(tokens.accessToken)).toEqual({
+      status: 403,
+      code: 'MFA_ENROLLMENT_REQUIRED',
+    });
+
+    const setup = await app.inject({
+      method: 'POST',
+      url: '/v1/auth/mfa/setup',
+      headers: bearer(tokens.accessToken),
+      payload: { currentPassword: PASSWORD },
+    });
+    expect(setup.statusCode, setup.body).toBe(200);
+    const { secretBase32 } = setup.json<{ secretBase32: string }>();
+    const confirm = await app.inject({
+      method: 'POST',
+      url: '/v1/auth/mfa/confirm',
+      headers: bearer(tokens.accessToken),
+      payload: { code: speakeasy.totp({ secret: secretBase32, encoding: 'base32' }) },
+    });
+    expect(confirm.statusCode, confirm.body).toBe(200);
+    const enrolled = confirm.json<{ tokens: Tokens }>().tokens;
+    expect(claimsOf(enrolled.accessToken)['amr']).toEqual(['pwd', 'otp']);
+    expect((await vendorProbe(enrolled.accessToken)).code).not.toBe('MFA_ENROLLMENT_REQUIRED');
+  });
+
   /**
    * The IP limiter (5/min) would trip first in this loop; the account lock
    * is what we are testing, so clear only the per-request buckets. The

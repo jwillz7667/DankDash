@@ -13,9 +13,11 @@
  *                work, so latency is not an existence or status oracle, L-6),
  *                then branch on user.mfaEnabled:
  *                  - MFA off                 → mint tokens (amr ['pwd']);
- *                                              privileged roles additionally
- *                                              get mfaEnrollmentRequired: true
- *                                              and are gated by JwtAuthGuard
+ *                                              privileged roles and accepted
+ *                                              manager / owner staff get
+ *                                              mfaEnrollmentRequired: true
+ *                                              (JwtAuthGuard / VendorContextGuard
+ *                                              gate them until enrolled)
  *                  - MFA on, no code         → return { status: 'mfa_required' }
  *                                              with an opaque challengeId (UI
  *                                              hint only — no server state)
@@ -45,7 +47,7 @@
  * The service intentionally does NOT touch req/res — it returns plain DTOs.
  * The controller layer adapts them to HTTP responses (status codes, headers).
  */
-import { UsersRepository, type User } from '@dankdash/db';
+import { UsersRepository, type DispensaryStaffRepository, type User } from '@dankdash/db';
 import { AuthError, ConflictError, NotFoundError } from '@dankdash/types';
 import { Injectable } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
@@ -54,6 +56,7 @@ import { AuthAttemptLimiter } from './auth-attempt-limiter.js';
 import {
   AMR_PASSWORD,
   AMR_PASSWORD_OTP,
+  holdsPrivilegedStaffMembership,
   isPrivilegedRole,
   type AuthMethod,
 } from './auth-methods.js';
@@ -76,6 +79,9 @@ import type {
   UserSummary,
 } from './dto/index.js';
 import type { AuthenticatedUser } from './guards/auth-types.js';
+
+/** The one staff-membership read login needs (H-15/C-5 enrollment flag). */
+export type StaffMembershipReader = Pick<DispensaryStaffRepository, 'listActiveForUser'>;
 
 export interface AuthServiceConfig {
   readonly accessTtlSeconds: number;
@@ -116,6 +122,7 @@ export class AuthService {
     private readonly mfa: MfaService,
     private readonly events: EventEmitter2,
     private readonly limiter: AuthAttemptLimiter,
+    private readonly staffMemberships: StaffMembershipReader,
     config: AuthServiceConfig,
   ) {
     this.accessTtl = config.accessTtlSeconds;
@@ -207,8 +214,21 @@ export class AuthService {
       status: 'authenticated',
       user: toUserSummary(user),
       tokens,
-      mfaEnrollmentRequired: isPrivilegedRole(user.role) && !user.mfaEnabled,
+      mfaEnrollmentRequired: await this.mfaEnrollmentRequired(user),
     };
+  }
+
+  /**
+   * A user without MFA owes enrollment when their global role is privileged
+   * or when they hold an accepted manager / owner staff membership (H-15,
+   * C-5). The second case covers a role the invite never raises (a driver
+   * accepting a manager invite): VendorContextGuard demands a second factor
+   * for that membership, so the client must be sent to enrollment.
+   */
+  private async mfaEnrollmentRequired(user: User): Promise<boolean> {
+    if (user.mfaEnabled) return false;
+    if (isPrivilegedRole(user.role)) return true;
+    return holdsPrivilegedStaffMembership(await this.staffMemberships.listActiveForUser(user.id));
   }
 
   async refreshTokens(

@@ -8,6 +8,9 @@
  * row stores the same list and refresh copies it forward, so a password-only
  * session can never be refreshed into an MFA one.
  */
+import { type StaffRole } from '@dankdash/db';
+import { PRIVILEGED_STAFF_ROLES } from '../staff/staff-roles.js';
+
 export type AuthMethod = 'pwd' | 'otp';
 
 export const AUTH_METHODS: readonly AuthMethod[] = ['pwd', 'otp'];
@@ -25,6 +28,16 @@ export const PRIVILEGED_ROLES: ReadonlySet<string> = new Set([
 
 export function isPrivilegedRole(role: string): boolean {
   return PRIVILEGED_ROLES.has(role);
+}
+
+/**
+ * Whether any of the memberships is an accepted manager / owner seat. A
+ * pending invite does not count: it grants no vendor access until accepted.
+ */
+export function holdsPrivilegedStaffMembership(
+  memberships: readonly { readonly role: StaffRole; readonly acceptedAt: Date | null }[],
+): boolean {
+  return memberships.some((m) => m.acceptedAt !== null && PRIVILEGED_STAFF_ROLES.has(m.role));
 }
 
 export function hasSecondFactor(amr: readonly string[] | undefined): boolean {

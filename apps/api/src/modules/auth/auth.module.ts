@@ -11,10 +11,11 @@
  * pulls the same instance through DI so register / login share the row with
  * MFA reads instead of constructing a parallel repo from the pool.
  */
-import { UsersRepository } from '@dankdash/db';
+import { DispensaryStaffRepository, UsersRepository, type Database } from '@dankdash/db';
 import { Module, type FactoryProvider } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { EventEmitter2 } from '@nestjs/event-emitter';
+import { DRIZZLE_DB } from '../../infrastructure/drizzle.module.js';
 import { AuthAttemptLimiter } from './auth-attempt-limiter.js';
 import { AuthController } from './auth.controller.js';
 import { AuthService, type AuthServiceConfig } from './auth.service.js';
@@ -39,6 +40,7 @@ const authServiceProvider: FactoryProvider<AuthService> = {
     MfaService,
     EventEmitter2,
     AuthAttemptLimiter,
+    DRIZZLE_DB,
     ConfigService,
   ],
   useFactory: (
@@ -49,12 +51,23 @@ const authServiceProvider: FactoryProvider<AuthService> = {
     mfa: MfaService,
     events: EventEmitter2,
     limiter: AuthAttemptLimiter,
+    db: Database,
     config: ConfigService,
   ): AuthService => {
     const cfg: AuthServiceConfig = {
       accessTtlSeconds: Number(config.getOrThrow<string | number>('JWT_ACCESS_TTL_SECONDS')),
     };
-    return new AuthService(users, password, jwt, refresh, mfa, events, limiter, cfg);
+    return new AuthService(
+      users,
+      password,
+      jwt,
+      refresh,
+      mfa,
+      events,
+      limiter,
+      new DispensaryStaffRepository(db),
+      cfg,
+    );
   },
 };
 

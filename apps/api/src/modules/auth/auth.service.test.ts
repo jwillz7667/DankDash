@@ -12,6 +12,7 @@
 import { generateKeyPairSync, randomBytes } from 'node:crypto';
 import {
   createEncryptionService,
+  type DispensaryStaffMember,
   type SessionsRepository,
   type UsersRepository,
   type User,
@@ -47,6 +48,8 @@ interface Rig {
   readonly events: EventEmitter2;
   readonly revoked: string[];
   readonly clock: { now: Date };
+  /** Staff memberships the service sees for any user id. */
+  readonly staff: Array<Pick<DispensaryStaffMember, 'userId' | 'role' | 'acceptedAt'>>;
 }
 
 const KEYS = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -82,6 +85,7 @@ function makeRig(): Rig {
     secretFactory: () => ({ base32: SECRET }),
   });
   const events = new EventEmitter2();
+  const staff: Rig['staff'] = [];
   const service = new AuthService(
     users as unknown as UsersRepository,
     password,
@@ -90,9 +94,15 @@ function makeRig(): Rig {
     mfa,
     events,
     limiter,
+    {
+      listActiveForUser: (userId) =>
+        Promise.resolve(
+          staff.filter((m) => m.userId === userId) as unknown as readonly DispensaryStaffMember[],
+        ),
+    },
     { accessTtlSeconds: ACCESS_TTL_SECONDS, clock: () => clock.now },
   );
-  return { service, users, sessions, password, jwt, events, revoked, clock };
+  return { service, users, sessions, password, jwt, events, revoked, clock, staff };
 }
 
 async function seedUser(rig: Rig, overrides: Partial<User> = {}): Promise<User> {
@@ -196,6 +206,31 @@ describe('AuthService.login', () => {
   it('budtender is not a privileged role', async () => {
     const rig = makeRig();
     await seedUser(rig, { role: 'budtender', status: 'active' });
+    const res = await rig.service.login({ email: 'jane@example.com', password: PASSWORD });
+    if (res.status !== 'authenticated') throw new TypeError('expected authenticated');
+    expect(res.mfaEnrollmentRequired).toBe(false);
+  });
+
+  it.each(['manager', 'owner'] as const)(
+    'a driver holding an accepted %s membership must enroll (H-15/C-5)',
+    async (staffRole) => {
+      const rig = makeRig();
+      await seedUser(rig, { role: 'driver', status: 'active' });
+      rig.staff.push({ userId: 'u1', role: staffRole, acceptedAt: FIXED_NOW });
+      const res = await rig.service.login({ email: 'jane@example.com', password: PASSWORD });
+      if (res.status !== 'authenticated') throw new TypeError('expected authenticated');
+      expect(res.mfaEnrollmentRequired).toBe(true);
+    },
+  );
+
+  it('a pending privileged invite or a budtender membership does not require enrollment', async () => {
+    const rig = makeRig();
+    await seedUser(rig, { role: 'driver', status: 'active' });
+    rig.staff.push(
+      { userId: 'u1', role: 'manager', acceptedAt: null },
+      { userId: 'u1', role: 'budtender', acceptedAt: FIXED_NOW },
+      { userId: 'someone-else', role: 'owner', acceptedAt: FIXED_NOW },
+    );
     const res = await rig.service.login({ email: 'jane@example.com', password: PASSWORD });
     if (res.status !== 'authenticated') throw new TypeError('expected authenticated');
     expect(res.mfaEnrollmentRequired).toBe(false);
