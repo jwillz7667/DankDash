@@ -27,6 +27,7 @@
 import { Auth, type AuthConfig } from '@auth/core';
 import { NextResponse, type NextRequest } from 'next/server';
 import { createLogger } from '../log.js';
+import { configuredAuthUrl, resolvePortalOrigin } from '../portal-origin.js';
 import { buildContentSecurityPolicy, generateNonce, type CspOptions } from '../security/csp.js';
 import {
   LOGIN_PATH,
@@ -91,13 +92,12 @@ function isExpired(attributes: readonly string[], now: Date): boolean {
 }
 
 function sessionActionUrl(req: NextRequest, basePath: string): URL {
-  const envUrl = process.env['AUTH_URL'] ?? process.env['NEXTAUTH_URL'];
-  if (envUrl !== undefined && envUrl.length > 0 && URL.canParse(envUrl)) {
-    return new URL(`${basePath}/session`, new URL(envUrl).origin);
-  }
-  const host = req.headers.get('x-forwarded-host') ?? req.headers.get('host') ?? req.nextUrl.host;
-  const proto = (req.headers.get('x-forwarded-proto') ?? req.nextUrl.protocol).replace(/:$/u, '');
-  return new URL(`${proto}://${host}${basePath}/session`);
+  const origin = resolvePortalOrigin({
+    authUrl: configuredAuthUrl(),
+    headers: req.headers,
+    fallback: { host: req.nextUrl.host, protocol: req.nextUrl.protocol },
+  });
+  return new URL(`${basePath}/session`, origin);
 }
 
 async function loadSession(

@@ -11,9 +11,8 @@
  * `returnUrl`; a `bank_account.linked` webhook then persists the confirmed
  * account server-side, so on return the refreshed page shows "Linked".
  *
- * The return URL is derived from the current origin at click time so the
- * component stays agnostic of the deployment host and no URL travels through
- * server-rendered props.
+ * The return URL is built by the server action from the portal's own origin
+ * (L-8), so the browser cannot point Aeropay's redirect anywhere else.
  */
 import { Landmark, Loader2 } from 'lucide-react';
 import { useCallback, useState, type ReactNode } from 'react';
@@ -37,8 +36,7 @@ export function BankAccountPanel({ linked, actions }: BankAccountPanelProps): Re
     setError(null);
     setBusy(true);
     try {
-      const returnUrl = `${window.location.origin}/payouts`;
-      const result = await actions.startLink(returnUrl);
+      const result = await actions.startLink();
       // Hand off to Aeropay's hosted flow. No `finally` reset of `busy` — we
       // are leaving the page, and keeping the button disabled prevents a
       // double-tap from minting a second session during the redirect.

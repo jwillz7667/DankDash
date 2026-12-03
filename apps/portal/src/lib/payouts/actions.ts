@@ -16,10 +16,12 @@
  * NOTE: Next.js 15 server-action files restrict top-level exports to async
  * functions. Error types live in `actions-errors.ts`.
  */
-import { MANAGER_STAFF_ROLES, parseActionInput, vendorActionClient } from '../actions/guard.js';
-import { ReturnUrlSchema } from '../actions/schemas.js';
+import { headers } from 'next/headers';
+import { MANAGER_STAFF_ROLES, vendorActionClient } from '../actions/guard.js';
 import { startVendorBankLink, type StartDispensaryBankLinkResult } from '../api/vendor-payouts.js';
+import { configuredAuthUrl, resolvePortalOrigin } from '../portal-origin.js';
 import { NoDispensaryContextError } from './actions-errors.js';
+import { bankLinkReturnUrl } from './return-url.js';
 import type { ApiClient } from '../api/client.js';
 
 async function authedClient(): Promise<ApiClient> {
@@ -29,11 +31,16 @@ async function authedClient(): Promise<ApiClient> {
   });
 }
 
-export async function startBankLinkAction(
-  returnUrl: string,
-): Promise<StartDispensaryBankLinkResult> {
-  return startVendorBankLink(
-    await authedClient(),
-    parseActionInput(ReturnUrlSchema, returnUrl, 'returnUrl'),
-  );
+/**
+ * L-8: the Aeropay return URL is an off-origin redirect target, so it is
+ * built here from the portal's own origin and never taken from the
+ * browser.
+ */
+export async function startBankLinkAction(): Promise<StartDispensaryBankLinkResult> {
+  const client = await authedClient();
+  const origin = resolvePortalOrigin({
+    authUrl: configuredAuthUrl(),
+    headers: await headers(),
+  });
+  return startVendorBankLink(client, bankLinkReturnUrl(origin));
 }

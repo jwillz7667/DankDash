@@ -44,14 +44,6 @@ export const ReasonSchema = z.string().trim().min(1).max(500);
 export const ImageContentTypeSchema: z.ZodType<UploadableImageType> =
   z.enum(UPLOADABLE_IMAGE_TYPES);
 
-export const ReturnUrlSchema = z
-  .string()
-  .url()
-  .max(2048)
-  .refine((value) => value.startsWith('https://') || value.startsWith('http://localhost'), {
-    message: 'return URL must be https',
-  });
-
 const StaffRoleSchema = z.enum(['budtender', 'manager', 'owner']);
 
 export const InviteStaffInputSchema: z.ZodType<InviteStaffInput> = z

@@ -9,9 +9,8 @@ import type { StartDispensaryBankLinkResult } from '../api/vendor-payouts.js';
 export interface PayoutBankActions {
   /**
    * Start an Aeropay hosted bank-link session for the active dispensary.
-   * `returnUrl` is where Aeropay redirects the operator once linking
-   * completes; the caller then navigates the browser to
-   * `result.link.hostedUrl`.
+   * The server builds the return URL from the portal's own origin (L-8);
+   * the caller then navigates the browser to `result.link.hostedUrl`.
    */
-  readonly startLink: (returnUrl: string) => Promise<StartDispensaryBankLinkResult>;
+  readonly startLink: () => Promise<StartDispensaryBankLinkResult>;
 }

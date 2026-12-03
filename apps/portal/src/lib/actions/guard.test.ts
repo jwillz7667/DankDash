@@ -15,7 +15,6 @@ import {
   InviteStaffInputSchema,
   PatchVendorListingInputSchema,
   PatchVendorSettingsInputSchema,
-  ReturnUrlSchema,
 } from './schemas.js';
 
 class NoContext extends Error {}
@@ -84,7 +83,6 @@ describe('parseActionInput (L-8 Zod)', () => {
     ['a float price', PatchVendorListingInputSchema, { priceCents: 10.5 }],
     ['an owner invite with a bad email', InviteStaffInputSchema, { email: 'nope', role: 'owner' }],
     ['an unknown staff role', InviteStaffInputSchema, { email: 'a@b.test', role: 'admin' }],
-    ['a javascript: return URL', ReturnUrlSchema, 'javascript:alert(1)'],
     ['a status flip in settings', PatchVendorSettingsInputSchema, { status: 'active' }],
     [
       'a weight sent as a JS number',
