@@ -10,7 +10,9 @@
 -- restocked. It is an additive table and harmless when unused.
 --
 -- The wedged-driver data repair is not reversible and must not be: reverting
--- it would re-wedge drivers on terminal orders.
+-- it would re-wedge drivers on terminal orders. The same holds for the L-3
+-- role repair: re-promoting pending applicants would hand unvetted accounts
+-- the driver routes again.
 --
 -- Dropping `age_verifications.decision_final` loses only the final/non-final
 -- marker; the rows and their outcomes stay.

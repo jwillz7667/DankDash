@@ -36,6 +36,15 @@
 --    dropped by ON CONFLICT DO NOTHING. Existing rows default to final: the
 --    old write path never rewrote a row, so treating them as settled keeps
 --    their history unchanged.
+--
+-- 5. Role repair for premature promotions (L-3). The old apply path set
+--    `users.role = 'driver'` at submit time. Every account still holding
+--    `driver` while its application is pending (`background_check_passed_at
+--    IS NULL`) goes back to `customer`; admin activation promotes it again.
+--    Staff and admin accounts that applied were demoted by the same path and
+--    their previous role is not in the database; they are not guessed here.
+--    docs/runbooks/driver-role-repair.md has the review query ops runs to
+--    restore them. Idempotent: a second run matches nothing.
 -- ============================================================================
 
 ALTER TABLE "drivers" ADD COLUMN "license_doc_key" text;
@@ -79,3 +88,12 @@ WHERE (
   );
 --> statement-breakpoint
 ALTER TABLE "age_verifications" ADD COLUMN "decision_final" boolean DEFAULT true NOT NULL;
+--> statement-breakpoint
+UPDATE "users" AS u
+SET "role" = 'customer'::user_role,
+    "updated_at" = now()
+WHERE u."role" = 'driver'::user_role
+  AND EXISTS (
+    SELECT 1 FROM "drivers" AS d
+    WHERE d."user_id" = u."id" AND d."background_check_passed_at" IS NULL
+  );

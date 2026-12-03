@@ -15,7 +15,9 @@
  *   - `AgeVerificationsRepository.recordDecision` rewrites a non-final
  *     (resubmission / expired) row with the session's final decision and
  *     never rewrites a final row (C-4).
- *   - The 0030 data repair releases drivers wedged on terminal orders.
+ *   - The 0030 data repairs: drivers wedged on terminal orders are released
+ *     (C-1); accounts promoted to `driver` while still pending go back to
+ *     `customer` (L-3).
  */
 import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
@@ -313,6 +315,34 @@ describe('driver lifecycle repositories', () => {
         failureReason: 'declined',
       });
       expect(row.decisionFinal).toBe(true);
+    });
+  });
+
+  describe('0030 premature driver promotion repair (L-3)', () => {
+    it('returns pending applicants to customer and leaves activated drivers alone', async () => {
+      const pool = getPool();
+      const pendingUser = newId();
+      await pool.sql`
+        INSERT INTO users (id, email, password_hash, role, status)
+        VALUES (${pendingUser}, ${`pending-${pendingUser}@example.com`}, 'x', 'driver', 'active')
+      `;
+      await pool.sql`
+        INSERT INTO drivers (user_id, license_number_hash, vehicle_make, vehicle_model,
+                             vehicle_year, vehicle_plate, vehicle_color)
+        VALUES (${pendingUser}, ${Buffer.alloc(32, 7)}, 'Toyota', 'Prius', 2022, 'PEND-1', 'white')
+      `;
+
+      await pool.sql.unsafe(await migrationStatement('UPDATE "users"'));
+      // Idempotent: a second run changes nothing.
+      await pool.sql.unsafe(await migrationStatement('UPDATE "users"'));
+
+      const roles = await pool.sql<{ id: string; role: string }[]>`
+        SELECT id, role::text AS role FROM users WHERE id IN (${pendingUser}, ${DRIVER_1_USER})
+      `;
+      expect(Object.fromEntries(roles.map((r) => [r.id, r.role]))).toEqual({
+        [pendingUser]: 'customer',
+        [DRIVER_1_USER]: 'driver',
+      });
     });
   });
 
