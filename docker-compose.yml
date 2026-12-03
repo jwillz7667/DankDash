@@ -1,7 +1,10 @@
 # Local development stack for DankDash.
 #
 # All services bind to non-default host ports so they do not clash with any
-# Postgres/Redis already running on the developer's machine.
+# Postgres/Redis already running on the developer's machine, and only on the
+# loopback interface (audit L-21): Postgres has a well-known password and
+# Redis, Mailhog and LocalStack have none, so they must not be reachable from
+# the LAN or a coffee-shop Wi-Fi.
 #
 #   Postgres + PostGIS  -> localhost:5433  (container 5432)
 #   Redis               -> localhost:6380  (container 6379)
@@ -30,7 +33,7 @@ services:
       # Ensures init scripts run with consistent locale.
       LANG: en_US.utf8
     ports:
-      - "5433:5432"
+      - "127.0.0.1:5433:5432"
     volumes:
       - dankdash-db-data:/var/lib/postgresql/data
       - ./infra/postgres/initdb:/docker-entrypoint-initdb.d:ro
@@ -47,7 +50,7 @@ services:
     restart: unless-stopped
     command: ["redis-server", "--appendonly", "yes"]
     ports:
-      - "6380:6379"
+      - "127.0.0.1:6380:6379"
     volumes:
       - dankdash-redis-data:/data
     healthcheck:
@@ -58,12 +61,13 @@ services:
       start_period: 5s
 
   mailhog:
-    image: mailhog/mailhog:latest
+    # Pinned (audit L-21): `latest` would silently change under a re-pull.
+    image: mailhog/mailhog:v1.0.1
     container_name: dankdash-mailhog
     restart: unless-stopped
     ports:
-      - "1026:1025" # SMTP
-      - "8026:8025" # Web UI
+      - "127.0.0.1:1026:1025" # SMTP
+      - "127.0.0.1:8026:8025" # Web UI
     healthcheck:
       # Mailhog has no curl/wget; use the busybox `nc` to probe the SMTP port.
       test: ["CMD-SHELL", "nc -z 127.0.0.1 1025 || exit 1"]
@@ -84,7 +88,7 @@ services:
       AWS_ACCESS_KEY_ID: test
       AWS_SECRET_ACCESS_KEY: test
     ports:
-      - "4566:4566"
+      - "127.0.0.1:4566:4566"
     volumes:
       - dankdash-localstack-data:/var/lib/localstack
       - ./infra/localstack/init:/etc/localstack/init/ready.d:ro

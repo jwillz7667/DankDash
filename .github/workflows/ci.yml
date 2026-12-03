@@ -9,6 +9,11 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# Least privilege (audit L-21): every job starts read-only; a job that needs
+# more (codeql's security-events upload) declares it on the job itself.
+permissions:
+  contents: read
+
 env:
   NODE_OPTIONS: "--max-old-space-size=4096"
   TURBO_TELEMETRY_DISABLED: "1"
@@ -17,6 +22,9 @@ env:
   # — see the `verify` and `compliance-gate` job `env:` blocks. Keeping it out
   # of this workflow-level block means it is not exposed to every job/step
   # (SAST rule gha-workflow-env-secret). TURBO_TEAM travels alongside it.
+  # The token has write access to the remote cache, so it is only set on
+  # pushes to main: pull_request jobs run untrusted branch code and get no
+  # token at all (they still use the local actions/cache turbo cache).
 
 jobs:
   verify:
@@ -65,7 +73,7 @@ jobs:
       REDIS_URL: redis://localhost:6379
       # Turbo remote cache — scoped here (job-level) rather than workflow-level
       # so the secret is not exposed to jobs that never call turbo.
-      TURBO_TOKEN: ${{ secrets.TURBO_TOKEN }}
+      TURBO_TOKEN: ${{ github.event_name == 'push' && secrets.TURBO_TOKEN || '' }}
       TURBO_TEAM: ${{ vars.TURBO_TEAM }}
 
     steps:
@@ -396,7 +404,7 @@ jobs:
     env:
       # Turbo remote cache — job-scoped (not workflow-level) so the secret is
       # only present in jobs that invoke turbo (SAST rule gha-workflow-env-secret).
-      TURBO_TOKEN: ${{ secrets.TURBO_TOKEN }}
+      TURBO_TOKEN: ${{ github.event_name == 'push' && secrets.TURBO_TOKEN || '' }}
       TURBO_TEAM: ${{ vars.TURBO_TEAM }}
 
     steps:

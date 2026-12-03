@@ -42,14 +42,18 @@ concurrency:
   group: load-test-${{ inputs.target }}
   cancel-in-progress: false
 
+# Least privilege (audit L-21): read-only at the top; the job adds only what
+# it needs.
 permissions:
   contents: read
-  actions: read
 
 jobs:
   k6:
     name: k6 ${{ inputs.scenario }} → ${{ inputs.target }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     timeout-minutes: 30
     env:
       SCENARIO: ${{ inputs.scenario }}

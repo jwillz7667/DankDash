@@ -19,6 +19,10 @@ on:
       - "DankDasher.xcodeproj/**"
       - ".github/workflows/ios.yml"
 
+# Least privilege (audit L-21): these jobs only read the repository.
+permissions:
+  contents: read
+
 concurrency:
   group: ios-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -34,16 +38,17 @@ jobs:
 
       # Pin to the Xcode version that matches IPHONEOS_DEPLOYMENT_TARGET = 26.4
       # in the Xcode project. macos-15 ships multiple Xcode toolchains; we
-      # select the newest 26.x available on the image.
+      # select the newest 26.x available on the image. There is no fallback
+      # (audit L-21): an older default Xcode cannot build a 26.4 target, and a
+      # green build on the wrong toolchain proves nothing.
       - name: Select Xcode
         run: |
           xcodes=$(ls /Applications | grep -E '^Xcode_26' | sort -V | tail -n1)
           if [ -z "$xcodes" ]; then
-            echo "No Xcode 26.x found on runner; falling back to the default."
-            xcrun --find xcodebuild
-          else
-            sudo xcode-select -s "/Applications/$xcodes/Contents/Developer"
+            echo "::error::No Xcode 26.x on this runner image; refusing to build with the default toolchain."
+            exit 1
           fi
+          sudo xcode-select -s "/Applications/$xcodes/Contents/Developer"
           xcodebuild -version
           swift --version
 
@@ -61,10 +66,17 @@ jobs:
         run: swift test --package-path DankDashKit --parallel
 
   xcode-build:
-    name: xcodebuild build (DankDash)
+    name: xcodebuild build (DankDash, ${{ matrix.configuration }})
     runs-on: macos-15
     timeout-minutes: 30
     needs: swift-test
+
+    # Release is built too (audit L-21): Debug-only CI never compiled the
+    # code behind `#if DEBUG` guards the way TestFlight builds do.
+    strategy:
+      fail-fast: false
+      matrix:
+        configuration: [Debug, Release]
 
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
@@ -73,10 +85,10 @@ jobs:
         run: |
           xcodes=$(ls /Applications | grep -E '^Xcode_26' | sort -V | tail -n1)
           if [ -z "$xcodes" ]; then
-            xcrun --find xcodebuild
-          else
-            sudo xcode-select -s "/Applications/$xcodes/Contents/Developer"
+            echo "::error::No Xcode 26.x on this runner image; refusing to build with the default toolchain."
+            exit 1
           fi
+          sudo xcode-select -s "/Applications/$xcodes/Contents/Developer"
           xcodebuild -version
 
       - name: Cache SwiftPM artifacts
@@ -103,17 +115,24 @@ jobs:
           xcodebuild build \
             -project DankDash.xcodeproj \
             -scheme DankDash \
-            -configuration Debug \
+            -configuration "${{ matrix.configuration }}" \
             -destination 'generic/platform=iOS Simulator' \
             -skipMacroValidation \
             -skipPackagePluginValidation \
             CODE_SIGNING_ALLOWED=NO
 
   xcode-build-driver:
-    name: xcodebuild build (DankDasher)
+    name: xcodebuild build (DankDasher, ${{ matrix.configuration }})
     runs-on: macos-15
     timeout-minutes: 30
     needs: swift-test
+
+    # Release is built too (audit L-21): Debug-only CI never compiled the
+    # code behind `#if DEBUG` guards the way TestFlight builds do.
+    strategy:
+      fail-fast: false
+      matrix:
+        configuration: [Debug, Release]
 
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
@@ -122,10 +141,10 @@ jobs:
         run: |
           xcodes=$(ls /Applications | grep -E '^Xcode_26' | sort -V | tail -n1)
           if [ -z "$xcodes" ]; then
-            xcrun --find xcodebuild
-          else
-            sudo xcode-select -s "/Applications/$xcodes/Contents/Developer"
+            echo "::error::No Xcode 26.x on this runner image; refusing to build with the default toolchain."
+            exit 1
           fi
+          sudo xcode-select -s "/Applications/$xcodes/Contents/Developer"
           xcodebuild -version
 
       - name: Cache SwiftPM artifacts
@@ -152,7 +171,7 @@ jobs:
           xcodebuild build \
             -project DankDasher.xcodeproj \
             -scheme DankDasher \
-            -configuration Debug \
+            -configuration "${{ matrix.configuration }}" \
             -destination 'generic/platform=iOS Simulator' \
             -skipMacroValidation \
             -skipPackagePluginValidation \
