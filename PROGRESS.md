@@ -61,8 +61,9 @@ timing (L-6), the CLAUDE.md order-lifecycle wording sign-off (M-14),
 production repair of demoted driver applicants (L-3), the private R2 bucket
 rollout (C-4/H-12/H-21), checkout decline, crash and cancel semantics plus a
 mandatory Idempotency-Key (M-4), the 72 h Metrc backfill window (H-8), APNs
-and deployment env values, upload size enforcement (L-16), free text on
-account deletion (M-19) and per-user order RLS (M-2).
+and deployment env values, the COA upload size limit (L-16), free text on
+account deletion (M-19), per-user order RLS (M-2), tax on discounted
+orders (M-10), MFA backup codes (L-5) and cross-order purchase velocity.
 
 ## Scheduled orders — "schedule for later" (future-dated delivery)
 

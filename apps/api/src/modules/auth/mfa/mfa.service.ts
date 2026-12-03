@@ -35,7 +35,7 @@
  * A DBA with raw row access cannot derive TOTP codes.
  *
  * Backup / recovery codes are not implemented yet: the recovery flow needs a
- * product decision (tracked in the 2026-12-02 remediation report).
+ * product decision (BLOCKED.md, "auth-platform L-5").
  */
 import { UsersRepository, type EncryptionService, type User } from '@dankdash/db';
 import { AuthError, ConflictError, NotFoundError } from '@dankdash/types';
