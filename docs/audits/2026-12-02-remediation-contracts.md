@@ -176,3 +176,25 @@ Privileged roles = `manager`, `owner`, `admin`, `superadmin` (budtender, custome
   the two paths can never double-restock.
 - 0030 creates the table with `CREATE TABLE IF NOT EXISTS` (identical shape). 0029 must also use
   `IF NOT EXISTS` so a database that applied 0030 first still migrates.
+- Neither down migration drops the table: dropping it would re-arm a second restock for every order
+  already restored, and the other migration may still be writing it. It goes only when both 0029
+  and 0030 are rolled back, by hand.
+- There is exactly one Drizzle definition, `orderInventoryRestorations` in
+  `packages/db/src/schema/orders.ts`, owned by order-events. driver-lifecycle's
+  `OrderInventoryRestorationsRepository` uses raw SQL and declares no table, so the two branches
+  merge without a duplicate definition.
+- Merge gate: before `fix/driver-lifecycle` merges, confirm on the `fix/order-events` head that
+  0029 still says `CREATE TABLE IF NOT EXISTS "order_inventory_restorations"` and that
+  `0029_order_transition_outbox.down.sql` does not drop it (both true at `ed63d64`). Merging
+  `fix/order-events` first removes the ordering risk entirely.
+
+## Merge prerequisites for driver-lifecycle
+
+- `fix/data-protection` (0034) merges first, or in the same release. The door scan writes the
+  document DOB (Restricted) to `age_verifications.document_dob_value`; only 0034 plus its
+  repository-level sealing keeps it out of plaintext. When the two meet, the sealing must also
+  cover `AgeVerificationsRepository.recordDecision` (added by driver-lifecycle): both the
+  inserted values and the `ON CONFLICT … DO UPDATE SET` clause write `document_dob_value = NULL`
+  and the sealed `document_dob_value_enc`.
+- `fix/order-events` before or with driver-lifecycle (ledger above).
+- The iOS upload flow and `R2_PRIVATE_BUCKET_NAME` (driver documents above).
