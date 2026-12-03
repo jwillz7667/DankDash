@@ -1,4 +1,8 @@
 import Foundation
+import os
+
+/// Error types only; never paths, filenames or document contents.
+private let documentStoreLog = Logger(subsystem: "com.dankdash", category: "DocumentDraftStore")
 
 /// Errors surfaced by ``DocumentDraftStore``. Mirrors the typed-error
 /// idiom in ``OrderCache`` so callers can distinguish "not there"
@@ -131,9 +135,7 @@ public struct DocumentDraftStore: @unchecked Sendable {
       try protect(destination)
     } catch {
       // Never leave a partially protected copy of an ID image behind.
-      if fileManager.fileExists(atPath: destination.path) {
-        try? fileManager.removeItem(at: destination)
-      }
+      removeLoggingFailure(destination, context: "partial copy")
       throw DocumentDraftStoreError.writeFailed(destination, underlying: error)
     }
 
@@ -143,10 +145,7 @@ public struct DocumentDraftStore: @unchecked Sendable {
     // the old file is cleaned up so we don't leak disk space across
     // re-uploads.
     for previous in manifest where previous.slot == slot && previous.storedFilename != storedFilename {
-      let previousURL = draftDir.appendingPathComponent(previous.storedFilename)
-      if fileManager.fileExists(atPath: previousURL.path) {
-        try? fileManager.removeItem(at: previousURL)
-      }
+      removeLoggingFailure(draftDir.appendingPathComponent(previous.storedFilename), context: "replaced document")
     }
     manifest.removeAll { $0.slot == slot }
     manifest.append(
@@ -221,6 +220,20 @@ public struct DocumentDraftStore: @unchecked Sendable {
   }
 
   // MARK: - Internals
+
+  /// Best-effort delete on a cleanup path that already has a primary
+  /// outcome (the thrown write error, or the new document). A failure is
+  /// logged by error type, never by path, because the file is an ID image.
+  private func removeLoggingFailure(_ url: URL, context: StaticString) {
+    guard fileManager.fileExists(atPath: url.path) else { return }
+    do {
+      try fileManager.removeItem(at: url)
+    } catch {
+      documentStoreLog.error(
+        "Removing \(String(describing: context), privacy: .public) failed: \(String(describing: type(of: error)), privacy: .public)"
+      )
+    }
+  }
 
   private func draftDirectory(draftId: UUID) -> URL {
     directory.appendingPathComponent(draftId.uuidString.lowercased(), isDirectory: true)
