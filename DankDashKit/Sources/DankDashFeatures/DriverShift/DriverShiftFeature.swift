@@ -369,7 +369,10 @@ public struct DriverShiftFeature: Sendable {
 
       case .authorizationProbeCompleted(let status):
         state.locationAuth = status
-        return .none
+        // Authorization can change in Settings mid-shift. Losing Always
+        // silences significant-change monitoring, so re-pick the mode.
+        guard state.isOnline else { return .none }
+        return reconcileLocationMode(state: &state)
 
       case .toggleOnlineTapped:
         guard state.isShiftToggleInteractive else { return .none }
@@ -441,6 +444,11 @@ public struct DriverShiftFeature: Sendable {
       case .authorizationRequestCompleted(let status):
         state.isShowingLocationRationale = false
         state.locationAuth = status
+        // Already on shift (a late result): never start a second shift,
+        // just re-pick the location mode for the new grant.
+        if state.isOnline {
+          return reconcileLocationMode(state: &state)
+        }
         switch status {
         case .authorized, .authorizedWhenInUse, .authorizedAlways:
           // While-Using is enough to start: foreground tracking works now,
@@ -621,26 +629,11 @@ public struct DriverShiftFeature: Sendable {
       case .batterySnapshotChanged(let snapshot):
         let wasThrottling = state.batterySnapshot.shouldThrottleForBattery
         state.batterySnapshot = snapshot
-        // Significant-change monitoring only delivers fixes with Always
-        // authorization. Under While-Using it goes silent, so a low-battery
-        // driver would stop reporting position entirely; keep standard
-        // updates instead and tell the driver how to get the power saving.
-        let canUseSignificantChange = Self.allowsSignificantChange(state.locationAuth)
-        let wantsThrottle = snapshot.shouldThrottleForBattery
-        let nextMode: LocationUpdateMode = wantsThrottle && canUseSignificantChange
-          ? .significantChange
-          : .standard(accuracy: .balanced)
-        if wantsThrottle, !wasThrottling, !canUseSignificantChange, state.isOnline {
+        if snapshot.shouldThrottleForBattery, !wasThrottling,
+           !Self.allowsSignificantChange(state.locationAuth), state.isOnline {
           state.errorBanner = Self.batterySaverNeedsAlwaysMessage
         }
-        guard nextMode != state.locationMode, state.isOnline else {
-          state.locationMode = nextMode
-          return .none
-        }
-        state.locationMode = nextMode
-        return .run { [locationClient, nextMode] _ in
-          await locationClient.setUpdateMode(nextMode)
-        }
+        return reconcileLocationMode(state: &state)
 
       case .heatmapTick:
         guard isDemandHeatmapEnabled, let coord = state.currentCoordinate else { return .none }
@@ -994,6 +987,40 @@ public struct DriverShiftFeature: Sendable {
 
   static let batterySaverNeedsAlwaysMessage =
     "Battery is low. Allow \"Always\" location access in Settings so DankDasher can save power while you're online."
+
+  /// Significant-change monitoring only delivers fixes with Always
+  /// authorization. Under While-Using it goes silent, so a low-battery
+  /// driver would stop reporting position entirely; standard updates stay
+  /// on instead.
+  static func preferredLocationMode(
+    battery: BatterySnapshot,
+    authorization: LocationAuthorizationStatus
+  ) -> LocationUpdateMode {
+    battery.shouldThrottleForBattery && allowsSignificantChange(authorization)
+      ? .significantChange
+      : .standard(accuracy: .balanced)
+  }
+
+  /// Re-picks the location mode from the current battery and authorization
+  /// and, while online, hands a change to CoreLocation. Runs on every
+  /// battery change and every authorization result, so a grant or a
+  /// downgrade made in Settings mid-shift takes effect.
+  private func reconcileLocationMode(state: inout State) -> Effect<Action> {
+    let nextMode = Self.preferredLocationMode(battery: state.batterySnapshot, authorization: state.locationAuth)
+    guard nextMode != state.locationMode, state.isOnline else {
+      state.locationMode = nextMode
+      return .none
+    }
+    let leavingSignificantChange = state.locationMode == .significantChange
+    state.locationMode = nextMode
+    if leavingSignificantChange, state.batterySnapshot.shouldThrottleForBattery {
+      // Always was revoked while the battery saver ran.
+      state.errorBanner = Self.batterySaverNeedsAlwaysMessage
+    }
+    return .run { [locationClient, nextMode] _ in
+      await locationClient.setUpdateMode(nextMode)
+    }
+  }
 
   /// `startMonitoringSignificantLocationChanges` requires Always
   /// authorization. The collapsed `.authorized` case may be While-Using,
