@@ -1,10 +1,12 @@
 /**
  * Local error type for checkout-web. The shared workspace lint rule bans
- * `throw new Error(...)` in favour of a named domain error; this is the
- * Next-app-flavoured equivalent (a plain Error subclass, no NestJS HTTP
- * coupling). `code` is a stable machine string; `userMessage` is safe to
- * render to the customer.
+ * built-in errors in favour of a DomainError subclass (audit L-24); this
+ * one adds the checkout-specific codes and a customer-safe message.
+ * `code` is a stable machine string; `userMessage` is safe to render to
+ * the customer.
  */
+import { DomainError } from '@dankdash/types';
+
 export type CheckoutErrorCode =
   | 'CONFIG'
   | 'EXCHANGE_FAILED'
@@ -15,8 +17,9 @@ export type CheckoutErrorCode =
   | 'ORDER_UNAVAILABLE'
   | 'BAD_RESPONSE';
 
-export class CheckoutError extends Error {
+export class CheckoutError extends DomainError {
   public readonly code: CheckoutErrorCode;
+  public readonly statusCode: number;
   public readonly userMessage: string;
   public readonly status: number | undefined;
 
@@ -25,9 +28,11 @@ export class CheckoutError extends Error {
     message: string,
     options: { userMessage?: string; status?: number; cause?: unknown } = {},
   ) {
-    super(message, options.cause !== undefined ? { cause: options.cause } : undefined);
+    super(message, {}, options.cause);
+    // Explicit: minified bundles can mangle constructor.name.
     this.name = 'CheckoutError';
     this.code = code;
+    this.statusCode = options.status ?? 500;
     this.userMessage = options.userMessage ?? message;
     this.status = options.status;
   }

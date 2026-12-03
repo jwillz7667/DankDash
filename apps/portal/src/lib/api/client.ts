@@ -21,6 +21,7 @@
  *      with `status`, `code`, and the typed error envelope from the API.
  *      Consumers never see a bare `Error`.
  */
+import { DomainError, type ErrorEnvelope } from '@dankdash/types';
 import { createLogger } from '../log.js';
 import type {
   AcceptInviteResponse,
@@ -33,7 +34,6 @@ import type {
   SocketTicketResponse,
   TokenPair,
 } from './types.js';
-import type { ErrorEnvelope } from '@dankdash/types';
 
 const log = createLogger('api-client');
 
@@ -74,15 +74,18 @@ export interface RequestOptions {
   readonly skipRefresh?: boolean;
 }
 
-export class ApiError extends Error {
+export class ApiError extends DomainError {
   public readonly status: number;
+  public readonly statusCode: number;
   public readonly code: string;
   public readonly envelope: ErrorEnvelope | null;
 
   constructor(message: string, status: number, code: string, envelope: ErrorEnvelope | null) {
-    super(message);
+    super(message, { status });
+    // Explicit: minified client bundles can mangle constructor.name.
     this.name = 'ApiError';
     this.status = status;
+    this.statusCode = status;
     this.code = code;
     this.envelope = envelope;
   }

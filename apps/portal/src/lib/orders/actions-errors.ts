@@ -5,15 +5,7 @@
  * exporting a class from that file is a build error.
  */
 
-export class NoDispensaryContextError extends Error {
-  public readonly code = 'NO_DISPENSARY_CONTEXT' as const;
-
-  constructor() {
-    super('No active dispensary on the current session.');
-    this.name = 'NoDispensaryContextError';
-  }
-}
-
-export function isNoDispensaryContextError(error: unknown): error is NoDispensaryContextError {
-  return error instanceof NoDispensaryContextError;
-}
+export {
+  NoDispensaryContextError,
+  isNoDispensaryContextError,
+} from '../session/no-dispensary-context-error.js';

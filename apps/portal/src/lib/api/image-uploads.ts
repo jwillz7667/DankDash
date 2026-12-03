@@ -13,6 +13,7 @@
  * `apps/api/src/modules/listings/vendor/dto/image-upload.dto.ts`. SVG is
  * excluded on purpose (XSS vector when served from a content domain).
  */
+import { ExternalServiceError } from '@dankdash/types';
 export const UPLOADABLE_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp'] as const;
 
 export type UploadableImageType = (typeof UPLOADABLE_IMAGE_TYPES)[number];
@@ -42,11 +43,12 @@ export interface ImageUploadTicket {
  * surfaces as {@link import('./client.js').ApiError}; this is specifically the
  * storage leg, which never touches the API and so carries no error envelope.
  */
-export class ImageUploadError extends Error {
+export class ImageUploadError extends ExternalServiceError {
   public readonly status: number | null;
 
   constructor(message: string, status: number | null) {
-    super(message);
+    super('r2', message, { status });
+    // Explicit: minified client bundles can mangle constructor.name.
     this.name = 'ImageUploadError';
     this.status = status;
   }

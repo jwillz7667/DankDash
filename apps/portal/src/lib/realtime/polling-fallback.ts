@@ -39,6 +39,7 @@
  *     prevents a slow API from queueing requests indefinitely while
  *     the operator's tab sits in the background.
  */
+import { ExternalServiceError } from '@dankdash/types';
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 export interface QueueSnapshotPollingResult<T> {
@@ -132,7 +133,11 @@ export function useQueueSnapshotPolling<T>(
       return snapshot;
     } catch (cause) {
       if (token !== sessionTokenRef.current) return null;
-      setError(cause instanceof Error ? cause : new Error('Polling fetch failed'));
+      setError(
+        cause instanceof Error
+          ? cause
+          : new ExternalServiceError('portal-api', 'Polling fetch failed', {}, cause),
+      );
       return null;
     } finally {
       inFlightRef.current = false;
