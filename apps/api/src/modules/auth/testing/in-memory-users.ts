@@ -5,6 +5,7 @@
  * consume) so the service-level replay and race behaviour is meaningful.
  * Test-only; never wired into a module.
  */
+import { DomainError } from '@dankdash/types';
 import type { NewUser, User, UsersRepository } from '@dankdash/db';
 
 export function makeTestUser(overrides: Partial<User> = {}): User {
@@ -35,8 +36,17 @@ export function makeTestUser(overrides: Partial<User> = {}): User {
   };
 }
 
-interface UniqueViolation extends Error {
-  readonly code: '23505';
+/**
+ * Mimics the postgres-js unique-violation error the real repository surfaces
+ * (SQLSTATE 23505 on `code`), which is all auth.service inspects.
+ */
+class FakeUniqueViolation extends DomainError {
+  public readonly code = '23505';
+  public readonly statusCode = 409;
+
+  constructor() {
+    super('duplicate key value violates unique constraint');
+  }
 }
 
 type Slice = Pick<
@@ -75,10 +85,7 @@ export class InMemoryUsers implements Slice {
 
   create(input: Omit<NewUser, 'id'> & { readonly id?: string }): Promise<User> {
     if (this.uniqueViolation) {
-      const err = Object.assign(new TypeError('duplicate key value violates unique constraint'), {
-        code: '23505' as const,
-      }) as UniqueViolation;
-      return Promise.reject(err);
+      return Promise.reject(new FakeUniqueViolation());
     }
     const id = input.id ?? `user_${String(this.rows.size + 1)}`;
     return Promise.resolve(this.put(makeTestUser({ ...(input as Partial<User>), id })));

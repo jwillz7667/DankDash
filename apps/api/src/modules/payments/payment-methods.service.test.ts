@@ -41,7 +41,13 @@ import {
   type PaymentTransactionsRepository,
 } from '@dankdash/db';
 import { OrderError } from '@dankdash/orders';
-import { ConflictError, NotFoundError, PaymentError, RepositoryError } from '@dankdash/types';
+import {
+  ConflictError,
+  InvariantError,
+  NotFoundError,
+  PaymentError,
+  RepositoryError,
+} from '@dankdash/types';
 import { describe, expect, it } from 'vitest';
 import {
   PaymentMethodsService,
@@ -545,7 +551,7 @@ class FakeLedgerEntriesRepo {
   ): Promise<readonly LedgerEntry[]> => {
     this.recordTransactionCalls.push(entries);
     if (entries.length === 0) {
-      throw new RangeError('recordTransaction: at least one entry required');
+      throw new InvariantError('recordTransaction: at least one entry required');
     }
     let debit = 0;
     let credit = 0;
@@ -554,7 +560,7 @@ class FakeLedgerEntriesRepo {
       credit += e.creditCents ?? 0;
     }
     if (debit !== credit) {
-      throw new RangeError(
+      throw new InvariantError(
         `recordTransaction: unbalanced ledger — debits=${String(debit)} credits=${String(credit)}`,
       );
     }

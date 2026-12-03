@@ -18,6 +18,7 @@
  * separate scraper.
  */
 import { type RedisMetrics } from '@dankdash/observability';
+import { ExternalServiceError } from '@dankdash/types';
 import { Controller, Get, HttpException, HttpStatus, Inject, Logger } from '@nestjs/common';
 import { Public } from '../../common/decorators/public.decorator.js';
 import { DRIZZLE_POOL } from '../../infrastructure/drizzle.module.js';
@@ -49,10 +50,9 @@ function timeoutRejection<T>(label: string, ms: number): Promise<T> {
   });
 }
 
-class HealthProbeTimeoutError extends Error {
-  public override readonly name = 'HealthProbeTimeoutError';
+class HealthProbeTimeoutError extends ExternalServiceError {
   constructor(label: string, ms: number) {
-    super(`health probe ${label} timed out after ${ms}ms`);
+    super(label, `health probe ${label} timed out after ${ms}ms`, { timeoutMs: ms });
   }
 }
 

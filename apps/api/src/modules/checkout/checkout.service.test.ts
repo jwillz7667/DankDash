@@ -37,6 +37,7 @@ import {
   ComplianceError,
   ExternalServiceError,
   InventoryError,
+  InvariantError,
   NotFoundError,
   PaymentError,
   RepositoryError,
@@ -799,7 +800,7 @@ class FakeLedgerEntriesRepo implements Pick<LedgerEntriesRepository, 'recordTran
     entries: readonly (Omit<NewLedgerEntry, 'id'> & { readonly id?: string })[],
   ): Promise<readonly LedgerEntry[]> {
     if (entries.length === 0) {
-      throw new RangeError('recordTransaction: at least one entry required');
+      throw new InvariantError('recordTransaction: at least one entry required');
     }
     let debit = 0;
     let credit = 0;
@@ -808,7 +809,7 @@ class FakeLedgerEntriesRepo implements Pick<LedgerEntriesRepository, 'recordTran
       credit += e.creditCents ?? 0;
     }
     if (debit !== credit) {
-      throw new RangeError(
+      throw new InvariantError(
         `recordTransaction: unbalanced ledger — debits=${String(debit)} credits=${String(credit)}`,
       );
     }
