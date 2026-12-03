@@ -15,6 +15,8 @@ export default defineConfig({
       provider: 'v8',
       reporter: ['text', 'lcov', 'html'],
       include: ['src/**/*.ts'],
+      // Barrel re-exports only; no executable logic to cover.
+      exclude: ['src/index.ts'],
       thresholds: {
         lines: 90,
         statements: 90,

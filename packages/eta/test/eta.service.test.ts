@@ -324,4 +324,32 @@ describe('EtaService.computeEta', () => {
     expect(logCap.logs.some((l) => l.payload.event === 'eta.unexpected_error')).toBe(true);
     spy.mockRestore();
   });
+
+  it.each([
+    ['non-JSON text', '{not json', 'eta.cache_unparseable'],
+    ['a JSON scalar', '42', undefined],
+    [
+      'non-finite numbers',
+      JSON.stringify({ durationSeconds: 'x', distanceMeters: 1 }),
+      'eta.cache_malformed',
+    ],
+  ])('treats a cached entry holding %s as a miss', async (_label, value, event) => {
+    const mapbox = mapboxReturning({ duration: 333, distance: 1_500 });
+    const service = new EtaService({ redis: redis.redis, mapbox, logger: logCap.logger });
+    await redis.redis.set('eta:v1:44978,-93265:44980,-93270', value, 'EX', 60);
+
+    const result = await service.computeEta(FROM, TO);
+
+    expect(result.source).toBe('mapbox');
+    if (event !== undefined) {
+      expect(logCap.logs.some((l) => l.payload.event === event)).toBe(true);
+    }
+  });
+
+  it('runs without an injected logger', async () => {
+    const service = new EtaService({ redis: redis.redis, mapbox: mapboxFailing() });
+    redis.failNextGet = new Error('redis down');
+    const result = await service.computeEta(FROM, TO);
+    expect(result.source).toBe('fallback');
+  });
 });

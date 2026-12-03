@@ -182,7 +182,13 @@ export class EtaService {
         return null;
       }
       return { durationSeconds, distanceMeters };
-    } catch {
+    } catch (err) {
+      // A corrupt (non-JSON) entry is a cache miss, not an outage: log it so
+      // a writer bug is visible, then let the miss path overwrite it.
+      this.logger.debug(
+        { event: 'eta.cache_unparseable', key, err: err instanceof Error ? err.name : String(err) },
+        'eta: cached value is not JSON',
+      );
       return null;
     }
   }
