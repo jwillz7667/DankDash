@@ -1,7 +1,8 @@
 import Foundation
 
 /// Lightweight wrapper around URLSession that owns auth-header injection
-/// and the single-shot 401-refresh-retry dance. Designed so feature
+/// and the single-shot refresh-retry dance (on 401, and on 403
+/// DRIVER_ROLE_CHANGED after a role promotion). Designed so feature
 /// reducers can be tested by stubbing `AuthInterceptor` and
 /// `URLSessionProtocol` without touching the network.
 ///
@@ -167,6 +168,18 @@ public actor APIClient {
       throw APIError.unauthorized
     }
 
+    // A driver approved mid-session still holds a token minted for the old
+    // role; the driver guard answers 403 DRIVER_ROLE_CHANGED. The rotated
+    // token carries the new role, so refresh through the same single-flight
+    // path and retry once. A second DRIVER_ROLE_CHANGED falls through and
+    // surfaces the envelope: a 403 is not an authentication failure, so it
+    // never ends the session.
+    if status == 403, allowRetry, let generation,
+       isDriverRoleChanged(data) {
+      try await refreshOrInvalidate(generation: generation)
+      return try await sendForData(endpoint, allowRetry: false)
+    }
+
     // Public endpoints (login, register, password reset) and every non-401
     // failure surface the server's envelope. A 401 here never touches the
     // stored session: a wrong password on the login screen is not a reason
@@ -199,6 +212,13 @@ public actor APIClient {
       await invalidateSession(ifGeneration: generation)
       throw error
     }
+  }
+
+  private static let driverRoleChangedCode = "DRIVER_ROLE_CHANGED"
+
+  private func isDriverRoleChanged(_ data: Data) -> Bool {
+    guard let envelope = try? decoder.decode(ErrorEnvelope.self, from: data) else { return false }
+    return envelope.error.code == Self.driverRoleChangedCode
   }
 
   private static func isTerminalAuthFailure(_ error: APIError) -> Bool {

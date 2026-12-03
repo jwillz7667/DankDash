@@ -237,6 +237,106 @@ final class APIClientTests: XCTestCase {
     XCTAssertEqual(result, EmptyResponse())
   }
 
+  // MARK: - Driver role change (403 DRIVER_ROLE_CHANGED)
+
+  /// A driver approved mid-session still holds a customer-role access
+  /// token. The driver guard answers 403 DRIVER_ROLE_CHANGED; the client
+  /// refreshes (the rotated token carries the new role) and retries once.
+  func test_403DriverRoleChanged_refreshesAndRetriesOnce() async throws {
+    let originalRequestCount = LockedInt(0)
+    let refreshCount = LockedInt(0)
+
+    URLProtocolMock.handler = { request in
+      let path = request.url?.path ?? ""
+      if path == "/v1/me" {
+        let count = originalRequestCount.increment()
+        if count == 1 {
+          let response = HTTPURLResponse(url: request.url!, statusCode: 403, httpVersion: nil, headerFields: nil)!
+          return (response, Self.driverRoleChangedEnvelope)
+        }
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer refreshed.access")
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        return (response, Self.userJSON.data(using: .utf8))
+      }
+      if path == "/v1/auth/refresh" {
+        _ = refreshCount.increment()
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        return (response, Self.refreshedTokensBody)
+      }
+      XCTFail("unexpected path: \(path)")
+      let response = HTTPURLResponse(url: request.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!
+      return (response, nil)
+    }
+
+    let user = try await client.send(MeEndpoints.current())
+
+    XCTAssertEqual(user.email, "you@dankdash.test")
+    XCTAssertEqual(originalRequestCount.value, 2)
+    XCTAssertEqual(refreshCount.value, 1)
+    let newAccess = try await interceptor.accessToken()
+    XCTAssertEqual(newAccess, "refreshed.access")
+  }
+
+  /// The refreshed token still predates the role change (or the server
+  /// keeps answering DRIVER_ROLE_CHANGED): one refresh, one retry, then the
+  /// envelope surfaces. No loop, and the session survives because a 403 is
+  /// not an authentication failure.
+  func test_403DriverRoleChangedTwice_retriesOnlyOnceAndSurfacesEnvelope() async throws {
+    let originalRequestCount = LockedInt(0)
+    let refreshCount = LockedInt(0)
+
+    URLProtocolMock.handler = { request in
+      if request.url?.path == "/v1/auth/refresh" {
+        _ = refreshCount.increment()
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        return (response, Self.refreshedTokensBody)
+      }
+      _ = originalRequestCount.increment()
+      let response = HTTPURLResponse(url: request.url!, statusCode: 403, httpVersion: nil, headerFields: nil)!
+      return (response, Self.driverRoleChangedEnvelope)
+    }
+
+    do {
+      _ = try await client.send(MeEndpoints.current())
+      XCTFail("expected throw")
+    } catch let error as APIError {
+      guard case let .server(status, envelope) = error else {
+        return XCTFail("expected .server, got \(error)")
+      }
+      XCTAssertEqual(status, 403)
+      XCTAssertEqual(envelope.error.code, "DRIVER_ROLE_CHANGED")
+    }
+
+    XCTAssertEqual(originalRequestCount.value, 2)
+    XCTAssertEqual(refreshCount.value, 1)
+    let refresh = await interceptor.refreshToken()
+    XCTAssertEqual(refresh, "refreshed.refresh", "A 403 must not end the session.")
+  }
+
+  /// Any other 403 is a plain authorization failure: no refresh.
+  func test_403OtherCode_doesNotRefresh() async throws {
+    URLProtocolMock.handler = { request in
+      XCTAssertEqual(request.url?.path, "/v1/me", "a generic 403 must not trigger a refresh")
+      let response = HTTPURLResponse(url: request.url!, statusCode: 403, httpVersion: nil, headerFields: nil)!
+      let body = """
+      { "error": { "code": "FORBIDDEN", "message": "nope", "details": {} } }
+      """.data(using: .utf8)!
+      return (response, body)
+    }
+
+    do {
+      _ = try await client.send(MeEndpoints.current())
+      XCTFail("expected throw")
+    } catch let error as APIError {
+      guard case let .server(status, envelope) = error else {
+        return XCTFail("expected .server, got \(error)")
+      }
+      XCTAssertEqual(status, 403)
+      XCTAssertEqual(envelope.error.code, "FORBIDDEN")
+    }
+    XCTAssertEqual(URLProtocolMock.capturedRequests.count, 1)
+  }
+
   // MARK: - validAccessToken (socket-handshake path)
 
   func test_validAccessToken_freshJWT_returnsWithoutRefreshing() async throws {
@@ -586,6 +686,12 @@ final class APIClientTests: XCTestCase {
   }
 
   // MARK: - Fixtures
+
+  private static let driverRoleChangedEnvelope = """
+  { "error": { "code": "DRIVER_ROLE_CHANGED",
+    "message": "the access token predates a role change; refresh the session and retry",
+    "details": { "tokenRole": "customer", "currentRole": "driver" } } }
+  """.data(using: .utf8)!
 
   private static let refreshedTokensBody = """
   { "tokens": {
