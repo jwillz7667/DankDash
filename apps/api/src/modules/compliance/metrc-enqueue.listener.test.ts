@@ -6,20 +6,21 @@
  * load-bearing for Metrc compliance:
  *   - filters down to `toStatus === 'delivered'` only
  *   - obeys `ENABLE_METRC` so dev environments don't backlog
- *   - is idempotent under duplicate `OrderTransitionedEvent` (the
- *     `metric_transactions.order_id` UNIQUE constraint trips SQLSTATE
- *     23505, which we map to a no-op)
+ *   - is idempotent under duplicate `OrderTransitionedEvent`: it enqueues
+ *     through `createIfAbsent` (ON CONFLICT DO NOTHING), the same path as
+ *     the workers' nightly backfill
  *   - swallows every other DB/repo error so a listener fault never
  *     bubbles back to the HTTP response that emitted the event
  *   - still inserts (and warns) on an empty `packageTags` array, so the
  *     row surfaces in the admin failed-list rather than silently dying
  *
  * The rig uses hand-rolled fakes for both repositories rather than a
- * Drizzle stub — the listener only needs `listForOrder` and `create`,
+ * Drizzle stub — the listener only needs `listForOrder` and `createIfAbsent`,
  * and the tests should fail when the listener's contract with the repo
  * changes, not when an unrelated query shape moves.
  */
 import {
+  type MetrcCreateIfAbsentResult,
   type MetrcTransaction,
   type MetrcTransactionsRepository,
   type NewMetrcTransaction,
@@ -102,18 +103,16 @@ class FakeOrderItems {
 }
 
 class FakeMetric {
-  public readonly create =
+  public readonly createIfAbsent =
     vi.fn<
       (
         input: Omit<NewMetrcTransaction, 'id'> & { readonly id?: string },
-      ) => Promise<MetrcTransaction>
+      ) => Promise<MetrcCreateIfAbsentResult>
     >();
 }
 
-function uniqueViolation(message = 'duplicate key value violates unique constraint'): Error {
-  const err = new Error(message);
-  (err as { code?: string }).code = '23505';
-  return err;
+function created(row: MetrcTransaction): MetrcCreateIfAbsentResult {
+  return { row, created: true };
 }
 
 function newListener({
@@ -163,8 +162,10 @@ describe('MetrcEnqueueListener', () => {
       makeOrderItem({ metrcPackageTag: '1A4FF0100000000000000001' }),
       makeOrderItem({ metrcPackageTag: '1A4FF0100000000000000002' }),
     ]);
-    metric.create.mockResolvedValueOnce(
-      makeMetricRow({ packageTags: ['1A4FF0100000000000000001', '1A4FF0100000000000000002'] }),
+    metric.createIfAbsent.mockResolvedValueOnce(
+      created(
+        makeMetricRow({ packageTags: ['1A4FF0100000000000000001', '1A4FF0100000000000000002'] }),
+      ),
     );
     const listener = newListener({ orderItems, metric });
 
@@ -172,8 +173,8 @@ describe('MetrcEnqueueListener', () => {
 
     expect(orderItems.listForOrder).toHaveBeenCalledOnce();
     expect(orderItems.listForOrder).toHaveBeenCalledWith(ORDER_ID);
-    expect(metric.create).toHaveBeenCalledOnce();
-    expect(metric.create).toHaveBeenCalledWith({
+    expect(metric.createIfAbsent).toHaveBeenCalledOnce();
+    expect(metric.createIfAbsent).toHaveBeenCalledWith({
       orderId: ORDER_ID,
       packageTags: ['1A4FF0100000000000000001', '1A4FF0100000000000000002'],
       status: 'pending',
@@ -195,7 +196,7 @@ describe('MetrcEnqueueListener', () => {
       );
     }
     expect(orderItems.listForOrder).not.toHaveBeenCalled();
-    expect(metric.create).not.toHaveBeenCalled();
+    expect(metric.createIfAbsent).not.toHaveBeenCalled();
   });
 
   it('skips enqueue when ENABLE_METRC is false', async () => {
@@ -204,7 +205,7 @@ describe('MetrcEnqueueListener', () => {
     await listener.onOrderTransitioned(makeTransitionedEvent());
 
     expect(orderItems.listForOrder).not.toHaveBeenCalled();
-    expect(metric.create).not.toHaveBeenCalled();
+    expect(metric.createIfAbsent).not.toHaveBeenCalled();
   });
 
   it('filters null metrcPackageTags out of the inserted array', async () => {
@@ -213,15 +214,17 @@ describe('MetrcEnqueueListener', () => {
       makeOrderItem({ metrcPackageTag: null }),
       makeOrderItem({ metrcPackageTag: '1A4FF0100000000000000003' }),
     ]);
-    metric.create.mockResolvedValueOnce(
-      makeMetricRow({ packageTags: ['1A4FF0100000000000000001', '1A4FF0100000000000000003'] }),
+    metric.createIfAbsent.mockResolvedValueOnce(
+      created(
+        makeMetricRow({ packageTags: ['1A4FF0100000000000000001', '1A4FF0100000000000000003'] }),
+      ),
     );
     const listener = newListener({ orderItems, metric });
 
     await listener.onOrderTransitioned(makeTransitionedEvent());
 
-    expect(metric.create).toHaveBeenCalledOnce();
-    expect(metric.create).toHaveBeenCalledWith({
+    expect(metric.createIfAbsent).toHaveBeenCalledOnce();
+    expect(metric.createIfAbsent).toHaveBeenCalledWith({
       orderId: ORDER_ID,
       packageTags: ['1A4FF0100000000000000001', '1A4FF0100000000000000003'],
       status: 'pending',
@@ -237,35 +240,35 @@ describe('MetrcEnqueueListener', () => {
       makeOrderItem({ metrcPackageTag: null }),
       makeOrderItem({ metrcPackageTag: null }),
     ]);
-    metric.create.mockResolvedValueOnce(makeMetricRow({ packageTags: [] }));
+    metric.createIfAbsent.mockResolvedValueOnce(created(makeMetricRow({ packageTags: [] })));
     const listener = newListener({ orderItems, metric });
 
     await listener.onOrderTransitioned(makeTransitionedEvent());
 
-    expect(metric.create).toHaveBeenCalledOnce();
-    expect(metric.create).toHaveBeenCalledWith({
+    expect(metric.createIfAbsent).toHaveBeenCalledOnce();
+    expect(metric.createIfAbsent).toHaveBeenCalledWith({
       orderId: ORDER_ID,
       packageTags: [],
       status: 'pending',
     });
   });
 
-  it('is idempotent under duplicate ORDER_TRANSITIONED_EVENT (SQLSTATE 23505 → no-op)', async () => {
+  it('is idempotent under duplicate ORDER_TRANSITIONED_EVENT (createIfAbsent → no-op)', async () => {
     orderItems.listForOrder.mockResolvedValue([
       makeOrderItem({ metrcPackageTag: '1A4FF0100000000000000001' }),
     ]);
-    metric.create.mockRejectedValueOnce(uniqueViolation());
+    metric.createIfAbsent.mockResolvedValueOnce({ row: makeMetricRow(), created: false });
     const listener = newListener({ orderItems, metric });
 
     await expect(listener.onOrderTransitioned(makeTransitionedEvent())).resolves.toBeUndefined();
-    expect(metric.create).toHaveBeenCalledOnce();
+    expect(metric.createIfAbsent).toHaveBeenCalledOnce();
   });
 
-  it('swallows non-unique repository errors so the event-emit caller is unaffected', async () => {
+  it('swallows repository errors so the event-emit caller is unaffected', async () => {
     orderItems.listForOrder.mockResolvedValueOnce([
       makeOrderItem({ metrcPackageTag: '1A4FF0100000000000000001' }),
     ]);
-    metric.create.mockRejectedValueOnce(new Error('connection terminated'));
+    metric.createIfAbsent.mockRejectedValueOnce(new Error('connection terminated'));
     const listener = newListener({ orderItems, metric });
 
     await expect(listener.onOrderTransitioned(makeTransitionedEvent())).resolves.toBeUndefined();
@@ -278,7 +281,7 @@ describe('MetrcEnqueueListener', () => {
     const listener = newListener({ orderItems, metric });
 
     await expect(listener.onOrderTransitioned(makeTransitionedEvent())).resolves.toBeUndefined();
-    expect(metric.create).not.toHaveBeenCalled();
+    expect(metric.createIfAbsent).not.toHaveBeenCalled();
   });
 
   it('treats non-Error rejections sanely (string thrown, object thrown)', async () => {
@@ -287,11 +290,11 @@ describe('MetrcEnqueueListener', () => {
     ]);
     // The branch in the listener that calls `String(err)` on a non-Error
     // is otherwise un-exercised; assert both legs don't crash.
-    metric.create.mockRejectedValueOnce('raw string failure');
+    metric.createIfAbsent.mockRejectedValueOnce('raw string failure');
     const listener = newListener({ orderItems, metric });
     await expect(listener.onOrderTransitioned(makeTransitionedEvent())).resolves.toBeUndefined();
 
-    metric.create.mockRejectedValueOnce({ unexpected: 'shape' });
+    metric.createIfAbsent.mockRejectedValueOnce({ unexpected: 'shape' });
     await expect(listener.onOrderTransitioned(makeTransitionedEvent())).resolves.toBeUndefined();
   });
 });
