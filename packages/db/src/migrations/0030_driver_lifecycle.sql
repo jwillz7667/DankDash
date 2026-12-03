@@ -28,6 +28,14 @@
 --    driver goes back to `online` when they still have an open shift (they
 --    are on the clock and dispatchable) and to `offline` otherwise. Orders
 --    are not touched. The repair is idempotent: a second run matches nothing.
+--
+-- 4. `age_verifications.decision_final` (C-4, M-24). Veriff `resubmission`
+--    and `expired` keep the same verification id open, so the row they write
+--    is non-final and the session's final decision (approved / declined /
+--    server-side refusal) later overwrites it in place instead of being
+--    dropped by ON CONFLICT DO NOTHING. Existing rows default to final: the
+--    old write path never rewrote a row, so treating them as settled keeps
+--    their history unchanged.
 -- ============================================================================
 
 ALTER TABLE "drivers" ADD COLUMN "license_doc_key" text;
@@ -69,3 +77,5 @@ WHERE (
     d."current_order_id" IS NULL
     AND d."current_status" IN ('en_route_pickup', 'en_route_dropoff')
   );
+--> statement-breakpoint
+ALTER TABLE "age_verifications" ADD COLUMN "decision_final" boolean DEFAULT true NOT NULL;

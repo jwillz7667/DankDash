@@ -11,6 +11,11 @@
 --
 -- The wedged-driver data repair is not reversible and must not be: reverting
 -- it would re-wedge drivers on terminal orders.
+--
+-- Dropping `age_verifications.decision_final` loses only the final/non-final
+-- marker; the rows and their outcomes stay.
+ALTER TABLE "age_verifications" DROP COLUMN IF EXISTS "decision_final";
+--> statement-breakpoint
 ALTER TABLE "drivers" DROP COLUMN IF EXISTS "registration_doc_key";
 --> statement-breakpoint
 ALTER TABLE "drivers" DROP COLUMN IF EXISTS "license_doc_key";

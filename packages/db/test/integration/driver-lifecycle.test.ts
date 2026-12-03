@@ -12,6 +12,9 @@
  *     back exactly once per order.
  *   - `AgeVerificationsRepository.countFailedForOrder` counts only failed
  *     rows for the order + context.
+ *   - `AgeVerificationsRepository.recordDecision` rewrites a non-final
+ *     (resubmission / expired) row with the session's final decision and
+ *     never rewrites a final row (C-4).
  *   - The 0030 data repair releases drivers wedged on terminal orders.
  */
 import { readFile } from 'node:fs/promises';
@@ -210,6 +213,109 @@ describe('driver lifecycle repositories', () => {
     });
   });
 
+  describe('AgeVerificationsRepository.recordDecision', () => {
+    const base = {
+      userId: ALICE,
+      context: 'delivery_handoff' as const,
+      provider: 'veriff',
+    };
+
+    it('overwrites a resubmission row with the final approval for the same session', async () => {
+      const repo = new AgeVerificationsRepository(getPool().db);
+      const orderId = await insertOrder('id_scan_pending', DRIVER_1_USER);
+      const sessionId = `${orderId}-s1`;
+
+      const first = await repo.recordDecision({
+        ...base,
+        orderId,
+        providerSessionId: sessionId,
+        passed: false,
+        passedAt: null,
+        failureReason: 'blurry_document',
+        documentDobValue: null,
+        decisionFinal: false,
+      });
+      expect(await repo.countFailedForOrder(orderId, 'delivery_handoff')).toBe(1);
+
+      const passedAt = new Date('2026-06-01T18:00:00.000Z');
+      const second = await repo.recordDecision({
+        ...base,
+        orderId,
+        providerSessionId: sessionId,
+        passed: true,
+        passedAt,
+        failureReason: null,
+        documentDobValue: '1992-03-14',
+        decisionFinal: true,
+      });
+
+      expect(second.id).toBe(first.id);
+      expect(second).toMatchObject({
+        passed: true,
+        passedAt,
+        failureReason: null,
+        documentDobValue: '1992-03-14',
+        decisionFinal: true,
+      });
+      expect(await repo.findByProviderSessionId('veriff', sessionId)).toMatchObject({
+        passed: true,
+        documentDobValue: '1992-03-14',
+      });
+      expect(await repo.countFailedForOrder(orderId, 'delivery_handoff')).toBe(0);
+    });
+
+    it('never rewrites a final row', async () => {
+      const repo = new AgeVerificationsRepository(getPool().db);
+      const orderId = await insertOrder('id_scan_failed', DRIVER_1_USER);
+      const sessionId = `${orderId}-s1`;
+      await repo.recordDecision({
+        ...base,
+        orderId,
+        providerSessionId: sessionId,
+        passed: false,
+        passedAt: null,
+        failureReason: 'face_mismatch',
+        documentDobValue: null,
+        decisionFinal: true,
+      });
+
+      const after = await repo.recordDecision({
+        ...base,
+        orderId,
+        providerSessionId: sessionId,
+        passed: true,
+        passedAt: new Date(),
+        failureReason: null,
+        documentDobValue: '1992-03-14',
+        decisionFinal: true,
+      });
+
+      expect(after).toMatchObject({
+        passed: false,
+        failureReason: 'face_mismatch',
+        documentDobValue: null,
+      });
+      const [count] = await getPool().sql<{ n: number }[]>`
+        SELECT count(*)::int AS n FROM age_verifications WHERE provider_session_id = ${sessionId}
+      `;
+      expect(count?.n).toBe(1);
+    });
+
+    it('rows written by the older insert path default to final', async () => {
+      const repo = new AgeVerificationsRepository(getPool().db);
+      const orderId = await insertOrder('id_scan_failed', DRIVER_1_USER);
+      const row = await repo.recordIdempotent({
+        ...base,
+        orderId,
+        providerSessionId: `${orderId}-legacy`,
+        passed: false,
+        passedAt: null,
+        failureReason: 'declined',
+      });
+      expect(row.decisionFinal).toBe(true);
+    });
+  });
+
   describe('0030 wedged-driver data repair', () => {
     it('releases drivers stuck on terminal orders and leaves active assignments alone', async () => {
       const pool = getPool();
@@ -226,7 +332,7 @@ describe('driver lifecycle repositories', () => {
       const driver3 = stableUuid('driver', 'driver-record-3');
       await repo.setStatus(driver3, 'en_route_dropoff');
 
-      await pool.sql.unsafe(await repairStatement());
+      await pool.sql.unsafe(await migrationStatement('UPDATE "drivers"'));
 
       expect(await driverRow(DRIVER_1)).toEqual({
         current_order_id: null,
@@ -245,12 +351,12 @@ describe('driver lifecycle repositories', () => {
   });
 });
 
-/** The data-repair UPDATE from the 0030 migration, re-run verbatim. */
-async function repairStatement(): Promise<string> {
+/** A data-repair statement from the 0030 migration, re-run verbatim. */
+async function migrationStatement(marker: string): Promise<string> {
   const here = dirname(fileURLToPath(import.meta.url));
   const file = join(here, '../../src/migrations/0030_driver_lifecycle.sql');
   const statements = (await readFile(file, 'utf8')).split('--> statement-breakpoint');
-  const repair = statements.find((s) => s.includes('UPDATE "drivers"'));
-  if (repair === undefined) throw new TypeError('0030 repair statement not found');
+  const repair = statements.find((s) => s.includes(marker));
+  if (repair === undefined) throw new TypeError(`0030 statement "${marker}" not found`);
   return repair;
 }
