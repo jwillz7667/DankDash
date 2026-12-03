@@ -38,7 +38,12 @@ function makeRig(fail: Error | null = null): {
       requests.push(req);
       if (fail !== null) return Promise.reject(fail);
       return Promise.resolve({
-        result: { orderId: req.orderId, fromStatus: 'awaiting_driver', toStatus: 'canceled' },
+        result: {
+          orderId: req.orderId,
+          fromStatus: 'awaiting_driver',
+          toStatus: 'canceled',
+          occurredAt: NOW,
+        },
         deferredEvent: new OrderTransitionedEvent({
           orderId: req.orderId,
           eventId: '01935f3d-0000-7000-8000-00000000c001',
@@ -93,6 +98,7 @@ describe('VendorOrderCancelService.cancel', () => {
       orderId: ORDER_ID,
       fromStatus: 'awaiting_driver',
       toStatus: 'canceled',
+      occurredAt: NOW,
     });
     expect(rig.requests).toEqual([
       {

@@ -260,6 +260,7 @@ function makeFakeOrderTransitions(
           orderId: req.orderId,
           fromStatus: 'awaiting_driver',
           toStatus: 'driver_assigned',
+          occurredAt: new Date(),
         },
         deferredEvent: new OrderTransitionedEvent({
           eventId: '01935f3d-0000-7000-8000-00000000e001',

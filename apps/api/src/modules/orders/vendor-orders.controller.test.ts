@@ -23,6 +23,8 @@ import type { OrderEventType } from '@dankdash/orders';
 const USER_ID = '01935f3d-0000-7000-8000-000000000003';
 const ORDER_ID = '01935f3d-0000-7000-8000-000000001001';
 const DISPENSARY_ID = '01935f3d-0000-7000-8000-000000000010';
+/** The committed transition's `occurredAt`; deliberately not "now". */
+const COMMITTED_AT = new Date('2026-05-15T20:31:07.123Z');
 const STAFF_MEMBER_ID = '01935f3d-0000-7000-8000-000000000080';
 const PINNED_NOW = new Date('2026-05-18T19:00:00.000Z');
 
@@ -142,7 +144,12 @@ class FakeTransitionService {
     event: OrderEventType;
     actor: { userId?: string; role: string; dispensaryId?: string };
     reason?: string;
-  }): Promise<{ orderId: string; fromStatus: Order['status']; toStatus: Order['status'] }> => {
+  }): Promise<{
+    orderId: string;
+    fromStatus: Order['status'];
+    toStatus: Order['status'];
+    occurredAt: Date;
+  }> => {
     this.calls.push({
       orderId: req.orderId,
       event: req.event,
@@ -157,6 +164,7 @@ class FakeTransitionService {
       orderId: req.orderId,
       fromStatus: 'placed',
       toStatus: this.nextToStatus,
+      occurredAt: COMMITTED_AT,
     });
   };
 }
@@ -172,9 +180,19 @@ class FakeCancelService {
     actor: { userId: string; dispensaryId: string },
     orderId: string,
     reason: string,
-  ): Promise<{ orderId: string; fromStatus: Order['status']; toStatus: Order['status'] }> => {
+  ): Promise<{
+    orderId: string;
+    fromStatus: Order['status'];
+    toStatus: Order['status'];
+    occurredAt: Date;
+  }> => {
     this.calls.push({ actor, orderId, reason });
-    return Promise.resolve({ orderId, fromStatus: 'prepping', toStatus: 'canceled' });
+    return Promise.resolve({
+      orderId,
+      fromStatus: 'prepping',
+      toStatus: 'canceled',
+      occurredAt: COMMITTED_AT,
+    });
   };
 }
 
@@ -216,7 +234,11 @@ describe('VendorOrdersController.cancel (STORE_CANCEL, audit H-12)', () => {
       },
     ]);
     expect(tx.calls).toHaveLength(0);
-    expect(res).toMatchObject({ id: ORDER_ID, status: 'canceled' });
+    expect(res).toEqual({
+      id: ORDER_ID,
+      status: 'canceled',
+      statusChangedAt: COMMITTED_AT.toISOString(),
+    });
   });
 });
 
@@ -306,7 +328,9 @@ describe('VendorOrdersController', () => {
     ]);
     expect(res.id).toBe(ORDER_ID);
     expect(res.status).toBe('accepted');
-    expect(typeof res.statusChangedAt).toBe('string');
+    // The committed transition's instant, not the time the response was
+    // built, so the portal orders it on the same clock as realtime events.
+    expect(res.statusChangedAt).toBe(COMMITTED_AT.toISOString());
   });
 
   it('reject → VENDOR_REJECT with reason', async () => {

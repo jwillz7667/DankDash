@@ -977,7 +977,12 @@ class FakeOrderTransitions implements CheckoutOrderTransitions {
       event: req.event,
     } as unknown as OrderTransitionedEvent;
     return Promise.resolve({
-      result: { orderId: order.id, fromStatus: 'placed', toStatus: 'payment_failed' },
+      result: {
+        orderId: order.id,
+        fromStatus: 'placed',
+        toStatus: 'payment_failed',
+        occurredAt: new Date(),
+      },
       deferredEvent,
     });
   };

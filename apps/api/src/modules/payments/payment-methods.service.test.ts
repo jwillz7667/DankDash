@@ -535,6 +535,7 @@ class FakeOrderTransitionService {
       orderId: req.orderId,
       fromStatus: 'placed',
       toStatus: 'payment_failed',
+      occurredAt: new Date(),
     });
   };
 }

@@ -283,6 +283,11 @@ export const TransitionResponseSchema = z
   .object({
     id: z.string().uuid(),
     status: OrderStatusSchema,
+    /**
+     * When the transition committed (its `order_events.occurred_at`), the
+     * same instant the realtime `order.status_changed` event carries as
+     * `changedAt`, so clients can order the two on one clock.
+     */
     statusChangedAt: z.string(),
   })
   .strict();

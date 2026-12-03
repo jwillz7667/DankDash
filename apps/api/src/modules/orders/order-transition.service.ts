@@ -93,6 +93,13 @@ export interface TransitionResult {
   readonly orderId: string;
   readonly fromStatus: OrderState;
   readonly toStatus: OrderState;
+  /**
+   * When the transition committed: the `occurred_at` of its `order_events`
+   * row, the same instant the `OrderTransitionedEvent` (and so the realtime
+   * `changedAt`) carries. HTTP responses report this as `statusChangedAt`
+   * so clients order action responses and realtime events on one clock.
+   */
+  readonly occurredAt: Date;
 }
 
 /**
@@ -217,6 +224,7 @@ export class OrderTransitionService {
       orderId: applied.order.id,
       fromStatus: resolvedFromStatus,
       toStatus: applied.order.status,
+      occurredAt: applied.occurredAt,
     };
     const deferredEvent = new OrderTransitionedEvent({
       eventId: applied.eventId,
@@ -225,7 +233,7 @@ export class OrderTransitionService {
       toStatus: result.toStatus,
       event: req.event,
       actor: req.actor,
-      occurredAt: applied.occurredAt,
+      occurredAt: result.occurredAt,
       ...(req.reason !== undefined ? { reason: req.reason } : {}),
     });
     return { result, deferredEvent };

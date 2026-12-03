@@ -186,6 +186,7 @@ class FakeTransitionService {
     orderId: ORDER_ID,
     fromStatus: 'placed' as const,
     toStatus: 'canceled' as const,
+    occurredAt: new Date('2026-05-15T20:31:07.123Z'),
   };
 
   transition = (req: unknown): Promise<typeof this.result> => {
@@ -279,7 +280,7 @@ describe('CustomerOrdersController', () => {
 
       expect(res.id).toBe(ORDER_ID);
       expect(res.status).toBe('canceled');
-      expect(typeof res.statusChangedAt).toBe('string');
+      expect(res.statusChangedAt).toBe('2026-05-15T20:31:07.123Z');
     });
 
     it('omits `reason` and `cancelReason` when the body did not supply one', async () => {

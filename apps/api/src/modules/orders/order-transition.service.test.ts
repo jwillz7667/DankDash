@@ -316,7 +316,15 @@ describe('OrderTransitionService.transition', () => {
         actor: { userId: USER_ID, role: 'vendor', dispensaryId: DISPENSARY_ID },
       });
 
-      expect(result).toEqual({ orderId: ORDER_ID, fromStatus: 'placed', toStatus: 'accepted' });
+      // `occurredAt` is the committed transition's instant, the same one the
+      // emitted event (and so the realtime `changedAt`) carries.
+      expect(result).toEqual({
+        orderId: ORDER_ID,
+        fromStatus: 'placed',
+        toStatus: 'accepted',
+        occurredAt: PINNED_NOW,
+      });
+      expect(emitted[0]?.payload.occurredAt).toEqual(result.occurredAt);
       expect(repo.decisions).toHaveLength(1);
       const t = repo.decisions[0]!;
       expect(t.orderId).toBe(ORDER_ID);

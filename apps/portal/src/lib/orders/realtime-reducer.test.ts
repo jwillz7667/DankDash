@@ -233,6 +233,43 @@ describe('applyOrderStatusChanged', () => {
     expect(next[0]?.status).toBe('prepping');
   });
 
+  describe('an action response racing the realtime follow-up transition', () => {
+    // VENDOR_READY commits ready_for_pickup at 12:05:00.000 and the dispatch
+    // listener commits awaiting_driver at 12:05:00.040. The HTTP response
+    // carries the READY commit instant (the API returns the transition's
+    // occurredAt), the realtime event carries the follow-up's.
+    const prepping = [
+      order({ id: 'o-1', status: 'prepping', statusChangedAt: '2026-05-19T12:04:00.000Z' }),
+    ];
+    const readyResponse = statusChangePayload({
+      orderId: 'o-1',
+      fromStatus: 'placed',
+      toStatus: 'ready_for_pickup',
+      changedAt: '2026-05-19T12:05:00.000Z',
+    });
+    const awaitingDriverEvent = statusChangePayload({
+      orderId: 'o-1',
+      fromStatus: 'ready_for_pickup',
+      toStatus: 'awaiting_driver',
+      changedAt: '2026-05-19T12:05:00.040Z',
+    });
+
+    it('keeps awaiting_driver when the realtime event lands before the response', () => {
+      const afterEvent = applyOrderStatusChanged(prepping, awaitingDriverEvent);
+      const afterResponse = applyOrderStatusChanged(afterEvent, readyResponse);
+
+      expect(afterResponse[0]?.status).toBe('awaiting_driver');
+      expect(afterResponse[0]?.statusChangedAt).toBe('2026-05-19T12:05:00.040Z');
+    });
+
+    it('applies awaiting_driver when the response lands first', () => {
+      const afterResponse = applyOrderStatusChanged(prepping, readyResponse);
+      const afterEvent = applyOrderStatusChanged(afterResponse, awaitingDriverEvent);
+
+      expect(afterEvent[0]?.status).toBe('awaiting_driver');
+    });
+  });
+
   it('falls back to arrival order when either timestamp is unparseable', () => {
     const badRow = [order({ id: 'o-1', status: 'placed', statusChangedAt: 'not-a-date' })];
     expect(

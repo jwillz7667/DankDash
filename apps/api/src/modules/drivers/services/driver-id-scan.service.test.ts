@@ -377,6 +377,7 @@ class FakeOrderTransitionService {
       orderId: req.orderId,
       fromStatus: existing.status,
       toStatus,
+      occurredAt: new Date(),
     });
   };
 }

@@ -108,7 +108,7 @@ export class CustomerOrdersController {
     return {
       id: result.orderId,
       status: result.toStatus,
-      statusChangedAt: new Date().toISOString(),
+      statusChangedAt: result.occurredAt.toISOString(),
     };
   }
 
