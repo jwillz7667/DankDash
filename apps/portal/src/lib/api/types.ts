@@ -182,3 +182,22 @@ export function isPortalRole(role: UserRole): boolean {
 export function requiresMfa(role: UserRole): boolean {
   return ROLES_REQUIRING_MFA.has(role);
 }
+
+/** Staff seats that require 2FA inside a dispensary, whatever the global role. */
+export const STAFF_ROLES_REQUIRING_MFA: ReadonlySet<StaffRole> = new Set<StaffRole>([
+  'manager',
+  'owner',
+]);
+
+/**
+ * Whether any membership is an accepted manager / owner seat (H-15, C-5).
+ * A driver keeps the `driver` global role after accepting a manager invite,
+ * so the role alone does not say whether the API will demand 2FA on vendor
+ * routes; the accepted seat does. Pending invites grant nothing yet.
+ */
+export function holdsMfaStaffSeat(memberships: readonly DispensaryMembership[] | null): boolean {
+  if (memberships === null) return false;
+  return memberships.some(
+    (m) => m.acceptedAt !== null && STAFF_ROLES_REQUIRING_MFA.has(m.staffRole),
+  );
+}

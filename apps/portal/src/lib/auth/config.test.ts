@@ -377,6 +377,62 @@ describe('buildAuthConfig', () => {
     expect(captured.map((c) => c.url)).toEqual(['https://api.test/v1/auth/login']);
   });
 
+  it('authorize() flags mfaRequired for a driver holding an accepted manager seat (H-15/C-5)', async () => {
+    const captured: CapturedFetchCall[] = [];
+    const fetchImpl = mockFetchByPath(
+      {
+        // An older API without the membership-aware flag: the portal still
+        // derives it from the memberships.
+        '/v1/auth/login': () =>
+          new Response(JSON.stringify(buildSuccessResponse('driver', false)), { status: 200 }),
+        '/v1/me/dispensaries': () =>
+          new Response(JSON.stringify(membershipsResponse(buildMembership())), { status: 200 }),
+      },
+      captured,
+    );
+    const config = buildAuthConfig({
+      apiBaseUrl: 'https://api.test',
+      authSecret: 'a'.repeat(32),
+      fetchImpl,
+    });
+    const result = (await getAuthorize(config)(
+      { mode: 'password', email: 'a@x.com', password: 'p' },
+      new Request('https://portal.test/login'),
+    )) as Record<string, unknown> | null;
+    expect(result).toMatchObject({ role: 'driver', mfaRequired: true });
+  });
+
+  it('authorize() does not require MFA for a driver with only a budtender seat or a pending manager invite', async () => {
+    const captured: CapturedFetchCall[] = [];
+    const fetchImpl = mockFetchByPath(
+      {
+        '/v1/auth/login': () =>
+          new Response(JSON.stringify(buildSuccessResponse('driver', false)), { status: 200 }),
+        '/v1/me/dispensaries': () =>
+          new Response(
+            JSON.stringify(
+              membershipsResponse(
+                buildMembership({ staffRole: 'budtender' }),
+                buildMembership({ id: 'd-2', staffRole: 'owner', acceptedAt: null }),
+              ),
+            ),
+            { status: 200 },
+          ),
+      },
+      captured,
+    );
+    const config = buildAuthConfig({
+      apiBaseUrl: 'https://api.test',
+      authSecret: 'a'.repeat(32),
+      fetchImpl,
+    });
+    const result = (await getAuthorize(config)(
+      { mode: 'password', email: 'a@x.com', password: 'p' },
+      new Request('https://portal.test/login'),
+    )) as Record<string, unknown> | null;
+    expect(result).toMatchObject({ role: 'driver', mfaRequired: false, staffRole: 'budtender' });
+  });
+
   it('authorize() returns null on malformed credential input', async () => {
     const fetchImpl = vi.fn();
     const config = buildAuthConfig({
@@ -1028,5 +1084,43 @@ describe('jwt update trigger (C-5 / C-6)', () => {
       'https://api.test/v1/auth/refresh',
       'https://api.test/v1/me',
     ]);
+  });
+
+  it('reload requires MFA for a driver who accepted a manager invite (H-15/C-5)', async () => {
+    const captured: CapturedFetchCall[] = [];
+    const fetchImpl = mockFetchByPath(
+      {
+        '/v1/auth/refresh': () =>
+          new Response(JSON.stringify({ tokens: { ...NEW_TOKENS, tokenType: 'Bearer' } }), {
+            status: 200,
+          }),
+        // A driver's global role is never raised by an invite.
+        '/v1/me': () => meResponse({ role: 'driver', mfaEnabled: false }),
+        '/v1/me/dispensaries': () =>
+          new Response(JSON.stringify(membershipsResponse(buildMembership())), { status: 200 }),
+      },
+      captured,
+    );
+    const config = buildAuthConfig({
+      apiBaseUrl: 'https://api.test',
+      authSecret: 'a'.repeat(32),
+      fetchImpl,
+    });
+    const out = await callJwtUpdate(
+      config,
+      buildJwtToken({
+        role: 'driver',
+        mfaEnabled: false,
+        inviteAcceptanceRequired: true,
+        refreshToken: 'refresh-driver',
+      }),
+      { portalUpdate: { kind: 'reload' } },
+    );
+    expect(out).toMatchObject({
+      role: 'driver',
+      mfaRequired: true,
+      inviteAcceptanceRequired: false,
+      staffRole: 'manager',
+    });
   });
 });

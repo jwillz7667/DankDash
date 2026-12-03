@@ -34,7 +34,8 @@
  *   pending invites gets `inviteAcceptanceRequired` and middleware keeps
  *   them on `/invitations` until they accept one.
  *
- * - **2FA enforcement** for `manager` / `owner` / `admin` is delegated
+ * - **2FA enforcement** for `manager` / `owner` / `admin`, and for any
+ *   user holding an accepted `manager` / `owner` staff seat, is delegated
  *   to middleware (since the cookie is already minted by the time we
  *   get here). The session carries `mfaRequired: boolean` so middleware
  *   can force a redirect to `/two-factor` until enrollment completes
@@ -65,6 +66,7 @@ import Credentials from 'next-auth/providers/credentials';
 import { z } from 'zod';
 import { ApiClient, ApiError } from '../api/client.js';
 import {
+  holdsMfaStaffSeat,
   isPortalRole,
   requiresMfa,
   type DispensaryMembership,
@@ -207,16 +209,20 @@ export function buildAuthConfig(options: BuildAuthConfigOptions): NextAuthConfig
           const portalRole = isPortalRole(user.role);
           // The API flag is authoritative; the role check covers an API
           // that predates it.
-          const mfaRequired =
+          const enrollmentFlagged =
             response.mfaEnrollmentRequired === true || (requiresMfa(user.role) && !user.mfaEnabled);
 
           // Memberships decide both the dispensary context and, for a
           // non-portal role, whether the user may enter at all (C-6). An
           // unenrolled privileged user resolves them after enrollment.
           const memberships =
-            mfaRequired && portalRole
+            enrollmentFlagged && portalRole
               ? null
               : await fetchMemberships(apiBaseUrl, tokens.accessToken, fetchImpl);
+          // An accepted manager / owner seat requires 2FA even when the
+          // global role does not (a driver who accepted a manager invite).
+          const mfaRequired =
+            enrollmentFlagged || (!user.mfaEnabled && holdsMfaStaffSeat(memberships));
           if (!portalRole && (memberships === null || memberships.length === 0)) {
             return null;
           }
@@ -542,10 +548,13 @@ async function applyPortalSessionUpdate(
     return token;
   }
 
-  const mfaRequired = requiresMfa(me.role) && !me.mfaEnabled;
-  const memberships = mfaRequired
+  const roleRequiresMfa = requiresMfa(me.role) && !me.mfaEnabled;
+  const memberships = roleRequiresMfa
     ? null
     : await fetchMemberships(apiBaseUrl, tokens.accessToken, fetchImpl);
+  // Same rule as the API's mfaEnrollmentRequired (H-15, C-5): a privileged
+  // global role or an accepted manager / owner seat, while MFA is off.
+  const mfaRequired = roleRequiresMfa || (!me.mfaEnabled && holdsMfaStaffSeat(memberships));
   const context = deriveMembershipContext(me.role, memberships);
 
   token.accessToken = tokens.accessToken;
