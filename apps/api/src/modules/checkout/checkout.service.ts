@@ -40,26 +40,36 @@
  *   PHASE 2, after commit: charge Aeropay with an idempotency key derived
  *   from the order id, so every attempt for this order (a client retry with
  *   the same Idempotency-Key, a resume after a crash) coalesces upstream to
- *   one payment.
+ *   one payment. Right before the charge the order is re-read: if it is no
+ *   longer `placed` (canceled while a resumed charge was pending), the
+ *   pending payment row is failed `ORDER_NOT_PAYABLE` and nothing is charged
+ *   (409).
  *
  *     - Accepted: a second short transaction records the provider ref and
  *       status (first-wins conditional UPDATE) and writes the placement
  *       ledger pair. A synchronously settled payment is then handed to the
  *       same settlement handler the webhook uses, so the settlement ledger is
- *       written (audit M-5). Only now is `ORDER_PLACED` emitted.
+ *       written (audit M-5). Only now, and only from the request whose
+ *       conditional UPDATE recorded the charge, is `ORDER_PLACED` emitted; a
+ *       concurrent duplicate re-reads and returns what the winner wrote.
  *     - Declined: the payment row becomes `failed`, the promo redemption is
- *       released, and the order moves to `payment_failed` through
- *       OrderTransitionService (the only status chokepoint), all in one
+ *       released, the order moves to `payment_failed` through
+ *       OrderTransitionService (the only status chokepoint) and its stock is
+ *       put back through the shared one-shot restoration ledger, all in one
  *       transaction; then 402 PAYMENT_DECLINED with the order id.
  *     - Outcome unknown (transport error): the charge is retried once with
  *       the same key. If it is still unknown the payment is failed the same
- *       way (fail closed, the order is never fulfilled unpaid) and a 502 is
- *       returned; the order id is logged for reconciliation.
+ *       way with `CHARGE_OUTCOME_UNKNOWN` (fail closed, the order is never
+ *       fulfilled unpaid) and a 502 is returned. If Aeropay did create the
+ *       payment, its webhooks match this row by `order_ref` and the payment
+ *       is reversed (PaymentMethodsService); a concurrent attempt that saw it
+ *       accepted reverses it directly.
  *
  * Idempotency: with an `Idempotency-Key` header, a retry returns the order
- * the first attempt created (or its 402), resuming the charge if the first
- * attempt died before recording it. Concurrent duplicates serialize on the
- * cart lock and the key's primary key.
+ * the first attempt created (or the same 402 / 502 / 409 failure), resuming
+ * the charge if the first attempt died before recording it. The key is bound
+ * to the cart, address and tip it was first used with; anything else is 422.
+ * Concurrent duplicates serialize on the cart lock and the key's primary key.
  */
 import { type AeropayPayment } from '@dankdash/aeropay';
 import {
@@ -72,11 +82,14 @@ import {
 } from '@dankdash/compliance';
 import {
   CHECKOUT_IDEMPOTENCY_KEY_CONSTRAINT,
+  CHECKOUT_OUTCOME_UNKNOWN_CODE,
+  CHECKOUT_PENDING_PROVIDER_REF_PREFIX,
   isUniqueViolation,
   newId,
   type CartItem,
   type CartItemsRepository,
   type CartsRepository,
+  type CheckoutIdempotencyMatch,
   type Database,
   type DispensariesRepository,
   type DispensaryListing,
@@ -85,6 +98,7 @@ import {
   type Order,
   type OrderEventsRepository,
   type OrderItem,
+  type OrderInventoryRestorationsRepository,
   type OrderItemsRepository,
   type OrdersRepository,
   type PaymentMethod,
@@ -143,6 +157,7 @@ import type {
   OrderResponse,
   PaymentIntentResponse,
 } from './dto/index.js';
+import type { OrderTransitionedEvent } from '../orders/order-transition.events.js';
 import type { OrderTransitionService } from '../orders/order-transition.service.js';
 import type { Polygon } from 'geojson';
 
@@ -164,18 +179,26 @@ export interface CheckoutScopedRepos {
   readonly ledgerEntries: LedgerEntriesRepository;
   readonly promoCodes: PromoCodesRepository;
   readonly promoRedemptions: PromoRedemptionsRepository;
+  readonly inventoryRestorations: OrderInventoryRestorationsRepository;
 }
 
 export type CheckoutScopedReposFactory = (db: Database) => CheckoutScopedRepos;
 
 /**
- * The settlement entry point the Aeropay webhook uses
- * (`PaymentMethodsService.settleAeropayPayment`). Checkout calls it when
- * `createPayment` reports `settled` synchronously, so that rare path gets the
- * same settlement ledger as the webhook path (audit M-5).
+ * Payment-side handlers shared with the Aeropay webhook
+ * (`PaymentMethodsService`).
+ *
+ * - `settleAeropayPayment`: checkout calls it when `createPayment` reports
+ *   `settled` synchronously, so that rare path gets the same settlement
+ *   ledger as the webhook path (audit M-5).
+ * - `reverseOutcomeUnknownCharge`: checkout calls it when it holds an
+ *   accepted Aeropay payment for an order whose payment a concurrent attempt
+ *   already failed closed as `CHARGE_OUTCOME_UNKNOWN`. The same reversal runs
+ *   from the webhook when Aeropay reports that payment later.
  */
 export interface PaymentSettlementPort {
   settleAeropayPayment(aeropayPaymentId: string, occurredAt: Date): Promise<void>;
+  reverseOutcomeUnknownCharge(aeropayPaymentId: string, orderId: string): Promise<void>;
 }
 
 export type CheckoutOrderTransitions = Pick<
@@ -211,7 +234,14 @@ interface PlacedOrder {
  * because it embeds the row id); it is replaced with the Aeropay payment id
  * when the charge is recorded.
  */
-export const PENDING_PROVIDER_REF_PREFIX = 'pending:';
+export const PENDING_PROVIDER_REF_PREFIX = CHECKOUT_PENDING_PROVIDER_REF_PREFIX;
+
+/**
+ * `failure_code` of a pending checkout charge abandoned because the order
+ * stopped being payable (canceled, or otherwise moved on from `placed`)
+ * before it was charged.
+ */
+export const ORDER_NOT_PAYABLE_FAILURE_CODE = 'ORDER_NOT_PAYABLE';
 
 /**
  * Aeropay idempotency key for an order's charge. Derived from the order id so
@@ -239,6 +269,19 @@ export class CheckoutIdempotencyError extends DomainError {
   ) {
     super(message, details);
     this.code = code;
+  }
+}
+
+/**
+ * 409: the order this checkout created is no longer `placed` (e.g. it was
+ * canceled while its charge was still pending), so it is not charged.
+ */
+export class CheckoutOrderNotPayableError extends DomainError {
+  public readonly code = 'ORDER_NOT_PAYABLE';
+  public readonly statusCode = 409;
+
+  constructor(orderId: string, status: string) {
+    super(`Order ${orderId} is ${status} and can no longer be paid for`, { orderId, status });
   }
 }
 
@@ -288,7 +331,7 @@ export class CheckoutService {
         userId,
         key,
       );
-      if (existing !== null) return this.resumeExisting(existing, body);
+      if (existing !== null) return this.resumeExisting(existing, cartId, body);
     }
 
     let placed: PlacedOrder;
@@ -306,7 +349,7 @@ export class CheckoutService {
           userId,
           key,
         );
-        if (winner !== null) return this.resumeExisting(winner, body);
+        if (winner !== null) return this.resumeExisting(winner, cartId, body);
       }
       throw err;
     }
@@ -477,7 +520,7 @@ export class CheckoutService {
         generateShortCode,
       );
       if (idempotencyKey !== null) {
-        await scoped.orders.recordCheckoutIdempotencyKey(userId, idempotencyKey, order.id);
+        await scoped.orders.recordCheckoutIdempotencyKey(userId, idempotencyKey, order.id, cart.id);
       }
 
       const orderItems = await scoped.orderItems.createMany(
@@ -573,7 +616,7 @@ export class CheckoutService {
         orderId: order.id,
         paymentMethodId: paymentMethod.id,
         provider: 'aeropay',
-        providerRef: `${PENDING_PROVIDER_REF_PREFIX}${paymentTransactionId}`,
+        providerRef: `${CHECKOUT_PENDING_PROVIDER_REF_PREFIX}${paymentTransactionId}`,
         amountCents: pricing.totals.totalCents,
         status: 'initiated',
         initiatedAt: now,
@@ -588,47 +631,46 @@ export class CheckoutService {
   }
 
   /**
-   * Phase 2 for the Aeropay path: charge (no transaction open), then record
-   * the outcome in a short transaction. See the file header.
+   * Phase 2 for the Aeropay path: re-check the order is still payable,
+   * charge (no transaction open), then record the outcome in a short
+   * transaction. See the file header.
    */
   private async collectAeropayPayment(
     placed: PlacedOrder,
     paymentMethod: LinkedPaymentMethod,
   ): Promise<CheckoutResponse> {
-    const { order } = placed;
+    const order = await this.requirePayableOrder(placed);
     let outcome: ChargeOutcome;
     try {
       outcome = await this.chargeWithOneRetry(order, paymentMethod);
     } catch (err) {
       // Still unknown after a retry under the same key. Fail closed: the
       // order must never be fulfilled unpaid. If Aeropay did create the
-      // charge, it is findable by `orderRef` = order id.
+      // charge, its webhooks find this row by `order_ref` = order id and the
+      // payment is reversed (PaymentMethodsService.reverseOutcomeUnknownCharge).
       this.logger.error(
         `checkout charge outcome unknown for order ${order.id} (payment_tx ${placed.payment.id}); ` +
-          'marking payment_failed; reconcile against Aeropay by orderRef',
+          'marking payment_failed; a late Aeropay webhook for it is reversed by order_ref',
       );
-      await this.failPayment(placed, {
+      const won = await this.failPayment(placed, {
         providerRef: null,
-        failureCode: 'CHARGE_OUTCOME_UNKNOWN',
+        failureCode: CHECKOUT_OUTCOME_UNKNOWN_CODE,
         failureReason: err instanceof Error ? err.message : 'unknown error',
         rawResponse: { chargeIdempotencyKey: checkoutChargeIdempotencyKey(order.id) },
       });
+      if (!won) return this.resolveLostRace(placed, null);
       if (err instanceof DomainError) throw err;
-      throw new ExternalServiceError(
-        'aeropay',
-        'Aeropay createPayment call failed',
-        { orderId: order.id },
-        err,
-      );
+      throw chargeOutcomeUnknownError(order.id, err);
     }
 
     if (outcome.kind === 'declined') {
-      await this.failPayment(placed, {
+      const won = await this.failPayment(placed, {
         providerRef: outcome.payment.id,
         failureCode: `aeropay_${outcome.payment.status}`,
         failureReason: `Aeropay ${outcome.payment.status} the payment`,
         rawResponse: aeropayRawResponse(outcome.payment),
       });
+      if (!won) return this.resolveLostRace(placed, null);
       throw new PaymentError(
         'PAYMENT_DECLINED',
         `Aeropay declined the payment (status=${outcome.payment.status})`,
@@ -642,6 +684,7 @@ export class CheckoutService {
     }
 
     const payment = await this.recordAcceptedCharge(placed, outcome.payment);
+    if (payment === null) return this.resolveLostRace(placed, outcome.payment.id);
     if (outcome.payment.status === 'settled' && payment.status === 'authorized') {
       // Sync settlement is rare. Hand it to the webhook's settlement handler
       // so the settlement ledger is written exactly as for an async settle.
@@ -658,8 +701,89 @@ export class CheckoutService {
     }
     const current =
       (await this.reposFor(this.db).paymentTransactions.findById(payment.id)) ?? payment;
+    // Only the request that recorded the charge announces the order.
     this.emitPlaced(order);
     return projectCheckout(order, placed.orderItems, current, placed.complianceCheck);
+  }
+
+  /**
+   * Re-reads the order right before charging it. A resumed charge can come
+   * long after phase 1 (a retry with the same Idempotency-Key after a crash),
+   * by which time the order may have been canceled. Such an order is never
+   * charged: its pending payment row is failed and the caller gets 409.
+   */
+  private async requirePayableOrder(placed: PlacedOrder): Promise<Order> {
+    const current = await this.reposFor(this.db).orders.findById(placed.order.id);
+    if (current === null) {
+      throw new RepositoryError(`order ${placed.order.id} vanished before its charge`);
+    }
+    if (current.status !== 'placed') {
+      await this.abandonPendingCharge(placed.payment, current);
+      throw new CheckoutOrderNotPayableError(current.id, current.status);
+    }
+    return current;
+  }
+
+  /**
+   * Fails a still-pending charge row for an order that can no longer be
+   * paid for. First-wins: a row another attempt already resolved is left
+   * alone. The order itself is not touched; whatever moved it owns it.
+   */
+  private async abandonPendingCharge(payment: PaymentTransaction, order: Order): Promise<void> {
+    const abandoned = await this.reposFor(this.db).paymentTransactions.completeInitiated(
+      payment.id,
+      {
+        status: 'failed',
+        failedAt: new Date(),
+        failureCode: ORDER_NOT_PAYABLE_FAILURE_CODE,
+        failureReason: `order is ${order.status}; not charged`,
+      },
+    );
+    if (abandoned !== null) {
+      this.logger.warn(
+        `pending checkout charge payment_tx ${payment.id} abandoned: order ${order.id} is ` +
+          `${order.status}; nothing was charged`,
+      );
+    }
+  }
+
+  /**
+   * A concurrent attempt for the same order already resolved the payment
+   * row. Report what it decided instead of what this attempt saw, and never
+   * emit `ORDER_PLACED` (the winner did, if anyone should). If this attempt
+   * holds an accepted Aeropay payment but the winner failed the row closed
+   * as outcome-unknown, that payment is reversed here.
+   */
+  private async resolveLostRace(
+    placed: PlacedOrder,
+    acceptedAeropayPaymentId: string | null,
+  ): Promise<CheckoutResponse> {
+    const repos = this.reposFor(this.db);
+    const [payment, order] = await Promise.all([
+      repos.paymentTransactions.findById(placed.payment.id),
+      repos.orders.findById(placed.order.id),
+    ]);
+    if (payment === null || order === null) {
+      throw new RepositoryError(
+        `order ${placed.order.id} or payment_tx ${placed.payment.id} vanished after a lost race`,
+      );
+    }
+    if (payment.status === 'failed' || payment.status === 'canceled') {
+      if (acceptedAeropayPaymentId !== null && isOutcomeUnknownFailure(payment)) {
+        try {
+          await this.settlement.reverseOutcomeUnknownCharge(acceptedAeropayPaymentId, order.id);
+        } catch (err) {
+          // Not lost: Aeropay's webhooks for this payment run the same
+          // reversal (matched by order_ref) and retry until it succeeds.
+          this.logger.error(
+            `reversal of aeropay payment ${acceptedAeropayPaymentId} for failed order ${order.id} ` +
+              `failed; the payment webhook retries it: ${err instanceof Error ? err.message : 'unknown error'}`,
+          );
+        }
+      }
+      throw paymentFailureError(payment, order.id);
+    }
+    return projectCheckout(order, placed.orderItems, payment, placed.complianceCheck);
   }
 
   /**
@@ -722,12 +846,13 @@ export class CheckoutService {
    * Records an accepted charge: provider ref + status (first-wins), and the
    * placement ledger pair, in one short transaction. A synchronously settled
    * payment is recorded as `authorized` here; the settlement handler then
-   * moves it to `settled` together with the settlement ledger.
+   * moves it to `settled` together with the settlement ledger. `null` when a
+   * concurrent attempt already resolved the row (this one wrote nothing).
    */
   private async recordAcceptedCharge(
     placed: PlacedOrder,
     aeropayPayment: AeropayPayment,
-  ): Promise<PaymentTransaction> {
+  ): Promise<PaymentTransaction | null> {
     const now = new Date();
     const status: PaymentStatus =
       aeropayPayment.status === 'initiated' ? 'initiated' : 'authorized';
@@ -739,17 +864,7 @@ export class CheckoutService {
         ...(status === 'authorized' ? { authorizedAt: now } : {}),
         rawResponse: aeropayRawResponse(aeropayPayment),
       });
-      if (updated === null) {
-        // A concurrent attempt for the same order already recorded it (and
-        // its ledger). Use what it wrote.
-        const current = await scoped.paymentTransactions.findById(placed.payment.id);
-        if (current === null) {
-          throw new RepositoryError(
-            `payment_transactions ${placed.payment.id} vanished while recording the charge`,
-          );
-        }
-        return current;
-      }
+      if (updated === null) return null;
       await this.recordPlacementLedger(scoped, placed.order, now);
       return updated;
     });
@@ -757,10 +872,13 @@ export class CheckoutService {
 
   /**
    * Declined or unknown charge: mark the payment failed, release the promo
-   * redemption, and move the order to `payment_failed` through the
-   * transition chokepoint, atomically. Inventory restock rides on the
-   * `payment_failed` transition event. First-wins on the payment row: if a
-   * concurrent attempt already resolved it, nothing is changed here.
+   * redemption, move the order to `payment_failed` through the transition
+   * chokepoint and put its stock back, atomically. Phase 1 already
+   * decremented the stock, so without the restore every decline would leak
+   * it. The restore goes through the one-shot `order_inventory_restorations`
+   * ledger shared with the order-events in-transition hook, so the two can
+   * never double-restock. First-wins on the payment row: returns `false`
+   * (and changes nothing) if a concurrent attempt already resolved it.
    */
   private async failPayment(
     placed: PlacedOrder,
@@ -770,9 +888,9 @@ export class CheckoutService {
       readonly failureReason: string;
       readonly rawResponse: Record<string, unknown>;
     },
-  ): Promise<void> {
+  ): Promise<boolean> {
     const now = new Date();
-    const deferred = await this.db.transaction(async (tx) => {
+    const result = await this.db.transaction(async (tx) => {
       const scoped = this.reposFor(tx);
       const updated = await scoped.paymentTransactions.completeInitiated(placed.payment.id, {
         status: 'failed',
@@ -782,10 +900,11 @@ export class CheckoutService {
         failureReason: failure.failureReason,
         rawResponse: failure.rawResponse,
       });
-      if (updated === null) return null;
+      if (updated === null) return { won: false, deferred: null };
       await scoped.promoRedemptions.deleteForOrder(placed.order.id);
+      let deferred: OrderTransitionedEvent;
       try {
-        const { deferredEvent } = await this.orderTransitions.transitionWithinTx(
+        ({ deferredEvent: deferred } = await this.orderTransitions.transitionWithinTx(
           {
             orderId: placed.order.id,
             event: 'PAYMENT_FAILED',
@@ -797,35 +916,56 @@ export class CheckoutService {
             },
           },
           tx,
-        );
-        return deferredEvent;
+        ));
       } catch (err) {
         if (
           err instanceof OrderError &&
           (err.code === 'ORDER_INVALID_TRANSITION' || err.code === 'ORDER_TERMINAL_STATE')
         ) {
-          // The order moved on in the moments since phase 1 (e.g. canceled).
-          // The payment is still recorded as failed; the transition's own
-          // savepoint already rolled back.
+          // The order moved on in the moments since phase 1 (e.g. canceled);
+          // whatever moved it owns its stock. The payment is still recorded
+          // as failed; the transition's own savepoint already rolled back.
           this.logger.warn(
             `checkout payment failed for order ${placed.order.id} but it could not move to ` +
               `payment_failed (${err.code}); payment_tx ${placed.payment.id} marked failed`,
           );
-          return null;
+          return { won: true, deferred: null };
         }
         throw err;
       }
+      await this.restoreStock(scoped, placed);
+      return { won: true, deferred };
     });
-    if (deferred !== null) this.orderTransitions.emitDeferred(deferred);
+    if (result.deferred !== null) this.orderTransitions.emitDeferred(result.deferred);
+    return result.won;
+  }
+
+  /**
+   * Puts a `payment_failed` order's stock back. Listing rows are locked in
+   * primary-key order first (the order every multi-listing locker uses), then
+   * the shared ledger restores it at most once.
+   */
+  private async restoreStock(scoped: CheckoutScopedRepos, placed: PlacedOrder): Promise<void> {
+    const listingIds = [...new Set(placed.orderItems.map((item) => item.listingId))];
+    await scoped.listings.findManyByIdsForUpdate(listingIds);
+    await scoped.inventoryRestorations.restoreForOrder(placed.order.id, 'payment_failed');
   }
 
   /**
    * Replays (or resumes) the checkout an `Idempotency-Key` already produced.
-   * The key must be reused for the same checkout: a different address or
-   * tip is a client bug and gets 422.
+   * The key must be reused for the same checkout: a different cart, address
+   * or tip is a client bug and gets 422. A failed checkout replays the same
+   * error class it first produced (402 declined, 502 outcome unknown, 409 not
+   * payable).
    */
-  private async resumeExisting(order: Order, body: CheckoutRequest): Promise<CheckoutResponse> {
+  private async resumeExisting(
+    match: CheckoutIdempotencyMatch,
+    cartId: string,
+    body: CheckoutRequest,
+  ): Promise<CheckoutResponse> {
+    const { order } = match;
     if (
+      match.cartId !== cartId ||
       order.deliveryAddressId !== body.deliveryAddressId ||
       order.driverTipCents !== body.driverTipCents
     ) {
@@ -850,12 +990,15 @@ export class CheckoutService {
     }
     const complianceCheck = parsed.data;
 
-    if (order.status === 'payment_failed' || payment.status === 'failed') {
-      throw new PaymentError('PAYMENT_DECLINED', 'The payment for this checkout failed', {
-        orderId: order.id,
-      });
+    if (payment.status === 'failed' || payment.status === 'canceled') {
+      throw paymentFailureError(payment, order.id);
     }
     if (isChargePending(payment)) {
+      // Never resume a charge for an order that is no longer waiting for one.
+      if (order.status !== 'placed') {
+        await this.abandonPendingCharge(payment, order);
+        throw new CheckoutOrderNotPayableError(order.id, order.status);
+      }
       const paymentMethod = await this.linkedMethodFor(payment);
       return this.collectAeropayPayment(
         { order, orderItems, payment, complianceCheck, paymentMethod },
@@ -1187,8 +1330,35 @@ function isChargePending(payment: PaymentTransaction): boolean {
   return (
     payment.provider === 'aeropay' &&
     payment.status === 'initiated' &&
-    payment.providerRef.startsWith(PENDING_PROVIDER_REF_PREFIX)
+    payment.providerRef.startsWith(CHECKOUT_PENDING_PROVIDER_REF_PREFIX)
   );
+}
+
+function isOutcomeUnknownFailure(payment: PaymentTransaction): boolean {
+  return payment.status === 'failed' && payment.failureCode === CHECKOUT_OUTCOME_UNKNOWN_CODE;
+}
+
+/** The 502 an unknown charge outcome produces, first time and on replay. */
+function chargeOutcomeUnknownError(orderId: string, cause?: unknown): ExternalServiceError {
+  return new ExternalServiceError(
+    'aeropay',
+    'Aeropay createPayment call failed',
+    { orderId },
+    cause,
+  );
+}
+
+/** Maps a failed checkout payment row to the error its checkout produced. */
+function paymentFailureError(payment: PaymentTransaction, orderId: string): DomainError {
+  if (payment.failureCode === CHECKOUT_OUTCOME_UNKNOWN_CODE) {
+    return chargeOutcomeUnknownError(orderId);
+  }
+  if (payment.failureCode === ORDER_NOT_PAYABLE_FAILURE_CODE) {
+    return new CheckoutOrderNotPayableError(orderId, 'not payable');
+  }
+  return new PaymentError('PAYMENT_DECLINED', 'The payment for this checkout failed', {
+    orderId,
+  });
 }
 
 function aeropayRawResponse(payment: AeropayPayment): Record<string, unknown> {

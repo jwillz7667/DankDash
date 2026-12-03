@@ -48,6 +48,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   CartExpiredError,
   CheckoutService,
+  CheckoutOrderNotPayableError,
   type CheckoutOrderTransitions,
   type CheckoutScopedRepos,
   type CheckoutScopedReposFactory,
@@ -67,6 +68,7 @@ import type {
   CartItem,
   CartItemsRepository,
   CartsRepository,
+  CheckoutIdempotencyMatch,
   Database,
   Dispensary,
   DispensariesRepository,
@@ -81,6 +83,8 @@ import type {
   NewPaymentTransaction,
   NewPromoRedemption,
   Order,
+  OrderInventoryRestorationsRepository,
+  OrderStatus,
   OrderEvent,
   OrderEventsRepository,
   OrderItem,
@@ -514,7 +518,10 @@ class FakeOrdersRepo implements Pick<
   /** Set to a function to control which generated short codes are
    *  reported as already-existing. Default: nothing collides. */
   public shortCodeExistsImpl: (code: string) => boolean = () => false;
-  public idempotencyKeys = new Map<string, string>();
+  /** `${userId}:${key}` → the order it created and the cart it consumed. */
+  public idempotencyKeys = new Map<string, { orderId: string; cartId: string }>();
+  /** Runs before each `findById` (lets a test move the order concurrently). */
+  public onFindById: (id: string) => void = () => undefined;
   /** When set, `recordCheckoutIdempotencyKey` throws it (race simulation). */
   public recordKeyThrows: unknown = null;
   /** Runs when `recordKeyThrows` fires (lets a test bind the winner). */
@@ -536,22 +543,40 @@ class FakeOrdersRepo implements Pick<
   }
 
   findById(id: string): Promise<Order | null> {
+    this.onFindById(id);
     return Promise.resolve(this.rows.get(id) ?? null);
   }
 
-  findByCheckoutIdempotencyKey(userId: string, key: string): Promise<Order | null> {
-    const orderId = this.idempotencyKeys.get(`${userId}:${key}`);
-    return Promise.resolve(orderId === undefined ? null : (this.rows.get(orderId) ?? null));
+  findByCheckoutIdempotencyKey(
+    userId: string,
+    key: string,
+  ): Promise<CheckoutIdempotencyMatch | null> {
+    const bound = this.idempotencyKeys.get(`${userId}:${key}`);
+    const order = bound === undefined ? undefined : this.rows.get(bound.orderId);
+    return Promise.resolve(
+      bound === undefined || order === undefined ? null : { order, cartId: bound.cartId },
+    );
   }
 
-  recordCheckoutIdempotencyKey(userId: string, key: string, orderId: string): Promise<void> {
+  /** Moves an order to `status` (simulates another actor's transition). */
+  setStatus(id: string, status: OrderStatus): void {
+    const row = this.rows.get(id);
+    if (row !== undefined) this.rows.set(id, { ...row, status });
+  }
+
+  recordCheckoutIdempotencyKey(
+    userId: string,
+    key: string,
+    orderId: string,
+    cartId: string,
+  ): Promise<void> {
     if (this.recordKeyThrows !== null) {
       const err = this.recordKeyThrows;
       this.recordKeyThrows = null;
       this.onRecordKeyConflict();
       return Promise.reject(err instanceof Error ? err : new TypeError('non-error'));
     }
-    this.idempotencyKeys.set(`${userId}:${key}`, orderId);
+    this.idempotencyKeys.set(`${userId}:${key}`, { orderId, cartId });
     return Promise.resolve();
   }
 
@@ -871,6 +896,36 @@ class FakeAeropayClient implements AeropayClientLike {
   createPayout = (): Promise<never> => Promise.reject(new Error('not used in checkout'));
 }
 
+/** Records one-shot stock restores and applies them to the fake listings. */
+class FakeInventoryRestorations implements Pick<
+  OrderInventoryRestorationsRepository,
+  'restoreForOrder'
+> {
+  public calls: { orderId: string; toStatus: OrderStatus }[] = [];
+  private readonly restored = new Set<string>();
+
+  constructor(
+    private readonly orderItems: FakeOrderItemsRepo,
+    private readonly listings: FakeListingsRepo,
+  ) {}
+
+  restoreForOrder(orderId: string, toStatus: OrderStatus): Promise<boolean> {
+    this.calls.push({ orderId, toStatus });
+    if (this.restored.has(orderId)) return Promise.resolve(false);
+    this.restored.add(orderId);
+    for (const item of this.orderItems.rows.filter((r) => r.orderId === orderId)) {
+      const listing = this.listings.rows.get(item.listingId);
+      if (listing !== undefined) {
+        this.listings.rows.set(listing.id, {
+          ...listing,
+          quantityAvailable: listing.quantityAvailable + item.quantity,
+        });
+      }
+    }
+    return Promise.resolve(true);
+  }
+}
+
 /** Records PAYMENT_FAILED transitions and applies them to the fake orders. */
 class FakeOrderTransitions implements CheckoutOrderTransitions {
   public calls: TransitionRequest[] = [];
@@ -907,6 +962,19 @@ class FakeOrderTransitions implements CheckoutOrderTransitions {
 
 class FakeSettlement implements PaymentSettlementPort {
   public calls: { aeropayPaymentId: string; occurredAt: Date }[] = [];
+  public reversals: { aeropayPaymentId: string; orderId: string }[] = [];
+  public reversalThrows: unknown = null;
+
+  reverseOutcomeUnknownCharge = (aeropayPaymentId: string, orderId: string): Promise<void> => {
+    this.reversals.push({ aeropayPaymentId, orderId });
+    if (this.reversalThrows !== null) {
+      const err = this.reversalThrows;
+      this.reversalThrows = null;
+      return Promise.reject(err instanceof Error ? err : new TypeError('non-error'));
+    }
+    return Promise.resolve();
+  };
+
   public nextThrow: unknown = null;
   constructor(private readonly payments: FakePaymentTransactionsRepo) {}
 
@@ -946,6 +1014,7 @@ interface Rig {
   readonly promoCodes: FakePromoCodesRepo;
   readonly promoRedemptions: FakePromoRedemptionsRepo;
   readonly aeropay: FakeAeropayClient;
+  readonly inventoryRestorations: FakeInventoryRestorations;
 }
 
 function makeRig(options: { readonly paymentsBypassEnabled?: boolean } = {}): Rig {
@@ -965,6 +1034,7 @@ function makeRig(options: { readonly paymentsBypassEnabled?: boolean } = {}): Ri
   const promoCodes = new FakePromoCodesRepo();
   const promoRedemptions = new FakePromoRedemptionsRepo();
   const aeropay = new FakeAeropayClient();
+  const inventoryRestorations = new FakeInventoryRestorations(orderItems, listings);
   let txDepth = 0;
   const fakeDb = {
     transaction: async <T>(fn: (tx: unknown) => Promise<T>): Promise<T> => {
@@ -994,6 +1064,7 @@ function makeRig(options: { readonly paymentsBypassEnabled?: boolean } = {}): Ri
       ledgerEntries,
       promoCodes,
       promoRedemptions,
+      inventoryRestorations,
     }) as unknown as CheckoutScopedRepos;
   const eventEmitter = { emit: vi.fn() } as unknown as EventEmitter2;
   const transitions = new FakeOrderTransitions(orders);
@@ -1027,6 +1098,7 @@ function makeRig(options: { readonly paymentsBypassEnabled?: boolean } = {}): Ri
     promoCodes,
     promoRedemptions,
     aeropay,
+    inventoryRestorations,
   };
 }
 
@@ -2403,7 +2475,10 @@ describe('CheckoutService.checkout — Idempotency-Key (M-4)', () => {
 
   it('binds the key to the order and replays it on retry without a second order or charge', async () => {
     const first = await rig.service.checkout(USER_ID, CART_ID, body, 'key-1');
-    expect(rig.orders.idempotencyKeys.get(`${USER_ID}:key-1`)).toBe(first.order.id);
+    expect(rig.orders.idempotencyKeys.get(`${USER_ID}:key-1`)).toEqual({
+      orderId: first.order.id,
+      cartId: CART_ID,
+    });
 
     const second = await rig.service.checkout(USER_ID, CART_ID, body, 'key-1');
 
@@ -2477,7 +2552,10 @@ describe('CheckoutService.checkout — Idempotency-Key (M-4)', () => {
       constraint_name: 'checkout_idempotency_keys_pkey',
     });
     rig.orders.onRecordKeyConflict = () => {
-      rig.orders.idempotencyKeys.set(`${USER_ID}:key-1`, winner.order.id);
+      rig.orders.idempotencyKeys.set(`${USER_ID}:key-1`, {
+        orderId: winner.order.id,
+        cartId: CART_ID,
+      });
     };
 
     const res = await rig.service.checkout(USER_ID, CART_ID, body, 'key-1');
@@ -2495,7 +2573,10 @@ describe('CheckoutService.checkout — Idempotency-Key (M-4)', () => {
     rig.orders.findByCheckoutIdempotencyKey = (userId, key) => {
       lookups += 1;
       if (lookups === 1) return Promise.resolve(null);
-      rig.orders.idempotencyKeys.set(`${USER_ID}:key-1`, winner.order.id);
+      rig.orders.idempotencyKeys.set(`${USER_ID}:key-1`, {
+        orderId: winner.order.id,
+        cartId: CART_ID,
+      });
       return original(userId, key);
     };
 
@@ -2508,5 +2589,250 @@ describe('CheckoutService.checkout — Idempotency-Key (M-4)', () => {
     await expect(rig.service.checkout(USER_ID, CART_ID, body, 'key-1')).rejects.toBeInstanceOf(
       NotFoundError,
     );
+  });
+});
+
+describe('CheckoutService.checkout — failed charges restore stock (M-4 review)', () => {
+  let rig: Rig;
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(PINNED_NOW);
+    rig = makeRig();
+    seedHappyPath(rig);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const body = { deliveryAddressId: ADDRESS_ID, driverTipCents: 0 } as const;
+
+  it('puts the decremented stock back when the charge is declined', async () => {
+    rig.aeropay.nextStatus = 'failed';
+
+    await expect(rig.service.checkout(USER_ID, CART_ID, body)).rejects.toMatchObject({
+      code: 'PAYMENT_DECLINED',
+    });
+
+    const [order] = [...rig.orders.rows.values()];
+    expect(rig.inventoryRestorations.calls).toEqual([
+      { orderId: order?.id, toStatus: 'payment_failed' },
+    ]);
+    expect(rig.listings.rows.get(LISTING_ID)?.quantityAvailable).toBe(10);
+  });
+
+  it('puts the stock back when the charge outcome stays unknown', async () => {
+    rig.aeropay.throwTimes = 2;
+    rig.aeropay.nextThrow = new Error('ECONNRESET');
+
+    await expect(rig.service.checkout(USER_ID, CART_ID, body)).rejects.toBeInstanceOf(
+      ExternalServiceError,
+    );
+    expect(rig.listings.rows.get(LISTING_ID)?.quantityAvailable).toBe(10);
+  });
+
+  it('leaves stock to whoever moved the order when it can no longer become payment_failed', async () => {
+    rig.aeropay.nextStatus = 'failed';
+    rig.transitions.nextThrow = new OrderError('ORDER_INVALID_TRANSITION', 'already canceled');
+
+    await expect(rig.service.checkout(USER_ID, CART_ID, body)).rejects.toMatchObject({
+      code: 'PAYMENT_DECLINED',
+    });
+    expect(rig.inventoryRestorations.calls).toEqual([]);
+    expect(rig.listings.rows.get(LISTING_ID)?.quantityAvailable).toBe(8);
+  });
+});
+
+describe('CheckoutService.checkout — order no longer payable (M-4 review)', () => {
+  let rig: Rig;
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(PINNED_NOW);
+    rig = makeRig();
+    seedHappyPath(rig);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const body = { deliveryAddressId: ADDRESS_ID, driverTipCents: 300 } as const;
+
+  /** First attempt commits phase 1, then "dies" before recording the charge. */
+  async function placeThenDropCharge(): Promise<string> {
+    const first = await rig.service.checkout(USER_ID, CART_ID, body, 'key-1');
+    const row = rig.paymentTransactions.rows[0];
+    if (row === undefined) throw new TypeError('missing payment row');
+    rig.paymentTransactions.rows[0] = {
+      ...row,
+      status: 'initiated',
+      providerRef: `pending:${row.id}`,
+    };
+    rig.ledgerEntries.rows.length = 0;
+    rig.aeropay.createCalls.length = 0;
+    vi.mocked(rig.eventEmitter.emit).mockClear();
+    return first.order.id;
+  }
+
+  it('does not resume a pending charge for an order canceled in the meantime (409)', async () => {
+    const orderId = await placeThenDropCharge();
+    rig.orders.setStatus(orderId, 'canceled');
+
+    const promise = rig.service.checkout(USER_ID, CART_ID, body, 'key-1');
+    await expect(promise).rejects.toBeInstanceOf(CheckoutOrderNotPayableError);
+    await expect(promise).rejects.toMatchObject({
+      code: 'ORDER_NOT_PAYABLE',
+      statusCode: 409,
+      details: { orderId, status: 'canceled' },
+    });
+
+    expect(rig.aeropay.createCalls).toEqual([]);
+    const [row] = rig.paymentTransactions.rows;
+    expect(row?.status).toBe('failed');
+    expect(row?.failureCode).toBe('ORDER_NOT_PAYABLE');
+    expect(rig.ledgerEntries.rows).toEqual([]);
+    expect(rig.eventEmitter.emit).not.toHaveBeenCalled();
+
+    // A further replay keeps answering 409 and still never charges.
+    await expect(rig.service.checkout(USER_ID, CART_ID, body, 'key-1')).rejects.toMatchObject({
+      code: 'ORDER_NOT_PAYABLE',
+    });
+    expect(rig.aeropay.createCalls).toEqual([]);
+  });
+
+  it('re-reads the order right before charging and skips a canceled one', async () => {
+    // The order is canceled between phase 1 and the charge.
+    rig.orders.onFindById = (id) => rig.orders.setStatus(id, 'canceled');
+
+    await expect(rig.service.checkout(USER_ID, CART_ID, body)).rejects.toMatchObject({
+      code: 'ORDER_NOT_PAYABLE',
+    });
+    expect(rig.aeropay.createCalls).toEqual([]);
+    expect(rig.paymentTransactions.rows[0]?.failureCode).toBe('ORDER_NOT_PAYABLE');
+    expect(rig.eventEmitter.emit).not.toHaveBeenCalled();
+  });
+});
+
+describe('CheckoutService.checkout — concurrent attempts on one order (M-4 review)', () => {
+  let rig: Rig;
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(PINNED_NOW);
+    rig = makeRig();
+    seedHappyPath(rig);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const body = { deliveryAddressId: ADDRESS_ID, driverTipCents: 0 } as const;
+
+  /** Lets a "concurrent attempt" resolve the payment row mid-charge. */
+  function concurrentlyResolve(patch: Partial<PaymentTransaction>): void {
+    const original = rig.aeropay.createPayment;
+    rig.aeropay.createPayment = async (input) => {
+      const result = await original(input);
+      const row = rig.paymentTransactions.rows[0];
+      if (row !== undefined) rig.paymentTransactions.rows[0] = { ...row, ...patch };
+      return result;
+    };
+  }
+
+  it('emits ORDER_PLACED only from the attempt that recorded the charge', async () => {
+    concurrentlyResolve({ status: 'authorized', providerRef: 'pay_test_000001' });
+
+    const res = await rig.service.checkout(USER_ID, CART_ID, body);
+
+    expect(res.paymentIntent.status).toBe('authorized');
+    expect(res.order.status).toBe('placed');
+    expect(rig.eventEmitter.emit).not.toHaveBeenCalled();
+    // The winner wrote the placement ledger; this attempt wrote nothing.
+    expect(rig.ledgerEntries.rows).toEqual([]);
+  });
+
+  it('reports the winner failure and reverses its own accepted charge after an unknown-outcome loss', async () => {
+    concurrentlyResolve({ status: 'failed', failureCode: 'CHARGE_OUTCOME_UNKNOWN' });
+    rig.aeropay.nextStatus = 'authorized';
+
+    const promise = rig.service.checkout(USER_ID, CART_ID, body);
+    await expect(promise).rejects.toBeInstanceOf(ExternalServiceError);
+    await expect(promise).rejects.toMatchObject({ statusCode: 502 });
+
+    const [order] = [...rig.orders.rows.values()];
+    expect(rig.settlement.reversals).toEqual([
+      { aeropayPaymentId: 'pay_test_000001', orderId: order?.id },
+    ]);
+    expect(rig.eventEmitter.emit).not.toHaveBeenCalled();
+    expect(rig.ledgerEntries.rows).toEqual([]);
+  });
+
+  it('still answers 502 when that reversal fails (the webhook retries it)', async () => {
+    concurrentlyResolve({ status: 'failed', failureCode: 'CHARGE_OUTCOME_UNKNOWN' });
+    rig.aeropay.nextStatus = 'authorized';
+    rig.settlement.reversalThrows = new ExternalServiceError('aeropay', 'down');
+
+    await expect(rig.service.checkout(USER_ID, CART_ID, body)).rejects.toMatchObject({
+      statusCode: 502,
+    });
+    expect(rig.settlement.reversals).toHaveLength(1);
+  });
+
+  it('maps a winner decline to 402 without reversing anything', async () => {
+    concurrentlyResolve({ status: 'failed', failureCode: 'aeropay_failed' });
+    rig.aeropay.nextStatus = 'authorized';
+
+    await expect(rig.service.checkout(USER_ID, CART_ID, body)).rejects.toMatchObject({
+      code: 'PAYMENT_DECLINED',
+      statusCode: 402,
+    });
+    expect(rig.settlement.reversals).toEqual([]);
+  });
+
+  it('returns the accepted payment when this attempt saw a decline but the winner recorded success', async () => {
+    concurrentlyResolve({ status: 'authorized', providerRef: 'pay_test_000001' });
+    rig.aeropay.nextStatus = 'failed';
+
+    const res = await rig.service.checkout(USER_ID, CART_ID, body);
+
+    expect(res.paymentIntent.status).toBe('authorized');
+    expect(rig.transitions.calls).toEqual([]);
+    expect(rig.inventoryRestorations.calls).toEqual([]);
+  });
+});
+
+describe('CheckoutService.checkout — Idempotency-Key replay shapes (M-4 review)', () => {
+  let rig: Rig;
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(PINNED_NOW);
+    rig = makeRig();
+    seedHappyPath(rig);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const body = { deliveryAddressId: ADDRESS_ID, driverTipCents: 300 } as const;
+
+  it('replays an unknown charge outcome as the same 502, not a 402', async () => {
+    rig.aeropay.throwTimes = 2;
+    rig.aeropay.nextThrow = new Error('ECONNRESET');
+    const first = rig.service.checkout(USER_ID, CART_ID, body, 'key-1');
+    await expect(first).rejects.toMatchObject({ statusCode: 502 });
+
+    const replay = rig.service.checkout(USER_ID, CART_ID, body, 'key-1');
+    await expect(replay).rejects.toBeInstanceOf(ExternalServiceError);
+    await expect(replay).rejects.toMatchObject({
+      statusCode: 502,
+      details: { service: 'aeropay' },
+    });
+    expect(rig.aeropay.createCalls).toHaveLength(2);
+  });
+
+  it('refuses a key replayed against a different cart (422)', async () => {
+    await rig.service.checkout(USER_ID, CART_ID, body, 'key-1');
+
+    await expect(
+      rig.service.checkout(USER_ID, '01935f3d-0000-7000-8000-0000000000c2', body, 'key-1'),
+    ).rejects.toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED', statusCode: 422 });
+    expect(rig.orders.rows.size).toBe(1);
   });
 });

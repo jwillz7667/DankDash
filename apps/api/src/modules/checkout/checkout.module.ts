@@ -24,6 +24,7 @@ import {
   DispensaryListingsRepository,
   LedgerEntriesRepository,
   OrderEventsRepository,
+  OrderInventoryRestorationsRepository,
   OrderItemsRepository,
   OrdersRepository,
   PaymentMethodsRepository,
@@ -74,6 +75,7 @@ export function createCheckoutScopedRepos(scopedDb: Database): CheckoutScopedRep
     ledgerEntries: new LedgerEntriesRepository(scopedDb),
     promoCodes: new PromoCodesRepository(scopedDb),
     promoRedemptions: new PromoRedemptionsRepository(scopedDb),
+    inventoryRestorations: new OrderInventoryRestorationsRepository(scopedDb),
   };
 }
 

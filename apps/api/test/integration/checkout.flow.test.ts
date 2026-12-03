@@ -30,6 +30,7 @@ import {
   type AeropayPayment,
   type AeropayPaymentStatus,
   type CreatePaymentInput,
+  type RefundPaymentInput,
 } from '@dankdash/aeropay';
 import { stableUuid, type Database } from '@dankdash/db';
 import { EventEmitter2 } from '@nestjs/event-emitter';
@@ -85,6 +86,15 @@ class FakeAeropayClient implements AeropayClientLike {
   /** Runs at the start of every createPayment (observation hook). */
   public onCreate: (() => Promise<void>) | null = null;
   public readonly observed: { status: string; provider_ref: string }[] = [];
+  /**
+   * Transport failure AFTER Aeropay created the payment (a response lost on
+   * the way back): every createPayment creates/coalesces, then throws.
+   */
+  public createThenThrow = false;
+  /** Payments Aeropay holds, by id (what getPayment answers). */
+  public readonly payments = new Map<string, AeropayPayment>();
+  public readonly cancelCalls: string[] = [];
+  public readonly refundCalls: RefundPaymentInput[] = [];
   /** Aeropay coalesces requests that share an idempotency key. */
   private readonly byKey = new Map<string, string>();
   private idSeq = 1;
@@ -96,6 +106,10 @@ class FakeAeropayClient implements AeropayClientLike {
     this.nextThrow = null;
     this.throwTimes = 1;
     this.onCreate = null;
+    this.createThenThrow = false;
+    this.payments.clear();
+    this.cancelCalls.length = 0;
+    this.refundCalls.length = 0;
   }
 
   createPayment = async (input: CreatePaymentInput): Promise<AeropayPayment> => {
@@ -113,7 +127,7 @@ class FakeAeropayClient implements AeropayClientLike {
     const id =
       this.byKey.get(input.idempotencyKey) ?? `pay_test_${String(this.idSeq++).padStart(6, '0')}`;
     this.byKey.set(input.idempotencyKey, id);
-    return {
+    const payment: AeropayPayment = {
       id,
       status: this.nextStatus,
       amountCents: input.amountCents,
@@ -122,6 +136,9 @@ class FakeAeropayClient implements AeropayClientLike {
       orderRef: input.orderRef,
       createdAt: new Date(),
     };
+    this.payments.set(id, payment);
+    if (this.createThenThrow) throw new Error('ETIMEDOUT reading Aeropay response');
+    return payment;
   };
 
   // Webhook + payment-method paths aren't exercised by /v1/carts/:id/checkout
@@ -131,12 +148,32 @@ class FakeAeropayClient implements AeropayClientLike {
     Promise.reject(new Error('FakeAeropayClient.linkBankAccount: not used in checkout flow'));
   getBankAccount = (): Promise<never> =>
     Promise.reject(new Error('FakeAeropayClient.getBankAccount: not used in checkout flow'));
-  getPayment = (): Promise<never> =>
-    Promise.reject(new Error('FakeAeropayClient.getPayment: not used in checkout flow'));
-  cancelPayment = (): Promise<never> =>
-    Promise.reject(new Error('FakeAeropayClient.cancelPayment: not used in checkout flow'));
-  refundPayment = (): Promise<never> =>
-    Promise.reject(new Error('FakeAeropayClient.refundPayment: not used in checkout flow'));
+  // getPayment / cancelPayment / refundPayment back the reversal of a
+  // payment created for a checkout that was failed closed (M-4).
+  getPayment = (id: string): Promise<AeropayPayment> => {
+    const payment = this.payments.get(id);
+    return payment === undefined
+      ? Promise.reject(new Error(`FakeAeropayClient.getPayment: unknown ${id}`))
+      : Promise.resolve(payment);
+  };
+  cancelPayment = (id: string): Promise<AeropayPayment> => {
+    this.cancelCalls.push(id);
+    return this.setStatus(id, 'canceled');
+  };
+  refundPayment = (input: RefundPaymentInput): Promise<AeropayPayment> => {
+    this.refundCalls.push(input);
+    return this.setStatus(input.paymentId, 'refunded');
+  };
+  /** Moves an upstream payment (e.g. to `settled`, as ACH would). */
+  setStatus(id: string, status: AeropayPaymentStatus): Promise<AeropayPayment> {
+    const payment = this.payments.get(id);
+    if (payment === undefined) {
+      return Promise.reject(new Error(`FakeAeropayClient: unknown payment ${id}`));
+    }
+    const next = { ...payment, status };
+    this.payments.set(id, next);
+    return Promise.resolve(next);
+  }
   createPayout = (): Promise<never> =>
     Promise.reject(new Error('FakeAeropayClient.createPayout: not used in checkout flow'));
 }
@@ -789,6 +826,83 @@ describe('/v1/carts/:id/checkout — audit remediation (H-2, H-3, L-17, M-4, M-5
       [SEED_IDS.user.customer1],
     );
     expect(order?.status).toBe('payment_failed');
+  });
+
+  it('M-4: a declined charge puts the reserved stock back', async () => {
+    const token = aliceToken();
+    const before = await readListingQuantity(MPLS_NORTHERN_LIGHTS_LISTING_ID);
+    const cart = await buildCart(app, token, [
+      { listingId: MPLS_NORTHERN_LIGHTS_LISTING_ID, quantity: 2 },
+    ]);
+    aeropay.nextStatus = 'failed';
+
+    const resp = await checkoutReq(token, cart.id);
+    expect(resp.statusCode, resp.body).toBe(402);
+    const orderId = resp.json<ErrorBody & { error: { details: { orderId: string } } }>().error
+      .details.orderId;
+
+    expect(await readListingQuantity(MPLS_NORTHERN_LIGHTS_LISTING_ID)).toBe(before);
+    expect(await countRows('order_inventory_restorations', `order_id = $1`, [orderId])).toBe(1);
+  });
+
+  it('M-4: an unknown outcome restores stock, replays as 502, and a late settle is refunded', async () => {
+    const token = aliceToken();
+    const before = await readListingQuantity(MPLS_NORTHERN_LIGHTS_LISTING_ID);
+    const cart = await buildCart(app, token, [
+      { listingId: MPLS_NORTHERN_LIGHTS_LISTING_ID, quantity: 1 },
+    ]);
+    // Aeropay creates the payment, but every response is lost in transit.
+    aeropay.createThenThrow = true;
+    const headers = { 'idempotency-key': 'unknown-outcome-1' };
+
+    const first = await checkoutReq(token, cart.id, headers);
+    expect(first.statusCode, first.body).toBe(502);
+    const [order] = await getPool().sql.unsafe<{ id: string; status: string }[]>(
+      `SELECT id, status FROM orders WHERE user_id = $1`,
+      [SEED_IDS.user.customer1],
+    );
+    expect(order?.status).toBe('payment_failed');
+    expect(await readListingQuantity(MPLS_NORTHERN_LIGHTS_LISTING_ID)).toBe(before);
+
+    const replay = await checkoutReq(token, cart.id, headers);
+    expect(replay.statusCode, replay.body).toBe(502);
+
+    // The money did move: Aeropay settles the payment and says so.
+    const [created] = [...aeropay.payments.values()];
+    if (created === undefined || order === undefined) throw new TypeError('no payment created');
+    await aeropay.setStatus(created.id, 'settled');
+    await app.get(PaymentMethodsService).applyWebhook({
+      type: 'payment.settled',
+      eventId: 'evt_late_settle',
+      objectId: created.id,
+      occurredAt: new Date(),
+      raw: { data: { object: { id: created.id, order_ref: order.id } } },
+    });
+
+    expect(aeropay.refundCalls).toEqual([
+      expect.objectContaining({ paymentId: created.id, amountCents: created.amountCents }),
+    ]);
+    const [row] = await fetchPaymentTransactionsForOrder(order.id);
+    expect(row?.provider_ref).toBe(created.id);
+    expect(row?.status).toBe('refunded');
+    expect(await fetchOrderStatus(order.id)).toBe('payment_failed');
+    expect(await fetchLedgerForOrder(order.id)).toHaveLength(0);
+  });
+
+  it('M-4: an Idempotency-Key replayed against a different cart is 422', async () => {
+    const token = aliceToken();
+    const cart = await buildCart(app, token, [
+      { listingId: MPLS_NORTHERN_LIGHTS_LISTING_ID, quantity: 1 },
+    ]);
+    const headers = { 'idempotency-key': 'cart-bound-key' };
+    expect((await checkoutReq(token, cart.id, headers)).statusCode).toBe(201);
+    const other = await buildCart(app, token, [
+      { listingId: MPLS_NORTHERN_LIGHTS_LISTING_ID, quantity: 1 },
+    ]);
+
+    const reused = await checkoutReq(token, other.id, headers);
+    expect(reused.statusCode, reused.body).toBe(422);
+    expect(reused.json<ErrorBody>().error.code).toBe('IDEMPOTENCY_KEY_REUSED');
   });
 
   it('M-4: an Idempotency-Key retry returns the same order and never charges twice', async () => {
