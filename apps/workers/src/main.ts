@@ -29,7 +29,7 @@
 /* eslint-disable import/order -- tracing must be imported before any other module that OTel auto-instruments (pg, undici, etc.). */
 import { workersOtelHandle } from './tracing.js';
 import { AeropayAuth, AeropayClient, HttpClient, createUndiciDispatcher } from '@dankdash/aeropay';
-import { createLogger, loadEnv } from '@dankdash/config';
+import { apnsBundleIdsByAppVariant, createLogger, loadEnv } from '@dankdash/config';
 import {
   DispatchOffersRepository,
   DispensariesRepository,
@@ -223,7 +223,9 @@ async function main(): Promise<void> {
   });
   const notificationDispatcher = new NotificationDispatcher({
     config: {
-      apnsBundleIdByAppVariant: { consumer: env.APNS_BUNDLE_ID, driver: env.APNS_BUNDLE_ID },
+      // Driver offers go under the driver app's topic; a shared topic makes
+      // APNs reject every driver token (DeviceTokenNotForTopic).
+      apnsBundleIdByAppVariant: apnsBundleIdsByAppVariant(env),
       dedupeTtlSeconds: 24 * 60 * 60,
     },
     dedupe: new RedisDedupeStore(notificationRedis),

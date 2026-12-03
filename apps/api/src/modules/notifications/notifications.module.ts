@@ -26,6 +26,7 @@
  * AuthModule is imported so the controller's `RolesGuard` resolves the
  * same `RolesReflector` the global JwtAuthGuard already populated.
  */
+import { apnsBundleIdsByAppVariant } from '@dankdash/config';
 import {
   DispensariesRepository,
   DispensaryStaffRepository,
@@ -242,10 +243,12 @@ const dispatcherProvider: FactoryProvider<NotificationDispatcher> = {
   ): NotificationDispatcher =>
     new NotificationDispatcher({
       config: {
-        apnsBundleIdByAppVariant: {
-          consumer: config.getOrThrow<string>('APNS_BUNDLE_ID'),
-          driver: config.getOrThrow<string>('APNS_BUNDLE_ID'),
-        },
+        // Each app variant has its own APNs topic: driver tokens pushed under
+        // the consumer bundle are rejected with DeviceTokenNotForTopic.
+        apnsBundleIdByAppVariant: apnsBundleIdsByAppVariant({
+          APNS_BUNDLE_ID: config.getOrThrow<string>('APNS_BUNDLE_ID'),
+          APNS_DRIVER_BUNDLE_ID: config.getOrThrow<string>('APNS_DRIVER_BUNDLE_ID'),
+        }),
         dedupeTtlSeconds: DEDUP_TTL_SECONDS,
       },
       dedupe,

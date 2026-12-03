@@ -106,6 +106,7 @@ const FORCED: Record<string, string> = {
   APNS_KEY_ID: 'test',
   APNS_TEAM_ID: 'test',
   APNS_BUNDLE_ID: 'com.dankdash.test',
+  APNS_DRIVER_BUNDLE_ID: 'com.dankdash.driver.test',
   APNS_PRIVATE_KEY_BASE64: Buffer.from(
     apnsPrivateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
   ).toString('base64'),
