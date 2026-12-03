@@ -252,6 +252,12 @@ export class CartService {
    * to a delete here so the DB's `quantity > 0` CHECK is never violated.
    * Item-not-in-cart returns 404 (the item id either does not exist or
    * belongs to a different cart — same response shape).
+   *
+   * Raising a quantity applies the same gates as adding a line (store
+   * accepting orders, listing and product still sellable, audit H-3), so the
+   * cart surface never lets a customer buy more of something they could no
+   * longer add. Lowering a quantity or removing a line is always allowed, so
+   * a customer can trim a cart whose store has since closed.
    */
   async patchItem(
     userId: string,
@@ -263,8 +269,12 @@ export class CartService {
       const scoped = this.reposFor(tx);
       const cart = await this.requireCart(scoped, cartId, userId);
       const itemsBefore = await scoped.items.listForCart(cart.id);
-      if (!itemsBefore.some((row) => row.id === itemId)) {
+      const line = itemsBefore.find((row) => row.id === itemId);
+      if (line === undefined) {
         throw new NotFoundError('CartItem', itemId);
+      }
+      if (body.quantity > line.quantity) {
+        await this.assertLineStillSellable(scoped, cart, line);
       }
       await scoped.items.setQuantity(itemId, body.quantity);
       const touched = await scoped.carts.touch(cart.id);
@@ -594,6 +604,34 @@ export class CartService {
         servingCount: product.servingCount,
       } satisfies CartLine;
     });
+  }
+
+  /** The add-time gates, for a quantity increase on an existing line. */
+  private async assertLineStillSellable(
+    scoped: CartScopedRepos,
+    cart: Cart,
+    line: CartItem,
+  ): Promise<void> {
+    const [dispensary, listing] = await Promise.all([
+      scoped.dispensaries.findById(cart.dispensaryId),
+      scoped.listings.findById(line.listingId),
+    ]);
+    if (dispensary === null) {
+      throw new RepositoryError(`dispensary ${cart.dispensaryId} not found during cart patch`);
+    }
+    if (listing === null) {
+      throw new RepositoryError(
+        `cart item ${line.id} references missing listing ${line.listingId}`,
+      );
+    }
+    const product = await scoped.products.findById(listing.productId);
+    if (product === null) {
+      throw new RepositoryError(
+        `listing ${listing.id} references missing product ${listing.productId}`,
+      );
+    }
+    assertDispensaryAcceptingOrders(dispensary);
+    assertLinesSellable(cart.dispensaryId, [{ listing, product }]);
   }
 
   private async requireCart(

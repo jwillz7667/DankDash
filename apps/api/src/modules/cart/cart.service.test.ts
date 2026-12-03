@@ -932,6 +932,9 @@ describe('CartService.patchItem', () => {
   beforeEach(() => {
     rig = makeRig();
     rig.carts.seed(makeCart());
+    rig.listings.seed(makeListing());
+    rig.dispensaries.seed(makeDispensary());
+    rig.products.seed(makeProduct());
     rig.items.seed({
       id: ITEM_ID,
       cartId: CART_ID,
@@ -977,6 +980,48 @@ describe('CartService.patchItem', () => {
     await expect(
       rig.service.patchItem(USER_ID, CART_ID, ITEM_ID, { quantity: 1 }),
     ).rejects.toBeInstanceOf(NotFoundError);
+  });
+
+  it('rejects raising a quantity once the store stopped accepting orders (H-3)', async () => {
+    rig.dispensaries.seed(makeDispensary({ isAcceptingOrders: false }));
+
+    await expect(
+      rig.service.patchItem(USER_ID, CART_ID, ITEM_ID, { quantity: 3 }),
+    ).rejects.toMatchObject({ code: 'DISPENSARY_NOT_ACCEPTING_ORDERS', statusCode: 409 });
+    expect(rig.items.rows.get(ITEM_ID)?.quantity).toBe(2);
+  });
+
+  it('rejects raising a quantity of a recalled product (H-3)', async () => {
+    rig.products.seed(makeProduct({ isActive: false }));
+
+    await expect(
+      rig.service.patchItem(USER_ID, CART_ID, ITEM_ID, { quantity: 3 }),
+    ).rejects.toMatchObject({ code: 'PRODUCT_UNAVAILABLE', statusCode: 409 });
+  });
+
+  it('rejects raising a quantity of a delisted listing (H-3)', async () => {
+    rig.listings.seed(makeListing({ isActive: false }));
+
+    await expect(
+      rig.service.patchItem(USER_ID, CART_ID, ITEM_ID, { quantity: 3 }),
+    ).rejects.toMatchObject({ code: 'LISTING_UNAVAILABLE', statusCode: 409 });
+  });
+
+  it('still lets the customer lower a quantity or remove a line at a closed store', async () => {
+    rig.dispensaries.seed(makeDispensary({ status: 'paused' }));
+    rig.products.seed(makeProduct({ isActive: false }));
+
+    const lowered = await rig.service.patchItem(USER_ID, CART_ID, ITEM_ID, { quantity: 1 });
+    expect(lowered.items[0]?.quantity).toBe(1);
+    const removed = await rig.service.patchItem(USER_ID, CART_ID, ITEM_ID, { quantity: 0 });
+    expect(removed.items).toHaveLength(0);
+  });
+
+  it('surfaces a dangling listing on a quantity increase as RepositoryError', async () => {
+    rig.listings.rows.clear();
+    await expect(
+      rig.service.patchItem(USER_ID, CART_ID, ITEM_ID, { quantity: 3 }),
+    ).rejects.toBeInstanceOf(RepositoryError);
   });
 });
 
