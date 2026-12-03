@@ -129,8 +129,18 @@ hasher })` from `@dankdash/db` at boot (the API's `EncryptionModule` and workers
   `DOCUMENT_HASH_CONTEXT`.
 - `UsersRepository.findById` etc. now throw on a ciphertext that fails authentication instead of
   returning the row; there is no silent null.
+- Read precedence during the transition: a non-null legacy plaintext column wins over the sealed
+  value (only a pre-backfill row or an old-version instance can hold plaintext after 0034, so it is
+  the newer value). The `encrypt-restricted` backfill applies the same rule.
 
 ## Logging (owner: data-protection)
+
+- L-16 is split. data-protection fixed the Sentry scrubbing and pino redaction depth. The upload
+  size half ("upload size limit client-side only", `packages/storage/src/r2.ts`) is **not** fixed
+  by data-protection: the signed-length presigned PUT primitive belongs to `packages/storage` and
+  is being added by driver-lifecycle for driver documents (see "Driver documents"). Adopting it
+  for vendor image uploads (catalog, listings and settings upload services, plus the portal
+  client sending `contentLength`) is open and owned by the storage package.
 
 - Nest `Logger` instances in the API now write through pino (`NestPinoLogger`), so pino redaction
   applies. Both call shapes work: `logger.warn({ fields }, 'message')` and
