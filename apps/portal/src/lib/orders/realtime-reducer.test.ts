@@ -183,4 +183,71 @@ describe('applyOrderStatusChanged', () => {
     expect(next).toHaveLength(1);
     expect(next[0]?.status).toBe('awaiting_driver');
   });
+
+  it('ignores an event older than the row it would patch (out-of-order delivery)', () => {
+    const state = [
+      order({ id: 'o-1', status: 'prepping', statusChangedAt: '2026-05-19T12:03:00.000Z' }),
+    ];
+    const next = applyOrderStatusChanged(
+      state,
+      statusChangePayload({
+        orderId: 'o-1',
+        toStatus: 'accepted',
+        changedAt: '2026-05-19T12:01:00.000Z',
+      }),
+    );
+
+    expect(next).toBe(state);
+  });
+
+  it('does not let a stale terminal event remove a row that moved on', () => {
+    const state = [
+      order({ id: 'o-1', status: 'prepping', statusChangedAt: '2026-05-19T12:03:00.000Z' }),
+    ];
+    const next = applyOrderStatusChanged(
+      state,
+      statusChangePayload({
+        orderId: 'o-1',
+        toStatus: 'canceled',
+        changedAt: '2026-05-19T12:02:00.000Z',
+      }),
+    );
+
+    expect(next).toBe(state);
+  });
+
+  it('applies an event stamped at the same instant as the row', () => {
+    const state = [
+      order({ id: 'o-1', status: 'accepted', statusChangedAt: '2026-05-19T12:01:00.000Z' }),
+    ];
+    const next = applyOrderStatusChanged(
+      state,
+      statusChangePayload({
+        orderId: 'o-1',
+        fromStatus: 'accepted',
+        toStatus: 'prepping',
+        changedAt: '2026-05-19T12:01:00.000Z',
+      }),
+    );
+
+    expect(next[0]?.status).toBe('prepping');
+  });
+
+  it('falls back to arrival order when either timestamp is unparseable', () => {
+    const badRow = [order({ id: 'o-1', status: 'placed', statusChangedAt: 'not-a-date' })];
+    expect(
+      applyOrderStatusChanged(badRow, statusChangePayload({ orderId: 'o-1' }))[0]?.status,
+    ).toBe('accepted');
+
+    const goodRow = [
+      order({ id: 'o-1', status: 'placed', statusChangedAt: '2026-05-19T12:03:00.000Z' }),
+    ];
+    const next = applyOrderStatusChanged(
+      goodRow,
+      statusChangePayload({ orderId: 'o-1', changedAt: '' }),
+    );
+    expect(next[0]?.status).toBe('accepted');
+    // An unparseable event timestamp must not overwrite a good one.
+    expect(next[0]?.statusChangedAt).toBe('2026-05-19T12:03:00.000Z');
+  });
 });

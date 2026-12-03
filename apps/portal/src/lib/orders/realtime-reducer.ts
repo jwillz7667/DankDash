@@ -99,6 +99,19 @@ export function applyOrderCreated(
  *   - If `toStatus` doesn't narrow to a known `OrderStatus`, the row
  *     is removed defensively — a payload that bypasses the type guard
  *     would otherwise leak into `bucketByColumn` and break rendering.
+ *
+ * Ordering:
+ *
+ *   - Socket.io does not guarantee that two transitions of one order
+ *     arrive in the order they committed (reconnect redelivery, the
+ *     outbox drainer racing the API emit). An event whose `changedAt`
+ *     is strictly older than the row's `statusChangedAt` is stale and
+ *     the state is returned unchanged, including for terminal events,
+ *     so a late `canceled` cannot remove a row that has moved on.
+ *   - Equal instants are applied (two transitions can share a
+ *     millisecond). When either timestamp does not parse, ordering
+ *     cannot be judged and the event is applied by arrival; the row
+ *     keeps its old `statusChangedAt` if only the event's is bad.
  */
 export function applyOrderStatusChanged(
   state: readonly VendorQueueOrderSummary[],
@@ -106,18 +119,27 @@ export function applyOrderStatusChanged(
 ): readonly VendorQueueOrderSummary[] {
   const index = state.findIndex((order) => order.id === payload.orderId);
   if (index < 0) return state;
+  const current = state[index];
+  if (current === undefined) return state;
+
+  const eventAt = Date.parse(payload.changedAt);
+  const rowAt = Date.parse(current.statusChangedAt);
+  if (Number.isFinite(eventAt) && Number.isFinite(rowAt) && eventAt < rowAt) {
+    return state;
+  }
 
   const status = asOrderStatus(payload.toStatus);
   if (status === null || columnKeyForStatus(status) === undefined) {
     return state.filter((_, i) => i !== index);
   }
 
-  const current = state[index];
-  if (current === undefined) return state;
   const next: VendorQueueOrderSummary = {
     ...current,
     status,
-    statusChangedAt: payload.changedAt,
+    statusChangedAt:
+      Number.isFinite(eventAt) || !Number.isFinite(rowAt)
+        ? payload.changedAt
+        : current.statusChangedAt,
   };
   return [...state.slice(0, index), next, ...state.slice(index + 1)];
 }
