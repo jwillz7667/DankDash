@@ -8,6 +8,7 @@
  * production and test must agree.
  */
 import { createHmac } from 'node:crypto';
+import { MN_MINIMUM_AGE_YEARS } from '@dankdash/compliance';
 import { KycError } from '@dankdash/types';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -502,5 +503,53 @@ describe('PersonaService.handleWebhook — payload parsing + dispatch', () => {
       expect((err as KycError).code).toBe('KYC_AGE_UNDER_MINIMUM');
       expect(((err as KycError).details as { age: number }).age).toBe(20);
     }
+  });
+
+  describe('age is judged on the America/Chicago calendar (audit M-11)', () => {
+    function handleAt(now: Date, birthdate: string): WebhookOutcome {
+      const { service } = makeService({ clock: (): Date => now });
+      const body = inquiryEvent('inquiry.completed', { referenceId: 'user_a', birthdate });
+      return service.handleWebhook(body, signWebhook(body, Math.floor(now.getTime() / 1000)));
+    }
+
+    it('rejects at 22:00 Chicago the evening before the 21st birthday (already the birthday in UTC)', () => {
+      // 2026-05-19T03:00Z = 2026-05-18 22:00 CDT; born 2005-05-19.
+      try {
+        handleAt(new Date('2026-05-19T03:00:00.000Z'), '2005-05-19');
+        expect.unreachable();
+      } catch (err) {
+        expect((err as KycError).code).toBe('KYC_AGE_UNDER_MINIMUM');
+        expect(((err as KycError).details as { age: number }).age).toBe(20);
+      }
+    });
+
+    it('accepts from 00:00 Chicago on the 21st birthday', () => {
+      // 2026-05-19T05:00Z = 2026-05-19 00:00 CDT.
+      expect(handleAt(new Date('2026-05-19T05:00:00.000Z'), '2005-05-19').type).toBe(
+        'kyc.completed',
+      );
+    });
+
+    it('treats a Feb 29 birthday as reached on Mar 1 in a non-leap year', () => {
+      // Born 2004-02-29; 21st birthday falls in 2025 (non-leap) → Mar 1.
+      expect(() => handleAt(new Date('2025-02-28T18:00:00.000Z'), '2004-02-29')).toThrow(KycError);
+      expect(handleAt(new Date('2025-03-01T18:00:00.000Z'), '2004-02-29').type).toBe(
+        'kyc.completed',
+      );
+    });
+
+    it('fails closed with KYC_DOB_MISSING on an impossible date, without echoing the DOB', () => {
+      try {
+        handleAt(FIXED_NOW, '2001-02-30');
+        expect.unreachable();
+      } catch (err) {
+        expect((err as KycError).code).toBe('KYC_DOB_MISSING');
+        expect((err as KycError).message).not.toContain('2001-02-30');
+      }
+    });
+
+    it('uses the statutory minimum from @dankdash/compliance', () => {
+      expect(MIN_AGE_YEARS).toBe(MN_MINIMUM_AGE_YEARS);
+    });
   });
 });
