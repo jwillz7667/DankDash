@@ -1,5 +1,5 @@
 import { RepositoryError } from '@dankdash/types';
-import { and, desc, eq, exists, inArray, isNull, sql, type SQL } from 'drizzle-orm';
+import { and, asc, desc, eq, exists, inArray, isNull, sql, type SQL } from 'drizzle-orm';
 import {
   dispensaryListings,
   productCategories,
@@ -787,8 +787,11 @@ export class DispensaryListingsRepository extends BaseRepository {
    * primary defense against a "two carts, both pass the inventory check,
    * both decrement, total goes negative" race.
    *
-   * MUST be called inside a transaction. Returned order is unspecified —
-   * callers join back to their cart-line list by id, not by position.
+   * MUST be called inside a transaction. Rows are locked (and returned) in
+   * primary-key order: every multi-listing locker (this method and the
+   * order inventory restore in `orders.repo.ts`) takes listing locks in
+   * `ORDER BY id`, so two of them over overlapping listings queue instead
+   * of deadlocking. Callers still join back to their cart lines by id.
    */
   async findManyByIdsForUpdate(ids: readonly string[]): Promise<readonly DispensaryListing[]> {
     if (ids.length === 0) return [];
@@ -796,6 +799,7 @@ export class DispensaryListingsRepository extends BaseRepository {
       .select()
       .from(dispensaryListings)
       .where(inArray(dispensaryListings.id, ids))
+      .orderBy(asc(dispensaryListings.id))
       .for('update');
   }
 

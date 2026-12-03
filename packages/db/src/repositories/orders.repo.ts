@@ -36,6 +36,12 @@ export const CHECKOUT_IDEMPOTENCY_KEY_CONSTRAINT = 'checkout_idempotency_keys_pk
  */
 export const SHORT_CODE_MAX_ATTEMPTS = 8;
 
+/** What a checkout `Idempotency-Key` resolved to: its order and its cart. */
+export interface CheckoutIdempotencyMatch {
+  readonly order: Order;
+  readonly cartId: string;
+}
+
 /**
  * Vendor-portal queue projection — an order row enriched with the
  * customer's display name (joined off `users`) and a `COUNT(*)` of
@@ -273,11 +279,15 @@ export class OrdersRepository extends BaseRepository {
 
   /**
    * Customer-scoped lookup of the order a checkout `Idempotency-Key` already
-   * produced. `null` when this user has never used the key.
+   * produced, with the cart that checkout consumed. `null` when this user has
+   * never used the key.
    */
-  async findByCheckoutIdempotencyKey(userId: string, key: string): Promise<Order | null> {
+  async findByCheckoutIdempotencyKey(
+    userId: string,
+    key: string,
+  ): Promise<CheckoutIdempotencyMatch | null> {
     const [row] = await this.db
-      .select({ order: orders })
+      .select({ order: orders, cartId: checkoutIdempotencyKeys.cartId })
       .from(checkoutIdempotencyKeys)
       .innerJoin(orders, eq(orders.id, checkoutIdempotencyKeys.orderId))
       .where(
@@ -287,18 +297,25 @@ export class OrdersRepository extends BaseRepository {
         ),
       )
       .limit(1);
-    return row?.order ?? null;
+    return row ?? null;
   }
 
   /**
-   * Binds a checkout `Idempotency-Key` to the order it created. Call inside
-   * the checkout transaction, right after the order INSERT. A concurrent
-   * checkout that already claimed the key makes this throw a unique violation
-   * on {@link CHECKOUT_IDEMPOTENCY_KEY_CONSTRAINT}; the caller rolls back and
-   * resolves the key to the winner's order instead.
+   * Binds a checkout `Idempotency-Key` to the order it created and the cart
+   * it consumed. Call inside the checkout transaction, right after the order
+   * INSERT. A concurrent checkout that already claimed the key makes this
+   * throw a unique violation on {@link CHECKOUT_IDEMPOTENCY_KEY_CONSTRAINT};
+   * the caller rolls back and resolves the key to the winner's order instead.
    */
-  async recordCheckoutIdempotencyKey(userId: string, key: string, orderId: string): Promise<void> {
-    await this.db.insert(checkoutIdempotencyKeys).values({ userId, idempotencyKey: key, orderId });
+  async recordCheckoutIdempotencyKey(
+    userId: string,
+    key: string,
+    orderId: string,
+    cartId: string,
+  ): Promise<void> {
+    await this.db
+      .insert(checkoutIdempotencyKeys)
+      .values({ userId, idempotencyKey: key, orderId, cartId });
   }
 
   /**

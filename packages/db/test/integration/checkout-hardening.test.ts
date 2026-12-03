@@ -21,6 +21,9 @@ import {
   DispensariesRepository,
   DispensaryListingsRepository,
   CHECKOUT_IDEMPOTENCY_KEY_CONSTRAINT,
+  CHECKOUT_OUTCOME_UNKNOWN_CODE,
+  CHECKOUT_PENDING_PROVIDER_REF_PREFIX,
+  OrderInventoryRestorationsRepository,
   OrdersRepository,
   PaymentTransactionsRepository,
   PromoRedemptionsRepository,
@@ -270,15 +273,18 @@ describe('checkout hardening (migration 0036)', () => {
       const pool = getPool();
       const orders = new OrdersRepository(pool.db);
       const created = await orders.createWithUniqueShortCode(orderInput(), () => 'IDEM01');
-      await orders.recordCheckoutIdempotencyKey(ALICE, 'key-1', created.id);
-      expect((await orders.findByCheckoutIdempotencyKey(ALICE, 'key-1'))?.id).toBe(created.id);
+      const cartId = stableUuid('cart', 'idem-cart');
+      await orders.recordCheckoutIdempotencyKey(ALICE, 'key-1', created.id, cartId);
+      const match = await orders.findByCheckoutIdempotencyKey(ALICE, 'key-1');
+      expect(match?.order.id).toBe(created.id);
+      expect(match?.cartId).toBe(cartId);
       expect(await orders.findByCheckoutIdempotencyKey(BEN, 'key-1')).toBeNull();
       expect(await orders.findByCheckoutIdempotencyKey(ALICE, 'key-2')).toBeNull();
 
       const other = await orders.createWithUniqueShortCode(orderInput(), () => 'IDEM02');
       let caught: unknown;
       try {
-        await orders.recordCheckoutIdempotencyKey(ALICE, 'key-1', other.id);
+        await orders.recordCheckoutIdempotencyKey(ALICE, 'key-1', other.id, cartId);
       } catch (err) {
         caught = err;
       }
@@ -316,6 +322,73 @@ describe('checkout hardening (migration 0036)', () => {
       const second = await payments.completeInitiated(id, { status: 'failed' });
       expect(second).toBeNull();
       expect((await payments.findById(id))?.status).toBe('authorized');
+    });
+
+    it('finds an outcome-unknown checkout charge by order and adopts the real provider ref once', async () => {
+      const pool = getPool();
+      const orders = new OrdersRepository(pool.db);
+      const payments = new PaymentTransactionsRepository(pool.db);
+      const order = await orders.createWithUniqueShortCode(orderInput(), () => 'UNKN01');
+      const id = newId();
+      const pendingRef = `${CHECKOUT_PENDING_PROVIDER_REF_PREFIX}${id}`;
+      await payments.create({
+        id,
+        orderId: order.id,
+        paymentMethodId: null,
+        provider: 'aeropay',
+        providerRef: pendingRef,
+        amountCents: 1200,
+        status: 'initiated',
+        initiatedAt: new Date(),
+        rawResponse: {},
+      });
+      // Still initiated: not an unknown-outcome failure yet.
+      expect(await payments.findOutcomeUnknownCheckoutCharge(order.id)).toBeNull();
+
+      await payments.completeInitiated(id, {
+        status: 'failed',
+        failedAt: new Date(),
+        failureCode: CHECKOUT_OUTCOME_UNKNOWN_CODE,
+      });
+      expect((await payments.findOutcomeUnknownCheckoutCharge(order.id))?.id).toBe(id);
+
+      const adopted = await payments.adoptProviderRef(id, pendingRef, 'pay_late_1');
+      expect(adopted?.providerRef).toBe('pay_late_1');
+      // A second delivery racing on the old ref writes nothing.
+      expect(await payments.adoptProviderRef(id, pendingRef, 'pay_late_1')).toBeNull();
+      // Once adopted it is found by provider ref, no longer by the fallback.
+      expect(await payments.findOutcomeUnknownCheckoutCharge(order.id)).toBeNull();
+      expect((await payments.findByProviderRef('aeropay', 'pay_late_1'))?.id).toBe(id);
+    });
+
+    it('restores a failed checkout order stock exactly once through the shared ledger', async () => {
+      const pool = getPool();
+      const orders = new OrdersRepository(pool.db);
+      const listing = await firstMplsListing();
+      const order = await orders.createWithUniqueShortCode(orderInput(), () => 'RSTK01');
+      await pool.sql`
+        INSERT INTO order_items (id, order_id, listing_id, product_snapshot, quantity,
+          unit_price_cents, line_subtotal_cents, thc_mg_total, cannabis_tax_cents, sales_tax_cents)
+        VALUES (${newId()}, ${order.id}, ${listing.id}, '{}'::jsonb, 3,
+          ${listing.priceCents}, ${listing.priceCents * 3}, '0', 0, 0)
+      `;
+      await pool.sql`
+        INSERT INTO order_events (id, order_id, event_type, occurred_at)
+        VALUES (${newId()}, ${order.id}, 'order_placed', NOW())
+      `;
+      const qty = async (): Promise<number> => {
+        const [row] = await pool.sql<{ q: number }[]>`
+          SELECT quantity_available AS q FROM dispensary_listings WHERE id = ${listing.id}
+        `;
+        return row?.q ?? Number.NaN;
+      };
+      const before = await qty();
+
+      const restorations = new OrderInventoryRestorationsRepository(pool.db);
+      expect(await restorations.restoreForOrder(order.id, 'payment_failed')).toBe(true);
+      expect(await qty()).toBe(before + 3);
+      expect(await restorations.restoreForOrder(order.id, 'payment_failed')).toBe(false);
+      expect(await qty()).toBe(before + 3);
     });
 
     it('releases a promo redemption for an order', async () => {

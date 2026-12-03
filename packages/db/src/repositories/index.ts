@@ -27,6 +27,7 @@ export {
   ComplianceChecksRepository,
   MetrcTransactionsRepository,
 } from './compliance.repo.js';
+export { OrderInventoryRestorationsRepository } from './inventory-restorations.repo.js';
 export {
   FavoritesRepository,
   type FavoritesPage,
@@ -69,6 +70,7 @@ export {
 export {
   type LockedOrderSnapshot,
   CHECKOUT_IDEMPOTENCY_KEY_CONSTRAINT,
+  type CheckoutIdempotencyMatch,
   ORDERS_SHORT_CODE_CONSTRAINT,
   OrderEventsRepository,
   OrderItemsRepository,
@@ -81,6 +83,8 @@ export {
   type VendorQueueOrderRow,
 } from './orders.repo.js';
 export {
+  CHECKOUT_OUTCOME_UNKNOWN_CODE,
+  CHECKOUT_PENDING_PROVIDER_REF_PREFIX,
   LedgerEntriesRepository,
   PaymentMethodsRepository,
   PaymentTransactionsRepository,

@@ -248,6 +248,7 @@ export const orderStatusHistory = pgTable(
  * same transaction that creates the order, so a retried checkout resolves to
  * the order the first attempt created instead of creating (and charging) a
  * second one. Kept out of `orders` so the order row shape is unchanged.
+ * `cart_id` lets a replay against a different cart be refused (422).
  */
 export const checkoutIdempotencyKeys = pgTable(
   'checkout_idempotency_keys',
@@ -260,6 +261,8 @@ export const checkoutIdempotencyKeys = pgTable(
       .notNull()
       .unique('checkout_idempotency_keys_order_uq')
       .references(() => orders.id, { onDelete: 'cascade' }),
+    /** The cart this key checked out. No FK: that checkout deleted the cart. */
+    cartId: uuid('cart_id').notNull(),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
   },
   (table) => [
