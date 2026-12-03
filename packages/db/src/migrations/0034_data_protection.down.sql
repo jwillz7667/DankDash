@@ -53,8 +53,32 @@ ALTER TABLE "payment_methods" DROP COLUMN IF EXISTS "aeropay_payment_method_ref_
 ALTER TABLE "users" DROP COLUMN IF EXISTS "date_of_birth_enc";
 --> statement-breakpoint
 
--- Part 1 — drop every BEFORE TRUNCATE guard (parents and partitions) and the
--- helper functions. UPDATE/DELETE protection from 0000/0005 is untouched.
+-- Part 1 — restore the 0009 rollover (without the guard call), then drop
+-- every BEFORE TRUNCATE guard (parents and partitions) and the helper
+-- functions. UPDATE/DELETE protection from 0000/0005 is untouched.
+CREATE OR REPLACE FUNCTION dankdash_rollover_monthly_partitions()
+RETURNS void
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  month_offset int;
+  target_date  date;
+  target_year  int;
+  target_month int;
+BEGIN
+  FOR month_offset IN 0..3 LOOP
+    target_date  := (date_trunc('month', NOW()) + (month_offset || ' months')::interval)::date;
+    target_year  := EXTRACT(YEAR  FROM target_date)::int;
+    target_month := EXTRACT(MONTH FROM target_date)::int;
+
+    PERFORM dankdash_create_month_partition('order_events',         target_year, target_month);
+    PERFORM dankdash_create_month_partition('order_status_history', target_year, target_month);
+    PERFORM dankdash_create_month_partition('notifications',        target_year, target_month);
+    PERFORM dankdash_create_month_partition('audit_log',            target_year, target_month);
+  END LOOP;
+END;
+$$;
+--> statement-breakpoint
 DO $$
 DECLARE
   rec record;

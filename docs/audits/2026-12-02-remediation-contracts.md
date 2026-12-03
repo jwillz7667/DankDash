@@ -144,6 +144,10 @@ hasher })` from `@dankdash/db` at boot (the API's `EncryptionModule` and workers
 - `order_events`, `order_status_history`, `audit_log`, `ledger_entries` and all their partitions
   reject `TRUNCATE` (migration 0034). Packages adding a new append-only table should add it to
   `dankdash_protect_append_only_partitions()` in their own migration.
+- `dankdash_rollover_monthly_partitions()` calls `dankdash_protect_append_only_partitions()` itself
+  (0034 redefines it), so partitions it creates are guarded however it is invoked. A migration that
+  redefines the rollover must keep that call; one that creates partitions by hand must call
+  `dankdash_protect_append_only_partitions()` afterwards.
 - Test harnesses truncate through `truncateIncludingAppendOnly(sql, statement)` /
   `truncateIncludingAppendOnlyDb(db, statement)` from `@dankdash/db`.
 - The seed CLI runs only with `NODE_ENV` in `development|test` **and** `DANKDASH_ALLOW_SEED=1`.

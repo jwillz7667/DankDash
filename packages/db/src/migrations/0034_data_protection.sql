@@ -12,9 +12,12 @@
 -- Partitions: a TRUNCATE of the partitioned parent fires the parent's
 -- trigger, but TRUNCATE of a child partition does NOT. So the trigger is also
 -- attached to every existing child of an append-only parent, and
--- `dankdash_protect_append_only_partitions()` is exposed for
--- `PartitionsRepository.rolloverMonthlyPartitions()` to call after each
--- rollover so newly created months are covered too.
+-- `dankdash_rollover_monthly_partitions()` (0009) is redefined here to call
+-- `dankdash_protect_append_only_partitions()` after it creates partitions, so
+-- every month it creates is guarded however the rollover is invoked (the
+-- worker cron, a runbook `SELECT`, psql). A partition created by hand with
+-- `CREATE TABLE ... PARTITION OF` is not covered until the next rollover;
+-- call `SELECT dankdash_protect_append_only_partitions();` after doing so.
 --
 -- Escape hatch: a transaction that runs
 --   SELECT set_config('dankdash.allow_append_only_truncate', 'on', true);
@@ -82,6 +85,38 @@ $$ LANGUAGE plpgsql;
 --> statement-breakpoint
 
 SELECT dankdash_protect_append_only_partitions();
+--> statement-breakpoint
+
+-- 0009's body unchanged, plus the guard call at the end. The down migration
+-- restores the 0009 definition.
+CREATE OR REPLACE FUNCTION dankdash_rollover_monthly_partitions()
+RETURNS void
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  month_offset int;
+  target_date  date;
+  target_year  int;
+  target_month int;
+BEGIN
+  -- Current month (self-heal) through three months ahead. driver_location_history
+  -- is intentionally absent: it is week-partitioned and owned by the weekly job.
+  FOR month_offset IN 0..3 LOOP
+    target_date  := (date_trunc('month', NOW()) + (month_offset || ' months')::interval)::date;
+    target_year  := EXTRACT(YEAR  FROM target_date)::int;
+    target_month := EXTRACT(MONTH FROM target_date)::int;
+
+    PERFORM dankdash_create_month_partition('order_events',         target_year, target_month);
+    PERFORM dankdash_create_month_partition('order_status_history', target_year, target_month);
+    PERFORM dankdash_create_month_partition('notifications',        target_year, target_month);
+    PERFORM dankdash_create_month_partition('audit_log',            target_year, target_month);
+  END LOOP;
+
+  -- A TRUNCATE of a child partition does not fire the parent's guard, so
+  -- attach it to every partition just created (idempotent).
+  PERFORM dankdash_protect_append_only_partitions();
+END;
+$$;
 --> statement-breakpoint
 
 -- ============================================================================

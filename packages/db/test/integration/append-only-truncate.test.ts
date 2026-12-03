@@ -64,4 +64,26 @@ describe('append-only TRUNCATE guard', () => {
     );
     await pool.sql.unsafe('DROP TABLE audit_log_2099_01');
   });
+
+  it('guards partitions when the rollover SQL function is called directly', async () => {
+    const pool = getPool();
+    // Drop the furthest look-ahead month (empty) so the raw rollover has to
+    // create it again, as a manual `SELECT` from a runbook would.
+    const [horizon] = await pool.sql<{ name: string }[]>`
+      SELECT 'order_events_' || to_char(date_trunc('month', now()) + interval '3 months', 'YYYY_MM')
+        AS name
+    `;
+    const name = horizon!.name;
+    const [rows] = await pool.sql.unsafe<{ n: number }[]>(`SELECT count(*)::int AS n FROM ${name}`);
+    expect(rows?.n).toBe(0);
+    await pool.sql.unsafe(`DROP TABLE ${name}`);
+
+    await pool.sql`SELECT dankdash_rollover_monthly_partitions()`;
+
+    const [exists] = await pool.sql<{ ok: boolean }[]>`
+      SELECT to_regclass(${name}) IS NOT NULL AS ok
+    `;
+    expect(exists!.ok).toBe(true);
+    await expect(pool.sql.unsafe(`TRUNCATE TABLE ${name}`)).rejects.toThrow(/append-only/);
+  });
 });
