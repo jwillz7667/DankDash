@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   confirmationMaxAgeSeconds,
   decideHandoff,
@@ -28,8 +28,15 @@ describe('session (de)serialization', () => {
     expect(parseSession('')).toBeNull();
   });
 
-  it('returns null for malformed JSON', () => {
-    expect(parseSession('{not json')).toBeNull();
+  it('returns null for malformed JSON and logs the cookie name, never its value', () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    expect(parseSession('{not json secret-access-token')).toBeNull();
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    const line = String(warnSpy.mock.calls[0]?.[0]);
+    expect(line).toContain('dd_checkout');
+    expect(line).toContain('SyntaxError');
+    expect(line).not.toContain('secret-access-token');
+    warnSpy.mockRestore();
   });
 
   it('returns null when the payload fails the schema', () => {

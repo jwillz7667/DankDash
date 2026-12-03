@@ -21,9 +21,12 @@
 import { cookies } from 'next/headers';
 import { z } from 'zod';
 import { cookieSecure } from './env.js';
+import { createLogger } from './log.js';
 
 export const SESSION_COOKIE = 'dd_checkout';
 export const CONFIRMATION_COOKIE = 'dd_checkout_done';
+
+const log = createLogger('session');
 export const CONFIRMATION_PATH = '/checkout/confirmation';
 /** Upper bound on the confirmation session, whatever the token TTL. */
 export const CONFIRMATION_MAX_AGE_SECONDS = 600;
@@ -53,25 +56,33 @@ export function serializeSession(session: CheckoutSession): string {
   return JSON.stringify(session);
 }
 
-function parseJson(raw: string | undefined): unknown {
+/**
+ * A malformed cookie is treated exactly like a missing one: the caller
+ * falls back to "no session". It is logged with the cookie name only. The
+ * parse error itself is not logged, because V8's SyntaxError message
+ * quotes the input, and the session cookie carries an access token.
+ */
+function parseJson(raw: string | undefined, cookieName: string): unknown {
   if (raw === undefined || raw.length === 0) return undefined;
   try {
     return JSON.parse(raw) as unknown;
-  } catch {
-    // A malformed cookie is treated exactly like a missing one: the caller
-    // falls back to "no session". Nothing actionable to log.
+  } catch (error) {
+    log.warn('ignoring a malformed checkout cookie', {
+      source: cookieName,
+      errorName: error instanceof Error ? error.name : typeof error,
+    });
     return undefined;
   }
 }
 
 /** Parse a raw cookie value back into a session, or null if malformed. */
 export function parseSession(raw: string | undefined): CheckoutSession | null {
-  const result = sessionSchema.safeParse(parseJson(raw));
+  const result = sessionSchema.safeParse(parseJson(raw, SESSION_COOKIE));
   return result.success ? result.data : null;
 }
 
 export function parseConfirmation(raw: string | undefined): ConfirmationSession | null {
-  const result = confirmationSchema.safeParse(parseJson(raw));
+  const result = confirmationSchema.safeParse(parseJson(raw, CONFIRMATION_COOKIE));
   return result.success ? result.data : null;
 }
 
