@@ -420,6 +420,7 @@ describe('/v1/vendor/orders/:id/refund + /v1/admin/refunds/:id/approve — Phase
     await listener.onOrderTransitioned(
       new OrderTransitionedEvent({
         orderId: checkout.order.id,
+        eventId: randomUUID(),
         fromStatus: 'accepted',
         toStatus: 'canceled',
         event: 'STORE_CANCEL',

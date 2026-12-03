@@ -9,6 +9,7 @@ const ORDER_ID = '01900000-0000-7000-8000-000000000001';
 function event(toStatus: OrderState): OrderTransitionedEvent {
   return new OrderTransitionedEvent({
     orderId: ORDER_ID,
+    eventId: '01935f3d-0000-7000-8000-00000000e001',
     fromStatus: 'placed',
     toStatus,
     event: 'CUSTOMER_CANCEL',
