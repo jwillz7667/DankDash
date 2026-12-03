@@ -124,7 +124,7 @@ describe('/v1/auth password reset — forgot → reset → login', () => {
   // dispatches it un-awaited so response latency can't leak account existence —
   // see the service header). The notification row is therefore written shortly
   // AFTER the 202, so poll for it rather than reading once.
-  async function readResetCode(userId: string): Promise<string> {
+  async function readResetCode(userId: string, email: string): Promise<string> {
     const deadline = Date.now() + 5_000;
     let persisted = '';
     for (;;) {
@@ -147,10 +147,24 @@ describe('/v1/auth password reset — forgot → reset → login', () => {
     // The stored rendering is redacted; the code only exists in what was sent.
     expect(DISPLAY_CODE.exec(persisted)).toBeNull();
     expect(persisted).toContain('[redacted]');
-    const sent = emailProvider.sent.at(-1)?.text ?? '';
-    const match = DISPLAY_CODE.exec(sent);
-    expect(match, `reset email did not contain a code: ${sent}`).not.toBeNull();
-    return match![0];
+    // The row is written before the provider send completes, and the welcome
+    // email from register can land in between, so wait for this user's
+    // reset email itself rather than reading whichever email was sent last.
+    for (;;) {
+      const resetEmail = emailProvider.sent
+        .filter((entry) => entry.to === email)
+        .map((entry) => DISPLAY_CODE.exec(entry.text))
+        .filter((match): match is RegExpExecArray => match !== null)
+        .at(-1);
+      if (resetEmail !== undefined) return resetEmail[0];
+      if (Date.now() >= deadline) {
+        const sentTo = emailProvider.sent.filter((entry) => entry.to === email);
+        throw new Error(
+          `reset email with a code never sent to ${email}; got ${String(sentTo.length)} other email(s)`,
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
   }
 
   async function forgot(email: string): Promise<number> {
@@ -179,7 +193,7 @@ describe('/v1/auth password reset — forgot → reset → login', () => {
     const { userId, refreshToken } = await register(email, oldPassword);
 
     expect(await forgot(email)).toBe(202);
-    const code = await readResetCode(userId);
+    const code = await readResetCode(userId, email);
 
     expect(await reset(code, NEW_PASSWORD)).toBe(204);
 
@@ -239,7 +253,7 @@ describe('/v1/auth password reset — forgot → reset → login', () => {
     const email = nextEmail();
     const { userId } = await register(email, 'original-pass-12345');
     expect(await forgot(email)).toBe(202);
-    const code = await readResetCode(userId);
+    const code = await readResetCode(userId, email);
 
     // Force the stored token past its TTL.
     await getPool().sql.unsafe(
@@ -261,7 +275,7 @@ describe('/v1/auth password reset — forgot → reset → login', () => {
     const email = nextEmail();
     const { userId } = await register(email, 'original-pass-12345');
     expect(await forgot(email)).toBe(202);
-    const code = await readResetCode(userId);
+    const code = await readResetCode(userId, email);
 
     expect(await reset(code, NEW_PASSWORD)).toBe(204);
     expect(await reset(code, 'second-attempt-pass-77')).toBe(401);
