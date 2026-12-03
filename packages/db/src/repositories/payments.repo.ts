@@ -1,4 +1,4 @@
-import { RepositoryError } from '@dankdash/types';
+import { ForbiddenError, InvariantError, RepositoryError } from '@dankdash/types';
 import {
   and,
   asc,
@@ -650,7 +650,7 @@ export class LedgerEntriesRepository extends BaseRepository {
     entries: readonly (Omit<NewLedgerEntry, 'id'> & { readonly id?: string })[],
   ): Promise<readonly LedgerEntry[]> {
     if (entries.length === 0) {
-      throw new RangeError('recordTransaction: at least one entry required');
+      throw new InvariantError('recordTransaction: at least one entry required');
     }
     let debitTotal = 0;
     let creditTotal = 0;
@@ -659,7 +659,7 @@ export class LedgerEntriesRepository extends BaseRepository {
       creditTotal += entry.creditCents ?? 0;
     }
     if (debitTotal !== creditTotal) {
-      throw new RangeError(
+      throw new InvariantError(
         `recordTransaction: unbalanced ledger — debits=${String(debitTotal)} credits=${String(creditTotal)}`,
       );
     }
@@ -1159,7 +1159,7 @@ export class RefundsRepository extends BaseRepository {
     const existing = await this.findById(id);
     if (existing === null) return null;
     if (existing.initiatedBy === approverUserId) {
-      throw new RangeError(
+      throw new ForbiddenError(
         `refunds.approve: approver ${approverUserId} cannot also be initiator (separation of duties)`,
       );
     }

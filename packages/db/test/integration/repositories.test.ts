@@ -8,6 +8,7 @@
  * every test that mutates state is scoped to fresh inserts (no race against
  * seeded fixtures).
  */
+import { ForbiddenError } from '@dankdash/types';
 import { beforeAll, describe, expect, it } from 'vitest';
 import {
   AgeVerificationsRepository,
@@ -1769,6 +1770,9 @@ describe('repository coverage', () => {
       // Same user as initiator cannot approve (separation of duties).
       await expect(refunds.approveIfPending(refund.id, DEREK)).rejects.toThrow(
         /separation of duties/,
+      );
+      await expect(refunds.approveIfPending(refund.id, DEREK)).rejects.toBeInstanceOf(
+        ForbiddenError,
       );
 
       const approved = await refunds.approveIfPending(refund.id, ALICE);

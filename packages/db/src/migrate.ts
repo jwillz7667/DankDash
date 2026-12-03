@@ -16,6 +16,7 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { DomainError } from '@dankdash/types';
 import postgres, { type Sql } from 'postgres';
 import { RLS_CONTEXT_GUC } from './rls.js';
 import type { Logger } from 'pino';
@@ -35,6 +36,11 @@ export interface MigrationOptions {
   readonly databaseUrl: string;
   readonly migrationsDir: string;
   readonly logger: Logger;
+  /**
+   * Apply a pending migration whose idx is below the highest applied idx.
+   * Off by default (audit Data L5): see {@link MigrationOutOfOrderError}.
+   */
+  readonly allowOutOfOrder?: boolean;
 }
 
 export interface StatusOptions {
@@ -50,8 +56,13 @@ export interface AppliedMigration {
 export interface MigrationStatusEntry {
   readonly idx: number;
   readonly tag: string;
-  readonly state: 'applied' | 'pending';
-  readonly fileSha256: string;
+  /**
+   * `orphaned`: recorded in the migrations table but absent from
+   * `_journal.json` (audit Data L5). There is no file to hash, so
+   * `fileSha256` is null for these rows.
+   */
+  readonly state: 'applied' | 'pending' | 'orphaned';
+  readonly fileSha256: string | null;
   readonly appliedSha256: string | null;
   readonly appliedAt: Date | null;
   readonly runtimeMs: number | null;
@@ -80,44 +91,71 @@ interface AppliedRow {
   readonly runtime_ms: number;
 }
 
-export class MigrationLockBusyError extends Error {
-  public override readonly name = 'MigrationLockBusyError';
+/**
+ * Base for every migration-runner failure. These abort a deploy (the CLI
+ * exits 1), so they are all 500-class: the operator, not a client, acts.
+ */
+export abstract class MigrationError extends DomainError {
+  public readonly statusCode = 500;
+}
+
+export class MigrationLockBusyError extends MigrationError {
+  public readonly code = 'MIGRATION_LOCK_BUSY';
   constructor() {
     super('Another migration runner holds the advisory lock; refusing to proceed.');
   }
 }
 
-export class MigrationDriftError extends Error {
-  public override readonly name = 'MigrationDriftError';
+export class MigrationDriftError extends MigrationError {
+  public readonly code = 'MIGRATION_DRIFT';
   constructor(tag: string, recorded: string, actual: string) {
     super(
       `Migration "${tag}" content drift detected. ` +
         `Recorded sha256=${recorded.slice(0, 12)}… actual=${actual.slice(0, 12)}…. ` +
         `Applied migrations are immutable — create a new migration to amend.`,
+      { tag },
     );
   }
 }
 
-export class MigrationDownNotDefinedError extends Error {
-  public override readonly name = 'MigrationDownNotDefinedError';
+export class MigrationDownNotDefinedError extends MigrationError {
+  public readonly code = 'MIGRATION_DOWN_NOT_DEFINED';
   constructor(tag: string) {
-    super(`Migration "${tag}" has no .down.sql companion; rollback is not defined.`);
+    super(`Migration "${tag}" has no .down.sql companion; rollback is not defined.`, { tag });
   }
 }
 
-export class MigrationFileMissingError extends Error {
-  public override readonly name = 'MigrationFileMissingError';
+export class MigrationFileMissingError extends MigrationError {
+  public readonly code = 'MIGRATION_FILE_MISSING';
   constructor(tag: string) {
-    super(`Migration file ${tag}.sql is listed in _journal.json but not on disk.`);
+    super(`Migration file ${tag}.sql is listed in _journal.json but not on disk.`, { tag });
   }
 }
 
-export class MigrationJournalMismatchError extends Error {
-  public override readonly name = 'MigrationJournalMismatchError';
+export class MigrationJournalMismatchError extends MigrationError {
+  public readonly code = 'MIGRATION_JOURNAL_MISMATCH';
   constructor(idx: number, tag: string) {
     super(
       `Applied migration idx=${idx} tag=${tag} has no entry in _journal.json; ` +
         `journal and database have diverged.`,
+      { idx, tag },
+    );
+  }
+}
+
+/**
+ * Audit Data L5: a pending migration whose idx sorts below one already
+ * applied (a branch merged late, or a renumbered file) would run against a
+ * schema it was never written for. Refused unless the operator opts in.
+ */
+export class MigrationOutOfOrderError extends MigrationError {
+  public readonly code = 'MIGRATION_OUT_OF_ORDER';
+  constructor(idx: number, tag: string, maxAppliedIdx: number) {
+    super(
+      `Pending migration idx=${idx} tag=${tag} sorts below the highest applied idx=${maxAppliedIdx}. ` +
+        `Renumber it after ${maxAppliedIdx}, or set allowOutOfOrder ` +
+        `(DANKDASH_MIGRATIONS_ALLOW_OUT_OF_ORDER=1) after confirming it is independent.`,
+      { idx, tag, maxAppliedIdx },
     );
   }
 }
@@ -217,8 +255,18 @@ async function fetchApplied(sql: Sql): Promise<readonly AppliedRow[]> {
   `;
 }
 
+/** Applied rows whose idx/tag pair has no matching `_journal.json` entry. */
+function findOrphanedRows(
+  journal: Journal,
+  appliedRows: readonly AppliedRow[],
+): readonly AppliedRow[] {
+  const journalTagByIdx = new Map(journal.entries.map((entry) => [entry.idx, entry.tag]));
+  return appliedRows.filter((row) => journalTagByIdx.get(row.idx) !== row.tag);
+}
+
 export async function runMigrations(opts: MigrationOptions): Promise<readonly AppliedMigration[]> {
   const { databaseUrl, migrationsDir, logger } = opts;
+  const allowOutOfOrder = opts.allowOutOfOrder ?? false;
   const sql = makeConnection(databaseUrl);
   const applied: AppliedMigration[] = [];
 
@@ -229,6 +277,15 @@ export async function runMigrations(opts: MigrationOptions): Promise<readonly Ap
     await withAdvisoryLock(sql, async () => {
       const appliedRows = await fetchApplied(sql);
       const appliedByIdx = new Map(appliedRows.map((row) => [row.idx, row]));
+      const maxAppliedIdx = appliedRows.reduce((max, row) => Math.max(max, row.idx), -1);
+
+      const orphaned = findOrphanedRows(journal, appliedRows);
+      if (orphaned.length > 0) {
+        logger.error(
+          { orphaned: orphaned.map((row) => ({ idx: row.idx, tag: row.tag })) },
+          'migration.applied_not_in_journal: applied migrations have no matching journal entry',
+        );
+      }
 
       for (const entry of journal.entries) {
         const fileContent = await readMigrationFile(migrationsDir, entry.tag, 'up');
@@ -242,6 +299,16 @@ export async function runMigrations(opts: MigrationOptions): Promise<readonly Ap
           }
           logger.debug({ tag: entry.tag, idx: entry.idx }, 'migration already applied');
           continue;
+        }
+
+        if (entry.idx < maxAppliedIdx) {
+          if (!allowOutOfOrder) {
+            throw new MigrationOutOfOrderError(entry.idx, entry.tag, maxAppliedIdx);
+          }
+          logger.warn(
+            { tag: entry.tag, idx: entry.idx, maxAppliedIdx },
+            'applying out-of-order migration (allowOutOfOrder set)',
+          );
         }
 
         const statements = splitStatements(fileContent, entry.breakpoints);
@@ -289,8 +356,14 @@ export async function rollbackLastMigration(
     const journalByIdx = new Map(journal.entries.map((entry) => [entry.idx, entry]));
 
     return await withAdvisoryLock(sql, async () => {
-      const applied = await fetchApplied(sql);
-      const last = applied.at(-1);
+      // Audit Data L5: undo the most recently *applied* migration. After an
+      // allowed out-of-order apply that is not the highest idx.
+      const [last] = await sql<AppliedRow[]>`
+        SELECT idx, tag, sha256, applied_at, runtime_ms
+        FROM ${sql(MIGRATIONS_TABLE)}
+        ORDER BY applied_at DESC, idx DESC
+        LIMIT 1
+      `;
       if (last === undefined) {
         logger.info('no migrations to roll back');
         return null;
@@ -353,6 +426,18 @@ export async function getMigrationStatus(
         appliedAt: existing?.applied_at ?? null,
         runtimeMs: existing?.runtime_ms ?? null,
         driftDetected: existing !== null && existing.sha256 !== fileSha,
+      });
+    }
+    for (const row of findOrphanedRows(journal, applied)) {
+      status.push({
+        idx: row.idx,
+        tag: row.tag,
+        state: 'orphaned',
+        fileSha256: null,
+        appliedSha256: row.sha256,
+        appliedAt: row.applied_at,
+        runtimeMs: row.runtime_ms,
+        driftDetected: false,
       });
     }
     return status;

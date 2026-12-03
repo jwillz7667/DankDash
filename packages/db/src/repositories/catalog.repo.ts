@@ -1,4 +1,4 @@
-import { RepositoryError } from '@dankdash/types';
+import { InvariantError, RepositoryError } from '@dankdash/types';
 import { and, asc, desc, eq, exists, inArray, isNotNull, isNull, sql, type SQL } from 'drizzle-orm';
 import {
   dispensaryListings,
@@ -1140,7 +1140,8 @@ export class DispensaryListingsRepository extends BaseRepository {
    * The check happens server-side so concurrent decrements stay race-free.
    */
   async decrementInventory(id: string, quantity: number): Promise<DispensaryListing | null> {
-    if (quantity <= 0) throw new RangeError('decrementInventory: quantity must be positive');
+    if (quantity <= 0)
+      throw new InvariantError('decrementInventory: quantity must be positive', { quantity });
     const [row] = await this.db
       .update(dispensaryListings)
       .set({

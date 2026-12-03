@@ -1,3 +1,4 @@
+import { RepositoryError } from '@dankdash/types';
 import { sql, type SQL } from 'drizzle-orm';
 import type { GeoPoint, GeoPolygon } from './custom-types.js';
 
@@ -58,7 +59,7 @@ export function parsePoint(value: string): GeoPoint {
       coordinates: [parsed.coordinates[0], parsed.coordinates[1]],
     };
   }
-  throw new TypeError(`Invalid GeoJSON Point: ${value}`);
+  throw new RepositoryError(`Invalid GeoJSON Point: ${value}`);
 }
 
 /**
@@ -77,7 +78,7 @@ export function parsePolygon(value: string): GeoPolygon {
   ) {
     const rings = parsed.coordinates.map((ring) => {
       if (!Array.isArray(ring)) {
-        throw new TypeError(`Invalid GeoJSON Polygon ring: ${value}`);
+        throw new RepositoryError(`Invalid GeoJSON Polygon ring: ${value}`);
       }
       return ring.map((coord) => {
         if (
@@ -86,12 +87,12 @@ export function parsePolygon(value: string): GeoPolygon {
           typeof coord[0] !== 'number' ||
           typeof coord[1] !== 'number'
         ) {
-          throw new TypeError(`Invalid GeoJSON Polygon coordinate: ${JSON.stringify(coord)}`);
+          throw new RepositoryError(`Invalid GeoJSON Polygon coordinate: ${JSON.stringify(coord)}`);
         }
         return [coord[0], coord[1]] as const;
       });
     });
     return { type: 'Polygon', coordinates: rings };
   }
-  throw new TypeError(`Invalid GeoJSON Polygon: ${value}`);
+  throw new RepositoryError(`Invalid GeoJSON Polygon: ${value}`);
 }

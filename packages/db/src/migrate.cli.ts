@@ -8,26 +8,24 @@
  * platform sets this; locally it ships in `.env` and is loaded by the dev
  * task runner upstream of this script (tsx + dotenv-cli in the package script).
  */
+import { ConfigError } from '@dankdash/types';
 import { pino, type LoggerOptions } from 'pino';
 import {
   defaultMigrationsDir,
   getMigrationStatus,
-  MigrationDownNotDefinedError,
-  MigrationDriftError,
-  MigrationFileMissingError,
-  MigrationJournalMismatchError,
-  MigrationLockBusyError,
+  MigrationError,
   rollbackLastMigration,
   runMigrations,
+  type MigrationStatusEntry,
 } from './migrate.js';
 
 const COMMANDS = ['up', 'down', 'status'] as const;
 type Command = (typeof COMMANDS)[number];
 
-class MissingDatabaseUrlError extends Error {
-  public override readonly name = 'MissingDatabaseUrlError';
+class MissingDatabaseUrlError extends ConfigError {
   constructor() {
     super(
+      'CONFIG_MISSING',
       'DATABASE_URL is required. Run `cp .env.example .env` and start the dev stack with `docker compose up -d`.',
     );
   }
@@ -45,14 +43,7 @@ function readDatabaseUrl(): string {
   return url;
 }
 
-function formatStatusLine(entry: {
-  readonly idx: number;
-  readonly tag: string;
-  readonly state: 'applied' | 'pending';
-  readonly appliedAt: Date | null;
-  readonly runtimeMs: number | null;
-  readonly driftDetected: boolean;
-}): string {
+function formatStatusLine(entry: MigrationStatusEntry): string {
   const idx = String(entry.idx).padStart(4, '0');
   const tag = entry.tag.padEnd(40);
   const state = entry.state.padEnd(8);
@@ -62,19 +53,8 @@ function formatStatusLine(entry: {
   return `${idx}  ${tag}  ${state}  applied=${appliedAt}  runtime=${runtime}${drift}`;
 }
 
-const KNOWN_ERROR_TYPES = [
-  MigrationLockBusyError,
-  MigrationDriftError,
-  MigrationDownNotDefinedError,
-  MigrationFileMissingError,
-  MigrationJournalMismatchError,
-  MissingDatabaseUrlError,
-] as const;
-
-function isKnownMigrationError(
-  error: unknown,
-): error is InstanceType<(typeof KNOWN_ERROR_TYPES)[number]> {
-  return KNOWN_ERROR_TYPES.some((Ctor) => error instanceof Ctor);
+function isKnownMigrationError(error: unknown): error is MigrationError | ConfigError {
+  return error instanceof MigrationError || error instanceof ConfigError;
 }
 
 async function main(): Promise<void> {
@@ -109,7 +89,8 @@ async function main(): Promise<void> {
 
   try {
     if (command === 'up') {
-      const applied = await runMigrations({ databaseUrl, migrationsDir, logger });
+      const allowOutOfOrder = process.env['DANKDASH_MIGRATIONS_ALLOW_OUT_OF_ORDER'] === '1';
+      const applied = await runMigrations({ databaseUrl, migrationsDir, logger, allowOutOfOrder });
       if (applied.length === 0) {
         logger.info('database is up to date; no migrations applied');
       } else {
@@ -135,15 +116,21 @@ async function main(): Promise<void> {
     const lines = entries.map((entry) => formatStatusLine(entry));
     process.stdout.write(`${lines.join('\n')}\n`);
     const driftCount = entries.filter((entry) => entry.driftDetected).length;
+    const orphanedCount = entries.filter((entry) => entry.state === 'orphaned').length;
     if (driftCount > 0) {
       process.stderr.write(
         `\n${driftCount} migration(s) show content drift — investigate before deploying.\n`,
       );
-      process.exit(1);
     }
+    if (orphanedCount > 0) {
+      process.stderr.write(
+        `\n${orphanedCount} applied migration(s) are missing from _journal.json — investigate before deploying.\n`,
+      );
+    }
+    if (driftCount > 0 || orphanedCount > 0) process.exit(1);
   } catch (error) {
     if (isKnownMigrationError(error)) {
-      logger.error({ err: error.message, type: error.name }, 'migration aborted');
+      logger.error({ err: error.message, type: error.name, code: error.code }, 'migration aborted');
       process.exit(1);
     }
     const message = error instanceof Error ? error.message : String(error);
