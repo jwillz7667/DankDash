@@ -13,6 +13,11 @@
 --      While set, the worker looks the receipt up before any re-POST.
 --    - `escalated_at`: stamped when a terminal failure was escalated to a
 --      human, so escalation fires once per row.
+--    - `escalation_attempts` / `escalation_next_attempt_at`: backoff for
+--      escalations that could not be delivered (no email provider, every
+--      recipient failed), so an undeliverable alert is retried on a
+--      widening schedule instead of writing failed notification rows
+--      every minute.
 --    - `metrc_transactions_receipt_id_idx`: reconciliation looks rows up by
 --      the receipt they already consumed. Deliberately not UNIQUE: rows
 --      written by the pre-fix matcher may share a receipt id, and this
@@ -34,6 +39,10 @@ ALTER TABLE "metrc_transactions" ADD COLUMN IF NOT EXISTS "lease_token" uuid;
 ALTER TABLE "metrc_transactions" ADD COLUMN IF NOT EXISTS "outcome_unknown_since" timestamptz;
 --> statement-breakpoint
 ALTER TABLE "metrc_transactions" ADD COLUMN IF NOT EXISTS "escalated_at" timestamptz;
+--> statement-breakpoint
+ALTER TABLE "metrc_transactions" ADD COLUMN IF NOT EXISTS "escalation_attempts" integer NOT NULL DEFAULT 0;
+--> statement-breakpoint
+ALTER TABLE "metrc_transactions" ADD COLUMN IF NOT EXISTS "escalation_next_attempt_at" timestamptz;
 --> statement-breakpoint
 CREATE INDEX IF NOT EXISTS "metrc_transactions_receipt_id_idx"
   ON "metrc_transactions" ("metrc_receipt_id")

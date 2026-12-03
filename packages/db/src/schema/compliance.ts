@@ -86,6 +86,13 @@ export const metrcTransactions = pgTable(
     outcomeUnknownSince: timestamp('outcome_unknown_since', { withTimezone: true, mode: 'date' }),
     /** When a terminal failure was escalated to a human; escalation fires once. */
     escalatedAt: timestamp('escalated_at', { withTimezone: true, mode: 'date' }),
+    /** Undelivered escalation attempts so far; drives the escalation backoff. */
+    escalationAttempts: integer('escalation_attempts').notNull().default(0),
+    /** Earliest time the next escalation attempt may run; null = now. */
+    escalationNextAttemptAt: timestamp('escalation_next_attempt_at', {
+      withTimezone: true,
+      mode: 'date',
+    }),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
   },

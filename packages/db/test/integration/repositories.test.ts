@@ -1939,12 +1939,22 @@ describe('repository coverage', () => {
       expect(failed?.failureReason).toBe('invalid package tag');
       expect(failed?.retryCount).toBe(1);
 
-      // Escalation fires once per failed row.
+      // Escalation fires once per failed row. An undelivered attempt is
+      // deferred: the row disappears from the due list until the backoff
+      // elapses (audit H-9).
       const unescalated = await metrc.listUnescalatedFailed();
       expect(unescalated.some((r) => r.id === tC.id)).toBe(true);
+      const retryAt = new Date(Date.now() + 10 * 60_000);
+      expect(await metrc.deferEscalation(tC.id, retryAt)).toBe(true);
+      expect((await metrc.listUnescalatedFailed()).some((r) => r.id === tC.id)).toBe(false);
+      const due = await metrc.listUnescalatedFailed(100, new Date(retryAt.getTime() + 1));
+      const deferred = due.find((r) => r.id === tC.id);
+      expect(deferred?.escalationAttempts).toBe(1);
+      expect(deferred?.escalationNextAttemptAt?.getTime()).toBe(retryAt.getTime());
       expect(await metrc.markEscalated(tC.id, new Date())).toBe(true);
       expect(await metrc.markEscalated(tC.id, new Date())).toBe(false);
       expect((await metrc.listUnescalatedFailed()).some((r) => r.id === tC.id)).toBe(false);
+      expect(await metrc.deferEscalation(tC.id, retryAt)).toBe(false);
 
       // Reconciliation cron matched the reported row to an upstream
       // receipt; markReconciled stamps the receipt id and flips status.

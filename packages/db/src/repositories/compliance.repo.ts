@@ -10,6 +10,7 @@ import {
   isNull,
   lt,
   lte,
+  or,
   sql,
   type SQL,
 } from 'drizzle-orm';
@@ -425,14 +426,47 @@ export class MetrcTransactionsRepository extends BaseRepository {
     return row ?? null;
   }
 
-  /** Terminal failures nobody has been told about yet, oldest first. */
-  async listUnescalatedFailed(limit = 100): Promise<readonly MetrcTransaction[]> {
+  /**
+   * Terminal failures nobody has been told about yet, oldest first.
+   * Rows whose last escalation attempt failed are skipped until their
+   * `escalation_next_attempt_at` (see `deferEscalation`).
+   */
+  async listUnescalatedFailed(
+    limit = 100,
+    now: Date = new Date(),
+  ): Promise<readonly MetrcTransaction[]> {
     return this.db
       .select()
       .from(metrcTransactions)
-      .where(and(eq(metrcTransactions.status, 'failed'), isNull(metrcTransactions.escalatedAt)))
+      .where(
+        and(
+          eq(metrcTransactions.status, 'failed'),
+          isNull(metrcTransactions.escalatedAt),
+          or(
+            isNull(metrcTransactions.escalationNextAttemptAt),
+            lte(metrcTransactions.escalationNextAttemptAt, now),
+          ),
+        ),
+      )
       .orderBy(asc(metrcTransactions.updatedAt))
       .limit(limit);
+  }
+
+  /**
+   * Records an escalation that could not be delivered: bumps
+   * `escalation_attempts` and holds the row back until `nextAttemptAt`.
+   * No-op (returns false) once the row was escalated.
+   */
+  async deferEscalation(id: string, nextAttemptAt: Date): Promise<boolean> {
+    const rows = await this.db
+      .update(metrcTransactions)
+      .set({
+        escalationAttempts: sql`${metrcTransactions.escalationAttempts} + 1`,
+        escalationNextAttemptAt: nextAttemptAt,
+      })
+      .where(and(eq(metrcTransactions.id, id), isNull(metrcTransactions.escalatedAt)))
+      .returning({ id: metrcTransactions.id });
+    return rows.length > 0;
   }
 
   /**
