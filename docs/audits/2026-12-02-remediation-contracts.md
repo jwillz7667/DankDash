@@ -114,7 +114,18 @@ Privileged roles = `manager`, `owner`, `admin`, `superadmin` (budtender, custome
   concentrate) has `weightGramsPerUnit <= 0` (an omitted weight counts as 0), an mg-capped type
   (edible, tincture, beverage) has `thcMgPerUnit <= 0`, a beverage lacks `thcMgPerServing` /
   `servingCount`, exceeds the caps, or has `thcMgPerUnit != thcMgPerServing * servingCount`.
-  Each issue's `path` is the offending field.
+  Every such 422 carries `details.issues[]` of `{ path, code, message }` whose `path` is the
+  offending field (create: from the request schema; patch and fork: from the merged
+  persisted + patch product). Patch and fork 422s also carry `details.violations[]` of
+  `{ reason, field, message, ... }`. Product potency/weight decimals accept at most 7 integer
+  digits and 3 decimal places (the NUMERIC(10,3) columns); more precision is a 422 on that field.
+- The migration 0027 CHECKs bind only live products (`is_active` and not soft-deleted). A legacy
+  row that predates them can always be retired (`isActive: false`) or deleted, and edited while
+  retired. A patch that would leave such a row live (rename, reactivate) returns the admission
+  422 until the numbers are fixed in the same patch.
+- A product counts as sold (type locked) if any order line was sold through one of its listings
+  or names it in `order_items.product_snapshot.productId`, so the lock survives the vendor fork
+  repointing the sold listings onto the fork.
 - Changing `productType` on a product with any sale (in place, or via the vendor fork) returns
   `409 { code: 'PRODUCT_TYPE_LOCKED' }`. Clients should offer "create a new product" instead.
 - Checkout with `scheduledFor` returns `422 { details.code: 'SCHEDULED_BEFORE_DISPATCH_WINDOW' }`
