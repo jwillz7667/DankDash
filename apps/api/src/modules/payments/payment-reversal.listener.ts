@@ -108,6 +108,18 @@ export class PaymentReversalListener {
             }),
           );
           break;
+        case 'pending_charge_abandoned':
+          this.logger.log(
+            `payment ${payment.id} for order ${event.orderId} never reached Aeropay; ` +
+              `resolved locally as failed`,
+          );
+          break;
+        case 'charge_in_flight':
+          this.logger.log(
+            `checkout charge ${payment.id} for order ${event.orderId} may still be in flight; ` +
+              `the checkout charge path owns it and the reversal sweeper rechecks it after the timeout`,
+          );
+          break;
         case 'cancel_failed':
           this.logger.warn(
             `could not void payment ${payment.id} for order ${event.orderId}: ${outcome.error}; ` +

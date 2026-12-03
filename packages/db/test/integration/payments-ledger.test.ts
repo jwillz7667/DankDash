@@ -16,7 +16,10 @@ import { readFile } from 'node:fs/promises';
 import { PaymentError } from '@dankdash/types';
 import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
+  CHECKOUT_CHARGE_TIMEOUT_MS,
+  CHECKOUT_PENDING_PROVIDER_REF_PREFIX,
   LedgerEntriesRepository,
+  ORDER_NOT_PAYABLE_FAILURE_CODE,
   PaymentTransactionsRepository,
   PayoutsRepository,
   PromoRedemptionsRepository,
@@ -102,6 +105,22 @@ async function insertPayment(orderId: string, status: string): Promise<string> {
     providerRef: `pay_${newId()}`,
     amountCents: TOTAL,
     status: status as 'initiated',
+  });
+  return row.id;
+}
+
+/** A checkout charge row still carrying its `pending:` placeholder ref. */
+async function insertPendingCheckoutCharge(orderId: string, initiatedAt: Date): Promise<string> {
+  const payments = new PaymentTransactionsRepository(getPool().db);
+  const id = newId();
+  const row = await payments.create({
+    id,
+    orderId,
+    provider: 'aeropay',
+    providerRef: `${CHECKOUT_PENDING_PROVIDER_REF_PREFIX}${id}`,
+    amountCents: TOTAL,
+    status: 'initiated',
+    initiatedAt,
   });
   return row.id;
 }
@@ -331,6 +350,80 @@ describe('payments remediation — integration', () => {
       expect(first.kind).toBe('canceled');
       expect(second.kind).toBe('not_reversible');
       expect(gateway.cancels).toHaveLength(1);
+    });
+
+    it('resolves a stale pending: checkout charge locally without calling Aeropay', async () => {
+      const orderId = await insertOrder({ status: 'canceled' });
+      const now = new Date();
+      const paymentId = await insertPendingCheckoutCharge(
+        orderId,
+        new Date(now.getTime() - CHECKOUT_CHARGE_TIMEOUT_MS - 1_000),
+      );
+      const gateway = new FakeGateway();
+      const deps = { db: getPool().db, gateway };
+
+      const first = await reverseFailedOrderPayment(deps, {
+        paymentTransactionId: paymentId,
+        initiatedByUserId: null,
+        now,
+      });
+      const second = await reverseFailedOrderPayment(deps, {
+        paymentTransactionId: paymentId,
+        initiatedByUserId: null,
+        now,
+      });
+
+      expect(first.kind).toBe('pending_charge_abandoned');
+      expect(second.kind).toBe('not_reversible');
+      expect(gateway.cancels).toEqual([]);
+      expect(gateway.refunds).toEqual([]);
+      const row = await new PaymentTransactionsRepository(getPool().db).findById(paymentId);
+      expect(row?.status).toBe('failed');
+      expect(row?.failureCode).toBe(ORDER_NOT_PAYABLE_FAILURE_CODE);
+      expect(row?.failedAt).not.toBeNull();
+    });
+
+    it('leaves a young pending: checkout charge to the checkout charge path', async () => {
+      const orderId = await insertOrder({ status: 'canceled' });
+      const now = new Date();
+      const paymentId = await insertPendingCheckoutCharge(orderId, new Date(now.getTime() - 1_000));
+      const gateway = new FakeGateway();
+
+      const outcome = await reverseFailedOrderPayment(
+        { db: getPool().db, gateway },
+        { paymentTransactionId: paymentId, initiatedByUserId: null, now },
+      );
+
+      expect(outcome.kind).toBe('charge_in_flight');
+      expect(gateway.cancels).toEqual([]);
+      const row = await new PaymentTransactionsRepository(getPool().db).findById(paymentId);
+      expect(row?.status).toBe('initiated');
+    });
+
+    it('the sweeper lists a pending: checkout charge only once it is past the charge timeout', async () => {
+      const now = new Date();
+      const youngOrder = await insertOrder({ status: 'canceled' });
+      const young = await insertPendingCheckoutCharge(youngOrder, new Date(now.getTime() - 1_000));
+      const staleOrder = await insertOrder({ status: 'canceled' });
+      const stale = await insertPendingCheckoutCharge(
+        staleOrder,
+        new Date(now.getTime() - CHECKOUT_CHARGE_TIMEOUT_MS - 1_000),
+      );
+      const realOrder = await insertOrder({ status: 'canceled' });
+      const real = await insertPayment(realOrder, 'initiated');
+
+      const listed = await new PaymentTransactionsRepository(
+        getPool().db,
+      ).listFailedOrderPaymentsNeedingReversal({
+        quietBefore: new Date(now.getTime() + 3_600_000),
+        limit: 50,
+        now,
+      });
+      const ids = listed.map((row) => row.paymentId);
+
+      expect(ids).toContain(stale);
+      expect(ids).toContain(real);
+      expect(ids).not.toContain(young);
     });
 
     it('leaves a delivered order alone', async () => {

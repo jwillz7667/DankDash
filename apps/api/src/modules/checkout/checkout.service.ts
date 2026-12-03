@@ -84,6 +84,7 @@ import {
   CHECKOUT_IDEMPOTENCY_KEY_CONSTRAINT,
   CHECKOUT_OUTCOME_UNKNOWN_CODE,
   CHECKOUT_PENDING_PROVIDER_REF_PREFIX,
+  ORDER_NOT_PAYABLE_FAILURE_CODE as DB_ORDER_NOT_PAYABLE_FAILURE_CODE,
   isFailedTerminalOrderStatus,
   isUniqueViolation,
   newId,
@@ -239,10 +240,10 @@ export const PENDING_PROVIDER_REF_PREFIX = CHECKOUT_PENDING_PROVIDER_REF_PREFIX;
 
 /**
  * `failure_code` of a pending checkout charge abandoned because the order
- * stopped being payable (canceled, or otherwise moved on from `placed`)
- * before it was charged.
+ * stopped being payable before it was charged. Shared with the failed-order
+ * reversal in `@dankdash/db`, which resolves stale placeholder rows the same way.
  */
-export const ORDER_NOT_PAYABLE_FAILURE_CODE = 'ORDER_NOT_PAYABLE';
+export const ORDER_NOT_PAYABLE_FAILURE_CODE = DB_ORDER_NOT_PAYABLE_FAILURE_CODE;
 
 /**
  * Aeropay idempotency key for an order's charge. Derived from the order id so

@@ -326,6 +326,25 @@ export const CHECKOUT_PENDING_PROVIDER_REF_PREFIX = 'pending:';
  */
 export const CHECKOUT_OUTCOME_UNKNOWN_CODE = 'CHARGE_OUTCOME_UNKNOWN';
 
+/**
+ * `failure_code` of a pending checkout charge abandoned because the order
+ * stopped being payable (canceled, or otherwise moved on from `placed`)
+ * before it was charged.
+ */
+export const ORDER_NOT_PAYABLE_FAILURE_CODE = 'ORDER_NOT_PAYABLE';
+
+/**
+ * How long a checkout charge may still be in flight after its row was
+ * written with the `pending:` placeholder ref. The checkout makes at most two
+ * createPayment calls (one retry under the same idempotency key), each of up
+ * to three attempts with a 10 s per-attempt timeout, so about a minute in the
+ * worst case; five minutes leaves room for a slow process. A `pending:` row
+ * older than this was never charged by a live checkout (the process crashed
+ * or the order was canceled first), so the failed-order reversal resolves it
+ * locally instead of asking Aeropay to void a payment id that does not exist.
+ */
+export const CHECKOUT_CHARGE_TIMEOUT_MS = 5 * 60_000;
+
 export class PaymentTransactionsRepository extends BaseRepository {
   async findById(id: string): Promise<PaymentTransaction | null> {
     const [row] = await this.db
@@ -572,7 +591,18 @@ export class PaymentTransactionsRepository extends BaseRepository {
     readonly quietBefore: Date;
     readonly limit: number;
     readonly after?: FailedOrderReversalCursor | null;
+    /** Reference time for the `pending:` charge timeout; defaults to the wall clock. */
+    readonly now?: Date;
   }): Promise<readonly FailedOrderReversalWorkItem[]> {
+    const now = input.now ?? new Date();
+    const chargeInFlightSince = new Date(now.getTime() - CHECKOUT_CHARGE_TIMEOUT_MS);
+    // A checkout charge still carrying its `pending:` placeholder may be in
+    // flight; it belongs to the checkout charge path until it times out.
+    const chargeInFlight = sql`(
+      ${paymentTransactions.status} = 'initiated'
+      AND ${paymentTransactions.providerRef} LIKE ${`${CHECKOUT_PENDING_PROVIDER_REF_PREFIX}%`}
+      AND ${paymentTransactions.initiatedAt} >= ${chargeInFlightSince.toISOString()}::timestamptz
+    )`;
     const outstanding = sql<number>`COALESCE((
       SELECT SUM(${refunds.amountCents}) FROM ${refunds}
       WHERE ${refunds.orderId} = ${paymentTransactions.orderId}
@@ -602,7 +632,10 @@ export class PaymentTransactionsRepository extends BaseRepository {
           inArray(orders.status, [...FAILED_TERMINAL_ORDER_STATUSES]),
           lt(orders.updatedAt, input.quietBefore),
           or(
-            inArray(paymentTransactions.status, ['initiated', 'authorized']),
+            and(
+              inArray(paymentTransactions.status, ['initiated', 'authorized']),
+              sql`NOT ${chargeInFlight}`,
+            ),
             and(
               inArray(paymentTransactions.status, ['settled', 'partially_refunded']),
               sql`${outstanding} < ${paymentTransactions.amountCents}`,

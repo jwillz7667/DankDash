@@ -102,9 +102,11 @@ export {
   type VendorQueueOrderRow,
 } from './orders.repo.js';
 export {
+  CHECKOUT_CHARGE_TIMEOUT_MS,
   CHECKOUT_OUTCOME_UNKNOWN_CODE,
   CHECKOUT_PENDING_PROVIDER_REF_PREFIX,
   LedgerEntriesRepository,
+  ORDER_NOT_PAYABLE_FAILURE_CODE,
   PaymentMethodsRepository,
   PaymentTransactionsRepository,
   PayoutsRepository,

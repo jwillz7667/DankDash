@@ -70,6 +70,7 @@ describe('runPaymentReversalJob', () => {
       quietBefore: new Date(NOW.getTime() - 5 * 60_000),
       limit: 200,
       after: null,
+      now: NOW,
     });
     expect(summary).toMatchObject({
       scanned: 4,
@@ -142,6 +143,23 @@ describe('runPaymentReversalJob', () => {
     expect(listFailed).toHaveBeenCalledTimes(3);
     expect(listFailed.mock.calls[1]?.[0].after).toEqual(item(2));
     expect(summary).toMatchObject({ scanned: 5, retryLater: 2, canceled: 3 });
+  });
+
+  it('counts a locally abandoned pending charge as canceled and an in-flight one as retry', async () => {
+    const outcomes: FailedOrderReversalOutcome[] = [
+      { kind: 'pending_charge_abandoned' },
+      { kind: 'charge_in_flight' },
+    ];
+    const summary = await runPaymentReversalJob({
+      now: NOW,
+      deps: deps({
+        payments: {
+          listFailedOrderPaymentsNeedingReversal: () => Promise.resolve([item(1), item(2)]),
+        },
+        reverse: () => Promise.resolve(outcomes.shift() ?? { kind: 'nothing_to_refund' }),
+      }),
+    });
+    expect(summary).toMatchObject({ scanned: 2, canceled: 1, retryLater: 1, errors: 0 });
   });
 
   it('counts pending and rejected automatic refunds', async () => {

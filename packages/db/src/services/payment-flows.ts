@@ -24,7 +24,10 @@ import { isDefinitiveProviderRejection } from '../domain/payout-settlement.js';
 import { buildRefundLedgerEntries, priorRefundedFromLedger } from '../domain/refund-ledger.js';
 import { OrdersRepository } from '../repositories/orders.repo.js';
 import {
+  CHECKOUT_CHARGE_TIMEOUT_MS,
+  CHECKOUT_PENDING_PROVIDER_REF_PREFIX,
   LedgerEntriesRepository,
+  ORDER_NOT_PAYABLE_FAILURE_CODE,
   PaymentTransactionsRepository,
   PayoutsRepository,
   RefundsRepository,
@@ -216,6 +219,17 @@ export type FailedOrderReversalOutcome =
   | { readonly kind: 'order_not_failed' }
   | { readonly kind: 'not_reversible'; readonly status: PaymentTransaction['status'] }
   | { readonly kind: 'canceled' }
+  /**
+   * A checkout charge row that never reached Aeropay (still on its `pending:`
+   * placeholder ref, older than the charge timeout) was failed locally with
+   * `ORDER_NOT_PAYABLE`. No provider call was made.
+   */
+  | { readonly kind: 'pending_charge_abandoned' }
+  /**
+   * The checkout charge may still be in flight (a `pending:` row younger than
+   * the charge timeout); the checkout charge path owns it. Retried later.
+   */
+  | { readonly kind: 'charge_in_flight' }
   /** The provider refused the void (e.g. it already settled upstream); retried later. */
   | { readonly kind: 'cancel_failed'; readonly error: string }
   /** Another writer moved the row first (e.g. a settlement webhook). */
@@ -277,6 +291,27 @@ export async function reverseFailedOrderPayment(
     throw new RepositoryError(`reverseFailedOrderPayment: order ${payment.orderId} missing`);
   }
   if (!isFailedTerminalOrderStatus(order.status)) return { kind: 'order_not_failed' };
+
+  if (
+    payment.status === 'initiated' &&
+    payment.providerRef.startsWith(CHECKOUT_PENDING_PROVIDER_REF_PREFIX)
+  ) {
+    // The placeholder is not an Aeropay id: there is nothing upstream to void.
+    if (now.getTime() - payment.initiatedAt.getTime() < CHECKOUT_CHARGE_TIMEOUT_MS) {
+      return { kind: 'charge_in_flight' };
+    }
+    const abandoned = await payments.completeInitiated(payment.id, {
+      status: 'failed',
+      failedAt: now,
+      failureCode: ORDER_NOT_PAYABLE_FAILURE_CODE,
+      failureReason: `order is ${order.status}; not charged`,
+    });
+    if (abandoned === null) {
+      const current = await payments.findById(payment.id);
+      return { kind: 'cancel_raced', status: current?.status ?? payment.status };
+    }
+    return { kind: 'pending_charge_abandoned' };
+  }
 
   if (payment.status === 'initiated' || payment.status === 'authorized') {
     try {

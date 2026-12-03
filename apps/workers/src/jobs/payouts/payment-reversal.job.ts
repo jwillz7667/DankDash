@@ -111,6 +111,7 @@ export async function runPaymentReversalJob(input: {
       quietBefore,
       limit,
       after,
+      now,
     });
     for (const item of work) {
       tally.scanned += 1;
@@ -119,6 +120,13 @@ export async function runPaymentReversalJob(input: {
         switch (outcome.kind) {
           case 'canceled':
             tally.canceled += 1;
+            break;
+          case 'pending_charge_abandoned':
+            tally.canceled += 1;
+            log.info(
+              { orderId: item.orderId, paymentId: item.paymentId },
+              'never-charged checkout payment resolved locally as failed',
+            );
             break;
           case 'refunded':
             tally.refunded += 1;
@@ -134,6 +142,7 @@ export async function runPaymentReversalJob(input: {
             break;
           case 'cancel_failed':
           case 'cancel_raced':
+          case 'charge_in_flight':
           case 'refund_pending':
             tally.retryLater += 1;
             log.warn(
