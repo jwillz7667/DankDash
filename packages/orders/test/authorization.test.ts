@@ -155,3 +155,44 @@ describe('guards', () => {
     expect(isActorRole(undefined)).toBe(false);
   });
 });
+
+describe('customer ownership predicate', () => {
+  const placed: LockedOrderForResolution = { ...base, status: 'placed' };
+
+  it('lets the owning customer cancel their own order', () => {
+    expect(
+      resolveOrderTransition(
+        placed,
+        'CUSTOMER_CANCEL',
+        { role: 'customer', userId: 'customer-1' },
+        ORDER_ID,
+      ),
+    ).toBe('canceled');
+  });
+
+  it('refuses a different customer cancelling the order', () => {
+    expect(
+      codeOf(() =>
+        resolveOrderTransition(
+          placed,
+          'CUSTOMER_CANCEL',
+          { role: 'customer', userId: 'customer-2' },
+          ORDER_ID,
+        ),
+      ),
+    ).toBe('ORDER_ACTOR_FORBIDDEN');
+  });
+});
+
+describe('OrderError.invariantBroken', () => {
+  it('carries the invariant code, reason and details', () => {
+    const err = OrderError.invariantBroken('holder unset', { orderId: ORDER_ID });
+    expect(err.code).toBe('ORDER_INVARIANT_BROKEN');
+    expect(err.message).toBe('holder unset');
+    expect(err.details).toEqual({ orderId: ORDER_ID });
+  });
+
+  it('defaults details to an empty object', () => {
+    expect(OrderError.invariantBroken('no details').details).toEqual({});
+  });
+});
